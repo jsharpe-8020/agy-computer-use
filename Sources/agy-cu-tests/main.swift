@@ -804,8 +804,18 @@ private func runV23AuditFixTests() async {
     check(dirRejected && fifoRejected, "ChromeBridge.uploadFile rejects directories and FIFOs before touching Chrome")
 
     let atomicScript = ChromeBridge.atomicJSScript()
+    let atomicFileScript = ChromeBridge.atomicJSFileScript()
     let focusScript = ChromeBridge.focusTabScript(background: true)
-    check(atomicScript.contains("id of tItem") && focusScript.contains("id of tab k of w"), "ChromeBridge scripts support persistent AppleScript tab_id lookup")
+    let newTabScript = ChromeBridge.newTabScript(background: true)
+    check(
+        atomicScript.contains("((id of tItem) as text) = tIdStr") &&
+        atomicFileScript.contains("((id of tItem) as text) = tIdStr") &&
+        focusScript.contains("((id of tab k of w) as text) = tIdStr") &&
+        newTabScript.contains("(id of newTab) as text") &&
+        !atomicScript.contains("set tId to (item 4 of argv) as integer") &&
+        !newTabScript.contains("(id of newTab) as integer"),
+        "ChromeBridge AppleScript handlers compare tab_id/window_id as text to avoid 30-bit integer overflow"
+    )
 
     if let ctx = JSContext() {
         _ = ctx.evaluateScript("var location = { href: 'https://example.com/app' };")

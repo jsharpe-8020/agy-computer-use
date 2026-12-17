@@ -176,17 +176,17 @@ public final class ChromeBridge {
             set wCount to count of windows
             repeat with wIdx from 1 to wCount
                 set w to window wIdx
-                set wId to (id of w) as integer
+                set wId to (id of w) as text
                 set activeIdx to active tab index of w
                 set tCount to count of tabs of w
                 repeat with tIdx from 1 to tCount
                     set t to tab tIdx of w
-                    set tId to (id of t) as integer
+                    set tId to (id of t) as text
                     set u to URL of t
                     set ttl to title of t
                     set isAct to "false"
                     if tIdx = activeIdx then set isAct to "true"
-                    set rec to (wIdx as text) & us & (tIdx as text) & us & isAct & us & (wId as text) & us & (tId as text) & us & u & us & ttl
+                    set rec to (wIdx as text) & us & (tIdx as text) & us & isAct & us & wId & us & tId & us & u & us & ttl
                     if outList is "" then
                         set outList to rec
                     else
@@ -256,12 +256,12 @@ public final class ChromeBridge {
             on run argv
                 set wIdx to (item 1 of argv) as integer
                 set tIdx to (item 2 of argv) as integer
-                set tId to (item 3 of argv) as integer
+                set tIdStr to item 3 of argv
                 tell application "Google Chrome"
-                    if tId > 0 then
+                    if tIdStr is not "" and tIdStr is not "0" then
                         repeat with w in windows
                             repeat with k from 1 to (count of tabs of w)
-                                if (id of tab k of w) = tId then
+                                if ((id of tab k of w) as text) = tIdStr then
                                     set active tab index of w to k
                                     return (index of w as text) & "," & (k as text)
                                 end if
@@ -279,12 +279,12 @@ public final class ChromeBridge {
         on run argv
             set wIdx to (item 1 of argv) as integer
             set tIdx to (item 2 of argv) as integer
-            set tId to (item 3 of argv) as integer
+            set tIdStr to item 3 of argv
             tell application "Google Chrome"
-                if tId > 0 then
+                if tIdStr is not "" and tIdStr is not "0" then
                     repeat with w in windows
                         repeat with k from 1 to (count of tabs of w)
-                            if (id of tab k of w) = tId then
+                            if ((id of tab k of w) as text) = tIdStr then
                                 set active tab index of w to k
                                 set index of w to 1
                                 activate
@@ -418,11 +418,11 @@ public final class ChromeBridge {
                         set active tab index of targetWin to origTabIdx
                     end if
                     set actualWinIdx to index of targetWin
-                    set winId to (id of targetWin) as integer
-                    set tabId to (id of newTab) as integer
+                    set winId to (id of targetWin) as text
+                    set tabId to (id of newTab) as text
                     set us to character id 31
                     delay 0.08
-                    return (actualWinIdx as text) & us & (newIdx as text) & us & (title of newTab) & us & (URL of newTab) & us & (winId as text) & us & (tabId as text)
+                    return (actualWinIdx as text) & us & (newIdx as text) & us & (title of newTab) & us & (URL of newTab) & us & winId & us & tabId
                 end tell
             end run
             """#
@@ -454,11 +454,11 @@ public final class ChromeBridge {
                 end if
                 set index of targetWin to 1
                 activate
-                set winId to (id of targetWin) as integer
-                set tabId to (id of newTab) as integer
+                set winId to (id of targetWin) as text
+                set tabId to (id of newTab) as text
                 set us to character id 31
                 delay 0.08
-                return "1" & us & (newIdx as text) & us & (title of newTab) & us & (URL of newTab) & us & (winId as text) & us & (tabId as text)
+                return "1" & us & (newIdx as text) & us & (title of newTab) & us & (URL of newTab) & us & winId & us & tabId
             end tell
         end run
         """#
@@ -560,17 +560,17 @@ public final class ChromeBridge {
             set targetUrl to item 1 of argv
             set wIdx to (item 2 of argv) as integer
             set tIdx to (item 3 of argv) as integer
-            set tId to (item 4 of argv) as integer
+            set tIdStr to item 4 of argv
             set expNeedle to item 5 of argv
             tell application "Google Chrome"
                 if (count of windows) = 0 then error "NO_CHROME_WINDOW"
                 set targetWin to front window
                 set targetTab to active tab of targetWin
-                if tId > 0 then
+                if tIdStr is not "" and tIdStr is not "0" then
                     set foundTab to false
                     repeat with w in windows
                         repeat with tItem in tabs of w
-                            if (id of tItem) = tId then
+                            if ((id of tItem) as text) = tIdStr then
                                 set targetWin to w
                                 set targetTab to tItem
                                 set foundTab to true
@@ -1000,18 +1000,18 @@ public final class ChromeBridge {
             set jsPath to item 1 of argv
             set wIdx to (item 2 of argv) as integer
             set tIdx to (item 3 of argv) as integer
-            set tId to (item 4 of argv) as integer
+            set tIdStr to item 4 of argv
             set expNeedle to item 5 of argv
             set jsCode to read (POSIX file jsPath) as «class utf8»
             tell application "Google Chrome"
                 if (count of windows) = 0 then error "NO_CHROME_WINDOW"
                 set targetWin to front window
                 set t to active tab of targetWin
-                if tId > 0 then
+                if tIdStr is not "" and tIdStr is not "0" then
                     set foundTab to false
                     repeat with w in windows
                         repeat with tItem in tabs of w
-                            if (id of tItem) = tId then
+                            if ((id of tItem) as text) = tIdStr then
                                 set targetWin to w
                                 set t to tItem
                                 set foundTab to true
@@ -1437,17 +1437,17 @@ public final class ChromeBridge {
             set jsCode to item 1 of argv
             set wIdx to (item 2 of argv) as integer
             set tIdx to (item 3 of argv) as integer
-            set tId to (item 4 of argv) as integer
+            set tIdStr to item 4 of argv
             set expNeedle to item 5 of argv
             tell application "Google Chrome"
                 if (count of windows) = 0 then error "NO_CHROME_WINDOW"
                 set targetWin to front window
                 set t to active tab of targetWin
-                if tId > 0 then
+                if tIdStr is not "" and tIdStr is not "0" then
                     set foundTab to false
                     repeat with w in windows
                         repeat with tItem in tabs of w
-                            if (id of tItem) = tId then
+                            if ((id of tItem) as text) = tIdStr then
                                 set targetWin to w
                                 set t to tItem
                                 set foundTab to true
