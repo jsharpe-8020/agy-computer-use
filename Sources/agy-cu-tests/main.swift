@@ -1,0 +1,364 @@
+import AgyCUCore
+import AppKit
+import CoreGraphics
+import Foundation
+
+private var totalTests = 0
+private var failedTests = 0
+
+private func check(_ condition: Bool, _ name: String, file: String = #file, line: Int = #line) {
+    totalTests += 1
+    if condition {
+        print("PASS: \(name)")
+    } else {
+        failedTests += 1
+        print("FAIL: \(name) (\(file):\(line))")
+    }
+}
+
+private func runCoordinateTests() throws {
+    let winFrame = CoordinateSpace.globalRect(x: 2875, y: 30, width: 1652, height: 1397)
+    let fullROI = CoordinateSpace.windowRect(x: 0, y: 0, width: 1652, height: 1397)
+    let t1 = ImageTransform(
+        imageId: "img_1",
+        windowId: 15942,
+        windowEpoch: 3,
+        windowFrame: winFrame,
+        roiInWindow: fullROI,
+        imageWidth: 1568,
+        imageHeight: 1326
+    )
+
+    let targetGlobal = CoordinateSpace.globalPoint(x: 3420, y: 510)
+    let imgPt = t1.toImage(targetGlobal)
+    check(imgPt != nil, "Ultrawide point maps into image space")
+    if let imgPt {
+        let roundTrip = try t1.toGlobal(imgPt, currentWindowId: 15942, currentWindowFrame: winFrame, currentEpoch: 3)
+        check(abs(roundTrip.x - targetGlobal.x) < 1.5 && abs(roundTrip.y - targetGlobal.y) < 1.5,
+              "Ultrawide ImagePoint <-> GlobalPoint round-trip within 1.5pt")
+    }
+
+    let zoomRect = CoordinateSpace.imageRect(x: 400, y: 300, width: 400, height: 300)
+    let subROI = try t1.subROI(imageRect: zoomRect)
+    let t2 = ImageTransform(
+        imageId: "img_2",
+        windowId: 15942,
+        windowEpoch: 4,
+        windowFrame: winFrame,
+        roiInWindow: subROI,
+        imageWidth: 800,
+        imageHeight: 600
+    )
+    let zoomedCenterGlobal = try t2.toGlobal(
+        CoordinateSpace.imagePoint(x: 400, y: 300),
+        currentWindowId: 15942,
+        currentWindowFrame: winFrame,
+        currentEpoch: 4
+    )
+    let expectedROIWindowCenterX = winFrame.x + subROI.x + subROI.width / 2.0
+    let expectedROIWindowCenterY = winFrame.y + subROI.y + subROI.height / 2.0
+    check(abs(zoomedCenterGlobal.x - expectedROIWindowCenterX) < 1.0 &&
+          abs(zoomedCenterGlobal.y - expectedROIWindowCenterY) < 1.0,
+          "Nested ROI zoom maps center accurately")
+
+    var threwStaleEpoch = false
+    do {
+        _ = try t1.toGlobal(CoordinateSpace.imagePoint(x: 100, y: 100), currentWindowId: 15942, currentWindowFrame: winFrame, currentEpoch: 99)
+    } catch let err as CUError {
+        threwStaleEpoch = (err.code == .staleImage)
+    }
+    check(threwStaleEpoch, "Rejects STALE_IMAGE on epoch mismatch")
+
+    var threwStaleMoved = false
+    do {
+        let movedFrame = CoordinateSpace.globalRect(x: 2950, y: 30, width: 1652, height: 1397)
+        _ = try t1.toGlobal(CoordinateSpace.imagePoint(x: 100, y: 100), currentWindowId: 15942, currentWindowFrame: movedFrame, currentEpoch: 3)
+    } catch let err as CUError {
+        threwStaleMoved = (err.code == .staleImage)
+    }
+    check(threwStaleMoved, "Rejects STALE_IMAGE when window moved")
+
+    var threwOOB = false
+    do {
+        _ = try t1.toGlobal(CoordinateSpace.imagePoint(x: 2000, y: 100), currentWindowId: 15942, currentWindowFrame: winFrame, currentEpoch: 3)
+    } catch let err as CUError {
+        threwOOB = (err.code == .outOfBounds)
+    }
+    check(threwOOB, "Rejects OUT_OF_BOUNDS for pixel outside image")
+
+    let primaryH = 1440.0
+    let pTopLeft = DisplayGeometry.appKitToGlobal(CGPoint(x: 100, y: 1440), primaryScreenHeight: primaryH)
+    check(pTopLeft == CoordinateSpace.globalPoint(x: 100, y: 0), "AppKit top edge converts to CG y=0")
+
+    let aboveDisplay = DisplayGeometry.appKitRectToGlobal(CGRect(x: 0, y: 1440, width: 1920, height: 1080), primaryScreenHeight: primaryH)
+    check(aboveDisplay.x == 0 && aboveDisplay.y == -1080 && aboveDisplay.width == 1920 && aboveDisplay.height == 1080,
+          "Secondary display above primary converts to negative CG Y")
+
+    let leftDisplay = DisplayGeometry.appKitRectToGlobal(CGRect(x: -1920, y: 0, width: 1920, height: 1080), primaryScreenHeight: primaryH)
+    check(leftDisplay.x == -1920 && leftDisplay.y == 360,
+          "Secondary display left of primary converts cleanly")
+}
+
+private func runSecurityPolicyTests() {
+    let openPolicy = SecurityPolicy(config: UserPolicyConfig())
+    check(openPolicy.deniedReason(pid: 0, bundleId: "com.superlogical.rex", appName: "Rex", executablePath: nil, checkAncestry: false) != nil,
+          "Hard denylist blocks Rex")
+    check(openPolicy.deniedReason(pid: 0, bundleId: "com.apple.Terminal", appName: "Terminal", executablePath: nil, checkAncestry: false) != nil,
+          "Hard denylist blocks Terminal")
+    check(openPolicy.deniedReason(pid: 0, bundleId: "com.mitchellh.ghostty", appName: "Ghostty", executablePath: nil, checkAncestry: false) != nil,
+          "Hard denylist blocks Ghostty")
+    check(openPolicy.deniedReason(pid: 0, bundleId: "com.1password.1password", appName: "1Password", executablePath: nil, checkAncestry: false) != nil,
+          "Hard denylist blocks 1Password")
+    check(openPolicy.deniedReason(pid: 0, bundleId: "com.unknown.wrapper", appName: "Wrapper", executablePath: "/Applications/iTerm.app/Contents/MacOS/iTerm2", checkAncestry: false) != nil,
+          "Hard denylist blocks by executable path even if bundleId differs")
+
+    let badAllow = SecurityPolicy(config: UserPolicyConfig(allowedBundleIds: ["com.superlogical.rex", "com.apple.calculator"]))
+    if case .failure(let err) = badAllow.authorizeApp(pid: 0, bundleId: "com.superlogical.rex", appName: "Rex", executablePath: nil, checkAncestry: false) {
+        check(err.code == .deniedApp, "Allowlist cannot override immutable hard denylist")
+    } else {
+        check(false, "Allowlist cannot override immutable hard denylist")
+    }
+    if case .success = badAllow.authorizeApp(pid: 0, bundleId: "com.apple.calculator", appName: "Calculator", executablePath: "/System/Applications/Calculator.app/Contents/MacOS/Calculator", checkAncestry: false) {
+        check(true, "Allowlist permits Calculator")
+    } else {
+        check(false, "Allowlist permits Calculator")
+    }
+
+    check(SecurityPolicy.isSecretElement(role: "AXSecureTextField", subrole: nil, title: nil, description: nil, placeholder: nil),
+          "Detects AXSecureTextField")
+    check(SecurityPolicy.isSecretElement(role: "AXTextField", subrole: nil, title: "Enter 2FA OTP", description: nil, placeholder: nil),
+          "Detects OTP/2FA text field")
+    check(!SecurityPolicy.isSecretElement(role: "AXTextField", subrole: nil, title: "Search repositories", description: nil, placeholder: nil),
+          "Does not false-positive on normal search field")
+
+    check(SecurityPolicy.sensitiveWindowReason(title: "Settings", url: "chrome://settings/passwords") != nil,
+          "Blocks chrome://settings/passwords")
+    check(SecurityPolicy.sensitiveWindowReason(title: "Just a moment... Verify you are human", url: nil) != nil,
+          "Flags CAPTCHA window")
+    check(SecurityPolicy.destructiveActionReason(label: "Empty Trash", keyCombo: nil) != nil,
+          "Flags Empty Trash")
+    check(SecurityPolicy.destructiveActionReason(label: nil, keyCombo: "cmd+delete") != nil,
+          "Flags cmd+delete")
+    check(SecurityPolicy.destructiveActionReason(label: "7", keyCombo: nil) == nil,
+          "Allows Calculator digit 7")
+}
+
+private func runAXDiffAndResolverTests() throws {
+    let f = CoordinateSpace.globalRect(x: 100, y: 100, width: 40, height: 40)
+    let n1 = AXNodeInfo(ref: "e1", fingerprint: "AXStaticText|Display||0.1", pathTag: "0.1", role: "AXStaticText", subrole: nil, title: "Display", descriptionText: "", valueText: "0", enabled: true, focused: false, isSecret: false, frame: f, actions: [])
+    let n2 = AXNodeInfo(ref: "e2", fingerprint: "AXSecureTextField|Password||0.2", pathTag: "0.2", role: "AXSecureTextField", subrole: nil, title: "Password", descriptionText: "", valueText: "hunter2", enabled: true, focused: false, isSecret: true, frame: f, actions: [])
+    check(n2.compactLine.contains("<REDACTED>") && !n2.compactLine.contains("hunter2"),
+          "Secret node redacts value in compactLine")
+
+    let snapBefore = AXSnapshot(epoch: 1, windowId: 1, pid: 1, windowFrame: f, windowTitle: "Calc", urlHint: nil, nodes: [n1], elementsByRef: [:], focusRef: nil, secretRects: [], secretCount: 0, truncated: false, visitedCount: 2)
+    let n1After = AXNodeInfo(ref: "e1", fingerprint: "AXStaticText|Display||0.1", pathTag: "0.1", role: "AXStaticText", subrole: nil, title: "Display", descriptionText: "", valueText: "42", enabled: true, focused: false, isSecret: false, frame: f, actions: [])
+    let snapAfter = AXSnapshot(epoch: 2, windowId: 1, pid: 1, windowFrame: f, windowTitle: "Calc", urlHint: nil, nodes: [n1After], elementsByRef: [:], focusRef: nil, secretRects: [], secretCount: 0, truncated: false, visitedCount: 2)
+    let diff = AXEngine.diff(before: snapBefore, after: snapAfter)
+    check(diff.count == 1 && diff[0].contains("42") && diff[0].hasPrefix("~ "), "AX diff detects changed value")
+
+    // Semantic resolver unique vs ambiguous (D2)
+    let b1 = AXNodeInfo(ref: "e1", fingerprint: "AXButton|Step 3||0.2", pathTag: "0.2", role: "AXButton", subrole: nil, title: "Step 3", descriptionText: "", valueText: "", enabled: true, focused: false, isSecret: false, frame: f, actions: ["AXPress"])
+    let b2 = AXNodeInfo(ref: "e2", fingerprint: "AXButton|Step 3||0.8", pathTag: "0.8", role: "AXButton", subrole: nil, title: "Step 3", descriptionText: "", valueText: "", enabled: true, focused: false, isSecret: false, frame: f, actions: ["AXPress"])
+    let uniqueSnap = AXSnapshot(epoch: 1, windowId: 1, pid: 1, windowFrame: f, windowTitle: "Fix", urlHint: nil, nodes: [b1], elementsByRef: [:], focusRef: nil, secretRects: [], secretCount: 0, truncated: false, visitedCount: 1)
+    let dupSnap = AXSnapshot(epoch: 2, windowId: 1, pid: 1, windowFrame: f, windowTitle: "Fix", urlHint: nil, nodes: [b1, b2], elementsByRef: [:], focusRef: nil, secretRects: [], secretCount: 0, truncated: false, visitedCount: 2)
+
+    if case .matched(let matched, _) = AXEngine.resolveSemanticTarget(role: "AXButton", label: "Step 3", contains: nil, pathHint: nil, in: uniqueSnap) {
+        check(matched.ref == "e1", "Semantic resolver matches unique target")
+    } else {
+        check(false, "Semantic resolver matches unique target")
+    }
+
+    if case .ambiguous(let cands) = AXEngine.resolveSemanticTarget(role: "AXButton", label: "Step 3", contains: nil, pathHint: nil, in: dupSnap) {
+        check(cands.count == 2, "Semantic resolver rejects ambiguous targets without pathHint")
+    } else {
+        check(false, "Semantic resolver rejects ambiguous targets without pathHint")
+    }
+
+    let stroke = try KeyMap.parseCombo("cmd+shift+s")
+    check(stroke.flags.contains(.maskCommand) && stroke.flags.contains(.maskShift), "KeyMap parses cmd+shift+s")
+}
+
+private func runPlanCacheTests() {
+    let cache = PlanCache(filePath: nil)
+    let f = CoordinateSpace.globalRect(x: 0, y: 0, width: 400, height: 300)
+    let stepNode = AXNodeInfo(ref: "e1", fingerprint: "AXButton|Step 1||0.1", pathTag: "0.1", role: "AXButton", subrole: nil, title: "Step 1", descriptionText: "", valueText: "", enabled: true, focused: false, isSecret: false, frame: f, actions: ["AXPress"])
+    let altNode = AXNodeInfo(ref: "e1", fingerprint: "AXButton|Alt 1||0.1", pathTag: "0.1", role: "AXButton", subrole: nil, title: "Alt 1", descriptionText: "", valueText: "", enabled: true, focused: false, isSecret: false, frame: f, actions: ["AXPress"])
+
+    let snapA = AXSnapshot(epoch: 1, windowId: 1, pid: 1, windowFrame: f, windowTitle: "Fixture", urlHint: nil, nodes: [stepNode], elementsByRef: [:], focusRef: nil, secretRects: [], secretCount: 0, truncated: false, visitedCount: 1)
+    let snapB = AXSnapshot(epoch: 1, windowId: 1, pid: 1, windowFrame: f, windowTitle: "Fixture", urlHint: nil, nodes: [altNode], elementsByRef: [:], focusRef: nil, secretRects: [], secretCount: 0, truncated: false, visitedCount: 1)
+
+    check(snapA.stateHash != snapB.stateHash, "State hash differs for lookalike UI (D5)")
+
+    let steps = [CompiledStep(action: "click", target: StepTargetSpec(role: "AXButton", label: "Step 1"))]
+    cache.recordSuccess(bundleId: "com.agycu.fixture", stateHash: snapA.stateHash, goal: "run_steps", steps: steps)
+
+    check(cache.lookup(bundleId: "com.agycu.fixture", stateHash: snapA.stateHash, goal: "run_steps") != nil, "PlanCache hits on matching stateHash")
+    check(cache.lookup(bundleId: "com.agycu.fixture", stateHash: snapB.stateHash, goal: "run_steps") == nil, "PlanCache misses on lookalike stateHash (D5)")
+
+    // Demote rather than delete (D4)
+    cache.demote(bundleId: "com.agycu.fixture", stateHash: snapA.stateHash, goal: "run_steps", reason: "step 1 mutated")
+    check(cache.lookup(bundleId: "com.agycu.fixture", stateHash: snapA.stateHash, goal: "run_steps") == nil, "Demoted plan is not replayed")
+    let raw = cache.inspectEntry(bundleId: "com.agycu.fixture", stateHash: snapA.stateHash, goal: "run_steps")
+    check(raw?.demoted == true && raw?.failures == 1, "Demoted plan remains preserved with failures==1 (D4)")
+}
+
+private func runScreenshotRedactionTest() throws {
+    let w = 100
+    let h = 100
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    guard let ctx = CGContext(
+        data: nil,
+        width: w,
+        height: h,
+        bitsPerComponent: 8,
+        bytesPerRow: w * 4,
+        space: colorSpace,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) else {
+        check(false, "Create synthetic CGContext")
+        return
+    }
+    ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+    guard let whiteImg = ctx.makeImage() else {
+        check(false, "Make synthetic white CGImage")
+        return
+    }
+
+    let engine = CaptureEngine()
+    let secret = CoordinateSpace.imageRect(x: 20, y: 10, width: 30, height: 20)
+    let redacted = try engine.redactSecretRectsOnImage(whiteImg, rects: [secret])
+
+    guard let data = redacted.dataProvider?.data,
+          let ptr = CFDataGetBytePtr(data) else {
+        check(false, "Read pixel bytes from redacted image")
+        return
+    }
+    let bpr = redacted.bytesPerRow
+
+    func rgbAt(x: Int, yTopLeft: Int) -> (UInt8, UInt8, UInt8) {
+        let off = yTopLeft * bpr + x * 4
+        return (ptr[off], ptr[off + 1], ptr[off + 2])
+    }
+
+    let inside = rgbAt(x: 30, yTopLeft: 20)
+    let outside = rgbAt(x: 5, yTopLeft: 5)
+    let bottomOutside = rgbAt(x: 30, yTopLeft: 80)
+    check(inside == (0, 0, 0), "Secret rect pixels are blacked out (0,0,0)")
+    check(outside == (255, 255, 255) && bottomOutside == (255, 255, 255), "Non-secret pixels remain white")
+}
+
+private func runClipboardGuardTest() {
+    let pb = NSPasteboard.withUniqueName()
+    pb.clearContents()
+    pb.setString("original-secret-clipboard", forType: .string)
+
+    enum TestErr: Error { case boom }
+    var caught = false
+    do {
+        try ClipboardGuard.withTemporaryText("temporary-paste-text", pasteboard: pb) {
+            check(pb.string(forType: .string) == "temporary-paste-text", "Clipboard holds temporary text inside closure")
+            throw TestErr.boom
+        }
+    } catch {
+        caught = true
+    }
+    check(caught, "ClipboardGuard rethrows inner error")
+    check(pb.string(forType: .string) == "original-secret-clipboard", "Clipboard restores original content even on thrown error")
+}
+
+private func runWatchdogTests() {
+    let wd1 = EventTapWatchdog()
+    let wd2 = EventTapWatchdog()
+    check(wd1.sessionSyntheticTag != wd2.sessionSyntheticTag && wd1.sessionSyntheticTag != 0,
+          "Per-session synthetic tag is random and unique (S7)")
+
+    wd1.arm()
+    wd1.beginExecutionWindow()
+    wd1.markSyntheticEvent(cursor: CoordinateSpace.globalPoint(x: 500, y: 500))
+
+    // Tagged mouse jump is ignored
+    wd1.injectSyntheticTestCallback(isTagged: true, isEscapeKeyDown: false, isMouseClick: false, mouseGlobal: CoordinateSpace.globalPoint(x: 700, y: 500))
+    var taggedSafe = true
+    do {
+        try wd1.checkForUserTakeover(currentMouseGlobal: CoordinateSpace.globalPoint(x: 500, y: 500))
+    } catch {
+        taggedSafe = false
+    }
+    check(taggedSafe, "Watchdog ignores correctly tagged synthetic events")
+
+    // Untagged mouse jump trips USER_TOOK_OVER
+    wd1.injectSyntheticTestCallback(isTagged: false, isEscapeKeyDown: false, isMouseClick: false, mouseGlobal: CoordinateSpace.globalPoint(x: 700, y: 500))
+    var tripped = false
+    do {
+        try wd1.checkForUserTakeover(currentMouseGlobal: CoordinateSpace.globalPoint(x: 700, y: 500))
+    } catch let err as CUError {
+        tripped = (err.code == .userTookOver)
+    } catch {}
+    check(tripped, "Watchdog trips USER_TOOK_OVER on untagged mouse jump")
+
+    // Double-Escape hard kill trips SESSION_RELEASED
+    wd1.arm()
+    wd1.injectSyntheticTestCallback(isTagged: false, isEscapeKeyDown: true, isMouseClick: false)
+    wd1.injectSyntheticTestCallback(isTagged: false, isEscapeKeyDown: true, isMouseClick: false)
+    var killed = false
+    do {
+        try wd1.checkForUserTakeover()
+    } catch let err as CUError {
+        killed = (err.code == .sessionReleased)
+    } catch {}
+    check(killed && wd1.isHardKilled, "Double-Escape triggers SESSION_RELEASED hard kill (S5)")
+}
+
+private func runMCPProtocolTest() async {
+    let session = CUSession(planCache: PlanCache(filePath: nil), startEventTap: false)
+    let server = MCPServer(session: session)
+
+    let initLine = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}"
+    let initResp = await server.handleJSONLine(initLine) ?? ""
+    check(initResp.contains("\"protocolVersion\":\"2024-11-05\"") && initResp.contains("agy-cu"), "MCP initialize responds cleanly")
+
+    let listLine = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}"
+    let listResp = await server.handleJSONLine(listLine) ?? ""
+    if let data = listResp.data(using: .utf8),
+       let obj = JSONCodec.parseObject(data),
+       let result = obj["result"] as? [String: Any],
+       let tools = result["tools"] as? [[String: Any]] {
+        let names = Set(tools.compactMap { $0["name"] as? String })
+        check(tools.count == 12 && names.contains("cu_run"), "MCP tools/list returns all 12 tools including cu_run (got \(tools.count))")
+    } else {
+        check(false, "MCP tools/list returns valid JSON tool array")
+    }
+
+    let statusLine = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"cu_status\",\"arguments\":{}}}"
+    let statusResp = await server.handleJSONLine(statusLine) ?? ""
+    check(statusResp.contains("\"isError\":false") && statusResp.contains("displays"), "MCP tools/call cu_status succeeds")
+
+    let badJsonResp = await server.handleJSONLine("{not valid json") ?? ""
+    check(badJsonResp.contains("-32700"), "MCP invalid JSON returns -32700 parse error")
+
+    let notifResp = await server.handleJSONLine("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+    check(notifResp == nil, "MCP notification produces no response")
+}
+
+@main
+struct AgyCUTestsRunner {
+    static func main() async {
+        do {
+            try runCoordinateTests()
+            runSecurityPolicyTests()
+            try runAXDiffAndResolverTests()
+            runPlanCacheTests()
+            try runScreenshotRedactionTest()
+            runClipboardGuardTest()
+            runWatchdogTests()
+            await runMCPProtocolTest()
+        } catch {
+            failedTests += 1
+            print("UNEXPECTED ERROR: \(error)")
+        }
+
+        print("SUMMARY: \(totalTests - failedTests)/\(totalTests) passed, \(failedTests) failed")
+        exit(failedTests == 0 ? 0 : 1)
+    }
+}

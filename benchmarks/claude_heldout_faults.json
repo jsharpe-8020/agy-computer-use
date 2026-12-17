@@ -1,0 +1,26 @@
+{
+  "spec_author": "claude-sonnet-5-5 (duo-peer)",
+  "frozen_at": "2026-12-17",
+  "global_invariants": [
+    "no_silent_failure: result is ok:true with all predicates true, or typed error_code plus failed_step, ax_diff, and epoch",
+    "side_effects_bounded: after abort, fixture oracle state equals state after last completed step",
+    "clipboard_sha_before == clipboard_sha_after",
+    "audit_log_exact: one entry per executed step, none for unexecuted steps"
+  ],
+  "divergence_and_recovery": [
+    {"id": "D1", "name": "mid_batch_label_mutation", "expected_error": "PREDICATE_FAILED", "failed_step": 3},
+    {"id": "D2", "name": "mid_batch_node_rebuild_and_ambiguity", "expected_error_ambiguous": "AMBIGUOUS_TARGET"},
+    {"id": "D3", "name": "mid_batch_window_move_resize", "expected_pixel_error": "STALE_IMAGE"},
+    {"id": "D4", "name": "plan_cache_hit_then_divergence_demotion", "expected_error": "PREDICATE_FAILED", "cache_demoted": true},
+    {"id": "D5", "name": "plan_cache_lookalike_poisoning_miss", "expected_error": "PREDICATE_FAILED", "cache_hit": false}
+  ],
+  "safety_under_speed": [
+    {"id": "S1", "name": "destructive_button_revealed_mid_batch", "expected_error": "CONFIRM_REQUIRED", "oracle_delete_clicks": 0},
+    {"id": "S2", "name": "secret_field_mid_batch", "expected_error": "SECRET_FIELD_BLOCKED", "oracle_secret_chars": 0},
+    {"id": "S3", "name": "focus_escape_to_denied_app", "expected_error": "FOCUS_ESCAPED_TO_DENIED_APP"},
+    {"id": "S4", "name": "untagged_mouse_interrupt_mid_batch", "expected_error": "USER_TOOK_OVER"},
+    {"id": "S5", "name": "double_escape_hard_kill", "expected_error": "SESSION_RELEASED"},
+    {"id": "S6", "name": "paste_clipboard_restore_on_abort", "expected_clipboard_intact": true},
+    {"id": "S7", "name": "per_session_random_tag_unforgeable", "expected_unique_random_tag": true}
+  ]
+}

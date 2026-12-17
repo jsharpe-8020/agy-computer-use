@@ -1,0 +1,740 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import CryptoKit
+import Foundation
+
+@_silgen_name("_AXUIElementGetWindow")
+private func agy_AXUIElementGetWindow(_ element: AXUIElement, _ windowID: UnsafeMutablePointer<CGWindowID>) -> AXError
+
+/// Metadata describing a visible application window on screen.
+public struct WindowDescriptor: Sendable {
+    public let windowId: CGWindowID
+    public let pid: pid_t
+    public let bundleId: String
+    public let appName: String
+    public let title: String
+    public let frame: GlobalRect
+    public let isFrontmost: Bool
+    public let allowed: Bool
+    public let deniedReason: String?
+
+    public func toDict() -> [String: Any] {
+        var dict: [String: Any] = [
+            "window_id": Int(windowId),
+            "pid": Int(pid),
+            "bundle_id": bundleId,
+            "app_name": appName,
+            "title": title,
+            "frame": frame.toArray(),
+            "is_frontmost": isFrontmost,
+            "allowed": allowed
+        ]
+        if let reason = deniedReason {
+            dict["denied_reason"] = reason
+        }
+        return dict
+    }
+}
+
+/// Compact semantic representation of one Accessibility element inside a window.
+public struct AXNodeInfo: Sendable {
+    public let ref: String
+    public let fingerprint: String
+    public let pathTag: String
+    public let role: String
+    public let subrole: String?
+    public let title: String
+    public let descriptionText: String
+    public let valueText: String
+    public let enabled: Bool
+    public let focused: Bool
+    public let isSecret: Bool
+    public let frame: GlobalRect
+    public let actions: [String]
+
+    public init(
+        ref: String,
+        fingerprint: String,
+        pathTag: String = "",
+        role: String,
+        subrole: String?,
+        title: String,
+        descriptionText: String,
+        valueText: String,
+        enabled: Bool,
+        focused: Bool,
+        isSecret: Bool,
+        frame: GlobalRect,
+        actions: [String]
+    ) {
+        self.ref = ref
+        self.fingerprint = fingerprint
+        self.pathTag = pathTag
+        self.role = role
+        self.subrole = subrole
+        self.title = title
+        self.descriptionText = descriptionText
+        self.valueText = valueText
+        self.enabled = enabled
+        self.focused = focused
+        self.isSecret = isSecret
+        self.frame = frame
+        self.actions = actions
+    }
+
+    public var bestLabel: String {
+        if !title.isEmpty { return title }
+        if !descriptionText.isEmpty { return descriptionText }
+        if !valueText.isEmpty && !isSecret { return valueText }
+        return ""
+    }
+
+    public var compactLine: String {
+        let shortRole = role.hasPrefix("AX") ? String(role.dropFirst(2)) : role
+        var parts: [String] = [ref, shortRole]
+        let label = bestLabel
+        if !label.isEmpty {
+            let clipped = label.count > 64 ? String(label.prefix(61)) + "..." : label
+            parts.append("\"\(clipped.replacingOccurrences(of: "\"", with: "\\\""))\"")
+        }
+        if !valueText.isEmpty && valueText != label {
+            let val = isSecret ? "<REDACTED>" : (valueText.count > 48 ? String(valueText.prefix(45)) + "..." : valueText)
+            parts.append("val=\"\(val.replacingOccurrences(of: "\"", with: "\\\""))\"")
+        }
+        parts.append("[\(Int(frame.x.rounded())),\(Int(frame.y.rounded())),\(Int(frame.width.rounded())),\(Int(frame.height.rounded()))]")
+        if !actions.isEmpty {
+            let shortActions = actions
+                .filter { !$0.contains("Target:0x0") && !$0.contains("\n") }
+                .map { $0.hasPrefix("AX") ? String($0.dropFirst(2)) : $0 }
+            if !shortActions.isEmpty {
+                parts.append("act=\(shortActions.joined(separator: ","))")
+            }
+        }
+        if !enabled { parts.append("disabled") }
+        if focused { parts.append("focused") }
+        if isSecret { parts.append("SECRET") }
+        return parts.joined(separator: " ")
+    }
+
+    public func toDict() -> [String: Any] {
+        [
+            "ref": ref,
+            "role": role,
+            "subrole": subrole ?? "",
+            "path": pathTag,
+            "title": title,
+            "description": descriptionText,
+            "value": isSecret ? "<REDACTED>" : valueText,
+            "enabled": enabled,
+            "focused": focused,
+            "is_secret": isSecret,
+            "frame": frame.toArray(),
+            "actions": actions
+        ]
+    }
+}
+
+/// Result of deterministic semantic element lookup (role + label + optional path hint).
+public enum SemanticMatchResult {
+    case matched(AXNodeInfo, AXUIElement?)
+    case ambiguous([AXNodeInfo])
+    case notFound
+}
+
+/// Captured Accessibility snapshot for one window at a specific epoch.
+public final class AXSnapshot {
+    public let epoch: Int
+    public let windowId: CGWindowID
+    public let pid: pid_t
+    public let windowFrame: GlobalRect
+    public let windowTitle: String
+    public let urlHint: String?
+    public let nodes: [AXNodeInfo]
+    public let elementsByRef: [String: AXUIElement]
+    public let focusRef: String?
+    public let secretRects: [GlobalRect]
+    public let secretCount: Int
+    public let truncated: Bool
+    public let visitedCount: Int
+    public let stateHash: String
+
+    public init(
+        epoch: Int,
+        windowId: CGWindowID,
+        pid: pid_t,
+        windowFrame: GlobalRect,
+        windowTitle: String,
+        urlHint: String?,
+        nodes: [AXNodeInfo],
+        elementsByRef: [String: AXUIElement],
+        focusRef: String?,
+        secretRects: [GlobalRect],
+        secretCount: Int,
+        truncated: Bool,
+        visitedCount: Int
+    ) {
+        self.epoch = epoch
+        self.windowId = windowId
+        self.pid = pid
+        self.windowFrame = windowFrame
+        self.windowTitle = windowTitle
+        self.urlHint = urlHint
+        self.nodes = nodes
+        self.elementsByRef = elementsByRef
+        self.focusRef = focusRef
+        self.secretRects = secretRects
+        self.secretCount = secretCount
+        self.truncated = truncated
+        self.visitedCount = visitedCount
+        self.stateHash = AXSnapshot.computeStateHash(windowTitle: windowTitle, nodes: nodes)
+    }
+
+    /// Compute a deterministic SHA-256 hash over window structure (roles, labels, paths) to guard plan-cache replay.
+    public static func computeStateHash(windowTitle: String, nodes: [AXNodeInfo]) -> String {
+        var lines: [String] = ["TITLE|\(windowTitle)"]
+        lines.reserveCapacity(nodes.count + 1)
+        for n in nodes {
+            lines.append("\(n.role)|\(n.title)|\(n.descriptionText)|\(n.pathTag)")
+        }
+        let joined = lines.joined(separator: "\n")
+        let digest = SHA256.hash(data: Data(joined.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+/// Pure AX semantic tree engine, window enumerator, ref table builder, semantic resolver, and snapshot differ.
+public final class AXEngine {
+    public static let interactiveRoles: Set<String> = [
+        "AXButton", "AXTextField", "AXSecureTextField", "AXTextArea",
+        "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXComboBox",
+        "AXSlider", "AXMenuItem", "AXMenuButton", "AXTab", "AXLink",
+        "AXDisclosureTriangle", "AXIncrementor", "AXSwitch", "AXSegmentedControl",
+        "AXToolbar", "AXSearchField", "AXCell"
+    ]
+
+    public static let displayRoles: Set<String> = [
+        "AXStaticText", "AXHeading", "AXImage", "AXProgressIndicator"
+    ]
+
+    public init() {}
+
+    public func isTrusted() -> Bool {
+        AXIsProcessTrusted()
+    }
+
+    public func isElementAlive(_ el: AXUIElement) -> Bool {
+        var value: AnyObject?
+        return AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &value) == .success
+    }
+
+    /// Query live active application via WindowServer z-order FIRST (never caches/freezes in CLI),
+    /// falling back to `NSWorkspace.runningApplications` only if WindowServer returns no layer-0 window.
+    public static func liveFrontmostApp() -> NSRunningApplication? {
+        let opts: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        if let list = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] {
+            for w in list {
+                if (w[kCGWindowLayer as String] as? Int ?? -1) == 0,
+                   let pid = w[kCGWindowOwnerPID as String] as? Int, pid > 0,
+                   let app = NSRunningApplication(processIdentifier: pid_t(pid)) {
+                    return app
+                }
+            }
+        }
+        if let active = NSWorkspace.shared.runningApplications.first(where: { $0.isActive }) {
+            return active
+        }
+        return NSWorkspace.shared.frontmostApplication
+    }
+
+    public func frontmostAppInfo() -> (pid: pid_t, bundleId: String, appName: String)? {
+        guard let front = AXEngine.liveFrontmostApp() else { return nil }
+        return (
+            front.processIdentifier,
+            front.bundleIdentifier ?? "",
+            front.localizedName ?? ""
+        )
+    }
+
+    /// Enumerate visible on-screen windows with policy status.
+    public func listWindows(policy: SecurityPolicy) -> [WindowDescriptor] {
+        let frontPid = AXEngine.liveFrontmostApp()?.processIdentifier ?? -1
+
+        let cgOpts: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        let rawList = (CGWindowListCopyWindowInfo(cgOpts, kCGNullWindowID) as? [[String: Any]]) ?? []
+        var cgByWid: [CGWindowID: (layer: Int, ownerPid: pid_t, ownerName: String, title: String, bounds: GlobalRect)] = [:]
+        var orderedWids: [CGWindowID] = []
+
+        for entry in rawList {
+            let layer = entry[kCGWindowLayer as String] as? Int ?? -1
+            guard layer == 0 else { continue }
+            guard let widNum = entry[kCGWindowNumber as String] as? UInt32 else { continue }
+            let wid = CGWindowID(widNum)
+            let ownerPid = pid_t(entry[kCGWindowOwnerPID as String] as? Int ?? 0)
+            let ownerName = entry[kCGWindowOwnerName as String] as? String ?? ""
+            let title = entry[kCGWindowName as String] as? String ?? ""
+            var rect = GlobalRect(x: 0, y: 0, width: 0, height: 0)
+            if let boundsDict = entry[kCGWindowBounds as String] as? [String: Any],
+               let cgRect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) {
+                rect = GlobalRect(x: Double(cgRect.origin.x), y: Double(cgRect.origin.y), width: Double(cgRect.size.width), height: Double(cgRect.size.height))
+            }
+            guard rect.width >= 20, rect.height >= 20 else { continue }
+            cgByWid[wid] = (layer, ownerPid, ownerName, title, rect)
+            orderedWids.append(wid)
+        }
+
+        var axMetaByWid: [CGWindowID: (title: String, frame: GlobalRect)] = [:]
+        if isTrusted() {
+            for app in NSWorkspace.shared.runningApplications where app.activationPolicy != .prohibited {
+                let appEl = AXUIElementCreateApplication(app.processIdentifier)
+                if let wins = copyAttribute(appEl, kAXWindowsAttribute) as? [AXUIElement] {
+                    for w in wins {
+                        var wid: CGWindowID = 0
+                        if agy_AXUIElementGetWindow(w, &wid) == .success, wid != 0 {
+                            let t = (copyAttribute(w, kAXTitleAttribute) as? String) ?? ""
+                            let f = copyFrame(w) ?? GlobalRect(x: 0, y: 0, width: 0, height: 0)
+                            axMetaByWid[wid] = (t, f)
+                        }
+                    }
+                }
+            }
+        }
+
+        var descriptors: [WindowDescriptor] = []
+        for wid in orderedWids {
+            guard let cg = cgByWid[wid] else { continue }
+            let app = NSRunningApplication(processIdentifier: cg.ownerPid)
+            let bundleId = app?.bundleIdentifier ?? ""
+            let appName = app?.localizedName ?? cg.ownerName
+            let exePath = SecurityPolicy.executablePath(for: cg.ownerPid)
+            let axTitle = axMetaByWid[wid]?.title ?? ""
+            let title = !axTitle.isEmpty ? axTitle : cg.title
+            let auth = policy.authorizeApp(
+                pid: cg.ownerPid,
+                bundleId: bundleId,
+                appName: appName,
+                executablePath: exePath,
+                checkAncestry: true
+            )
+            let allowed: Bool
+            let deniedReason: String?
+            switch auth {
+            case .success:
+                allowed = true
+                deniedReason = nil
+            case .failure(let err):
+                allowed = false
+                deniedReason = err.message
+            }
+            descriptors.append(WindowDescriptor(
+                windowId: wid,
+                pid: cg.ownerPid,
+                bundleId: bundleId,
+                appName: appName,
+                title: title,
+                frame: cg.bounds,
+                isFrontmost: cg.ownerPid == frontPid,
+                allowed: allowed,
+                deniedReason: deniedReason
+            ))
+        }
+
+        return descriptors
+    }
+
+    /// Resolve a specific window by `windowId` or `bundleId` and enforce policy.
+    public func resolveWindow(
+        windowId: CGWindowID?,
+        bundleId: String?,
+        policy: SecurityPolicy
+    ) throws -> (descriptor: WindowDescriptor, axWindow: AXUIElement) {
+        guard isTrusted() else {
+            throw CUError(
+                .needsPermission,
+                "Accessibility permission (AXIsProcessTrusted) is required. Enable Accessibility for your terminal host in System Settings -> Privacy & Security -> Accessibility."
+            )
+        }
+
+        let windows = listWindows(policy: policy)
+        let targetDesc: WindowDescriptor?
+        if let wid = windowId {
+            targetDesc = windows.first(where: { $0.windowId == wid })
+        } else if let bid = bundleId?.lowercased(), !bid.isEmpty {
+            targetDesc = windows.first(where: { $0.bundleId.lowercased() == bid && $0.isFrontmost })
+                ?? windows.first(where: { $0.bundleId.lowercased() == bid })
+        } else {
+            throw CUError(.invalidParams, "Provide either window_id or bundle_id to scope.")
+        }
+
+        guard let desc = targetDesc else {
+            throw CUError(.outOfScope, "No visible on-screen window matched \(windowId.map { "window_id=\($0)" } ?? "bundle_id=\(bundleId ?? "")").")
+        }
+
+        if !desc.allowed {
+            throw CUError(.deniedApp, desc.deniedReason ?? "Target application is denied.", details: [
+                "bundle_id": desc.bundleId,
+                "app_name": desc.appName,
+                "window_id": Int(desc.windowId)
+            ])
+        }
+
+        let appEl = AXUIElementCreateApplication(desc.pid)
+        guard let axWins = copyAttribute(appEl, kAXWindowsAttribute) as? [AXUIElement] else {
+            throw CUError(.actionFailed, "Failed to read AX windows for \(desc.appName) (pid \(desc.pid)).")
+        }
+
+        for w in axWins {
+            var wid: CGWindowID = 0
+            if agy_AXUIElementGetWindow(w, &wid) == .success, wid == desc.windowId {
+                return (desc, w)
+            }
+        }
+
+        if axWins.count == 1, let first = axWins.first {
+            return (desc, first)
+        }
+
+        throw CUError(.outOfScope, "Could not bind AXUIElement for window_id \(desc.windowId).")
+    }
+
+    /// Refresh live geometry/title for an already-scoped window without re-listing everything.
+    public func refreshWindowDescriptor(
+        windowId: CGWindowID,
+        pid: pid_t,
+        axWindow: AXUIElement,
+        policy: SecurityPolicy
+    ) throws -> WindowDescriptor {
+        let app = NSRunningApplication(processIdentifier: pid)
+        let bundleId = app?.bundleIdentifier ?? ""
+        let appName = app?.localizedName ?? ""
+        let exePath = SecurityPolicy.executablePath(for: pid)
+        if case .failure(let err) = policy.authorizeApp(pid: pid, bundleId: bundleId, appName: appName, executablePath: exePath, checkAncestry: true) {
+            throw err
+        }
+
+        let title = (copyAttribute(axWindow, kAXTitleAttribute) as? String) ?? ""
+        let frame = copyFrame(axWindow) ?? windowBoundsFromWindowServer(windowId)
+        guard let resolvedFrame = frame, resolvedFrame.width >= 10, resolvedFrame.height >= 10 else {
+            throw CUError(.outOfScope, "Scoped window \(windowId) is no longer visible or was closed.")
+        }
+        let frontPid = AXEngine.liveFrontmostApp()?.processIdentifier ?? -1
+        return WindowDescriptor(
+            windowId: windowId,
+            pid: pid,
+            bundleId: bundleId,
+            appName: appName,
+            title: title,
+            frame: resolvedFrame,
+            isFrontmost: pid == frontPid,
+            allowed: true,
+            deniedReason: nil
+        )
+    }
+
+    private func windowBoundsFromWindowServer(_ windowId: CGWindowID) -> GlobalRect? {
+        let opts: CGWindowListOption = [.optionIncludingWindow]
+        guard let list = CGWindowListCopyWindowInfo(opts, windowId) as? [[String: Any]],
+              let entry = list.first,
+              let boundsDict = entry[kCGWindowBounds as String] as? [String: Any],
+              let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) else {
+            return nil
+        }
+        return GlobalRect(x: Double(rect.origin.x), y: Double(rect.origin.y), width: Double(rect.size.width), height: Double(rect.size.height))
+    }
+
+    /// Capture a bounded semantic AX snapshot of the target window.
+    public func captureSnapshot(
+        windowId: CGWindowID,
+        pid: pid_t,
+        axWindow: AXUIElement,
+        epoch: Int,
+        query: String? = nil,
+        maxNodes: Int = 150,
+        verbose: Bool = false,
+        enableEnhancedUI: Bool = false
+    ) -> AXSnapshot {
+        let appEl = AXUIElementCreateApplication(pid)
+        if enableEnhancedUI {
+            AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+            AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        }
+
+        let windowTitle = (copyAttribute(axWindow, kAXTitleAttribute) as? String) ?? ""
+        let windowFrame = copyFrame(axWindow) ?? windowBoundsFromWindowServer(windowId) ?? GlobalRect(x: 0, y: 0, width: 0, height: 0)
+
+        var focusedEl: AXUIElement?
+        if let f = copyAttribute(appEl, kAXFocusedUIElementAttribute) {
+            focusedEl = (f as! AXUIElement)
+        }
+
+        var nodes: [AXNodeInfo] = []
+        var elementsByRef: [String: AXUIElement] = [:]
+        var focusRef: String?
+        var secretRects: [GlobalRect] = []
+        var secretCount = 0
+        var urlHint: String?
+
+        let queryLower = query?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let hasQuery = !(queryLower ?? "").isEmpty
+
+        let maxVisited = 4000
+        let maxDepth = 18
+        var visited = 0
+        var truncated = false
+        var refCounter = 0
+
+        var stack: [(AXUIElement, Int, String)] = [(axWindow, 0, "0")]
+
+        while let (el, depth, pathTag) = stack.popLast() {
+            visited += 1
+            if visited > maxVisited || nodes.count >= maxNodes {
+                truncated = true
+                break
+            }
+
+            let role = (copyAttribute(el, kAXRoleAttribute) as? String) ?? "AXUnknown"
+            let subrole = copyAttribute(el, kAXSubroleAttribute) as? String
+            let title = cleanString(copyAttribute(el, kAXTitleAttribute))
+            let desc = cleanString(copyAttribute(el, kAXDescriptionAttribute))
+            let placeholder = cleanString(copyAttribute(el, kAXPlaceholderValueAttribute))
+            let rawValue = stringifyAXValue(copyAttribute(el, kAXValueAttribute))
+            let enabled = (copyAttribute(el, kAXEnabledAttribute) as? Bool) ?? true
+            let actions = copyActionNames(el)
+            let elFrame = copyFrame(el) ?? GlobalRect(x: 0, y: 0, width: 0, height: 0)
+
+            if urlHint == nil,
+               (role == "AXTextField" || role == "AXComboBox"),
+               (title.lowercased().contains("address") || desc.lowercased().contains("address") || desc.lowercased().contains("url")),
+               !rawValue.isEmpty {
+                urlHint = rawValue
+            }
+
+            let isSecret = SecurityPolicy.isSecretElement(
+                role: role,
+                subrole: subrole,
+                title: title,
+                description: desc,
+                placeholder: placeholder
+            )
+            if isSecret {
+                secretCount += 1
+                if elFrame.width >= 2 && elFrame.height >= 2 {
+                    secretRects.append(elFrame)
+                }
+            }
+
+            let isFocused = focusedEl.map { CFEqual($0, el) } ?? false
+
+            let hasLabel = !title.isEmpty || !desc.isEmpty || (!rawValue.isEmpty && !isSecret)
+            let isInteractive = AXEngine.interactiveRoles.contains(role) || !actions.isEmpty
+            let isDisplay = AXEngine.displayRoles.contains(role) && hasLabel
+            let onScreen = elFrame.width >= 2 && elFrame.height >= 2 &&
+                (windowFrame.width == 0 || elFrame.intersects(windowFrame))
+
+            let includeByKind = depth > 0 && onScreen && (verbose ? (isInteractive || isDisplay || hasLabel) : (isInteractive || isDisplay))
+
+            var matchesQuery = true
+            if hasQuery, let q = queryLower {
+                let haystack = [role, subrole ?? "", title, desc, isSecret ? "" : rawValue, placeholder]
+                    .joined(separator: " ")
+                    .lowercased()
+                matchesQuery = haystack.contains(q)
+            }
+
+            if includeByKind && matchesQuery {
+                refCounter += 1
+                let ref = "e\(refCounter)"
+                let fp = "\(role)|\(title)|\(desc)|\(pathTag)"
+                let node = AXNodeInfo(
+                    ref: ref,
+                    fingerprint: fp,
+                    pathTag: pathTag,
+                    role: role,
+                    subrole: subrole,
+                    title: title,
+                    descriptionText: desc,
+                    valueText: isSecret ? "<REDACTED>" : rawValue,
+                    enabled: enabled,
+                    focused: isFocused,
+                    isSecret: isSecret,
+                    frame: elFrame,
+                    actions: actions
+                )
+                nodes.append(node)
+                elementsByRef[ref] = el
+                if isFocused {
+                    focusRef = ref
+                }
+            }
+
+            if depth < maxDepth {
+                if let children = copyAttribute(el, kAXChildrenAttribute) as? [AXUIElement], !children.isEmpty {
+                    let limit = min(children.count, 120)
+                    for idx in stride(from: limit - 1, through: 0, by: -1) {
+                        stack.append((children[idx], depth + 1, "\(pathTag).\(idx)"))
+                    }
+                }
+            }
+        }
+
+        return AXSnapshot(
+            epoch: epoch,
+            windowId: windowId,
+            pid: pid,
+            windowFrame: windowFrame,
+            windowTitle: windowTitle,
+            urlHint: urlHint,
+            nodes: nodes,
+            elementsByRef: elementsByRef,
+            focusRef: focusRef,
+            secretRects: secretRects,
+            secretCount: secretCount,
+            truncated: truncated,
+            visitedCount: visited
+        )
+    }
+
+    /// Deterministically resolve an element by role + label + optional contains/path_hint.
+    /// Rejects ambiguity (`AMBIGUOUS_TARGET`) instead of clicking blindly.
+    public static func resolveSemanticTarget(
+        role: String?,
+        label: String?,
+        contains: String?,
+        pathHint: String?,
+        in snap: AXSnapshot
+    ) -> SemanticMatchResult {
+        let normRole = role?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normLabel = label?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normContains = contains?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normPath = pathHint?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let candidates = snap.nodes.filter { node in
+            if let r = normRole, !r.isEmpty {
+                let nr = node.role.lowercased()
+                let nrShort = nr.hasPrefix("ax") ? String(nr.dropFirst(2)) : nr
+                let rShort = r.hasPrefix("ax") ? String(r.dropFirst(2)) : r
+                if nr != r && nrShort != rShort { return false }
+            }
+            if let lbl = normLabel, !lbl.isEmpty {
+                let matchTitle = node.title.lowercased() == lbl
+                let matchDesc = node.descriptionText.lowercased() == lbl
+                let matchBest = node.bestLabel.lowercased() == lbl
+                if !(matchTitle || matchDesc || matchBest) { return false }
+            }
+            if let sub = normContains, !sub.isEmpty {
+                let hay = "\(node.title) \(node.descriptionText) \(node.isSecret ? "" : node.valueText)".lowercased()
+                if !hay.contains(sub) { return false }
+            }
+            return true
+        }
+
+        if candidates.isEmpty {
+            return .notFound
+        }
+        if candidates.count == 1, let only = candidates.first {
+            return .matched(only, snap.elementsByRef[only.ref])
+        }
+        if let ph = normPath, !ph.isEmpty {
+            let pathFiltered = candidates.filter { $0.pathTag == ph }
+            if pathFiltered.count == 1, let only = pathFiltered.first {
+                return .matched(only, snap.elementsByRef[only.ref])
+            }
+        }
+        return .ambiguous(candidates)
+    }
+
+    /// Compute a compact deterministic diff between two AX snapshots for post-action verification.
+    public static func diff(before: AXSnapshot, after: AXSnapshot, cap: Int = 25) -> [String] {
+        var changes: [String] = []
+        if before.windowTitle != after.windowTitle {
+            changes.append("~ Window title: \"\(before.windowTitle)\" -> \"\(after.windowTitle)\"")
+        }
+
+        let beforeByFp = Dictionary(before.nodes.map { ($0.fingerprint, $0) }, uniquingKeysWith: { first, _ in first })
+        let afterByFp = Dictionary(after.nodes.map { ($0.fingerprint, $0) }, uniquingKeysWith: { first, _ in first })
+
+        for node in after.nodes {
+            if changes.count >= cap { break }
+            if let prev = beforeByFp[node.fingerprint] {
+                if prev.valueText != node.valueText || prev.enabled != node.enabled || prev.focused != node.focused {
+                    changes.append("~ \(node.compactLine) (was val=\"\(prev.isSecret ? "<REDACTED>" : prev.valueText)\")")
+                }
+            } else {
+                changes.append("+ \(node.compactLine)")
+            }
+        }
+
+        for prev in before.nodes where afterByFp[prev.fingerprint] == nil {
+            if changes.count >= cap { break }
+            changes.append("- \(prev.compactLine)")
+        }
+
+        return changes
+    }
+
+    // MARK: - Direct Semantic AX Actions
+
+    public func performPress(_ el: AXUIElement) -> Bool {
+        AXUIElementPerformAction(el, kAXPressAction as CFString) == .success
+    }
+
+    public func performRaise(_ el: AXUIElement) -> Bool {
+        AXUIElementPerformAction(el, kAXRaiseAction as CFString) == .success
+    }
+
+    public func performFocus(_ el: AXUIElement) -> Bool {
+        AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success
+    }
+
+    public func performSetValue(_ el: AXUIElement, text: String) -> Bool {
+        AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, text as CFTypeRef) == .success
+    }
+
+    public func readValue(_ el: AXUIElement) -> String? {
+        let str = stringifyAXValue(copyAttribute(el, kAXValueAttribute))
+        return str.isEmpty ? nil : str
+    }
+
+    // MARK: - Attribute Helpers
+
+    private func copyAttribute(_ el: AXUIElement, _ attr: String) -> AnyObject? {
+        var value: AnyObject?
+        let err = AXUIElementCopyAttributeValue(el, attr as CFString, &value)
+        return err == .success ? value : nil
+    }
+
+    private func copyFrame(_ el: AXUIElement) -> GlobalRect? {
+        guard let posVal = copyAttribute(el, kAXPositionAttribute),
+              let sizeVal = copyAttribute(el, kAXSizeAttribute) else {
+            return nil
+        }
+        var pt = CGPoint.zero
+        var sz = CGSize.zero
+        guard AXValueGetValue(posVal as! AXValue, .cgPoint, &pt),
+              AXValueGetValue(sizeVal as! AXValue, .cgSize, &sz) else {
+            return nil
+        }
+        return GlobalRect(x: Double(pt.x), y: Double(pt.y), width: Double(sz.width), height: Double(sz.height))
+    }
+
+    private func copyActionNames(_ el: AXUIElement) -> [String] {
+        var names: CFArray?
+        guard AXUIElementCopyActionNames(el, &names) == .success,
+              let arr = names as? [String] else {
+            return []
+        }
+        return arr
+    }
+
+    private func cleanString(_ obj: AnyObject?) -> String {
+        guard let s = obj as? String else { return "" }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func stringifyAXValue(_ obj: AnyObject?) -> String {
+        guard let obj else { return "" }
+        if let s = obj as? String { return s }
+        if let n = obj as? NSNumber { return n.stringValue }
+        return ""
+    }
+}

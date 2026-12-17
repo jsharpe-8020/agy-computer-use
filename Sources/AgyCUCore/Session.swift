@@ -1,0 +1,1122 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import Foundation
+
+/// Central stateful session controller orchestrating perception, actuation, policy,
+/// event-driven AXObserver, listen-only CGEventTap watchdog, transactional `cu_run`, and plan cache.
+public final class CUSession {
+    public let policy: SecurityPolicy
+    public let ax: AXEngine
+    public let capture: CaptureEngine
+    public let input: InputEngine
+    public let audit: AuditLogger
+    public let eventObserver: EventObserver
+    public let planCache: PlanCache
+    private let runner: ActionRunner
+
+    private var scopedWindowId: CGWindowID?
+    private var scopedPid: pid_t?
+    private var scopedBundleId: String?
+    private var scopedAppName: String?
+    private var scopedAXWindow: AXUIElement?
+
+    private let stateLock = NSLock()
+    private var epoch: Int = 0
+    private var lastSnapshot: AXSnapshot?
+    private var imageTransforms: [String: ImageTransform] = [:]
+    private var sessionCapturePaths: [String] = []
+    private var watchdogTripped: Bool = false
+    private var sessionReleasedByHardKill: Bool = false
+
+    public init(
+        policy: SecurityPolicy = SecurityPolicy(),
+        ax: AXEngine = AXEngine(),
+        capture: CaptureEngine = CaptureEngine(),
+        input: InputEngine = InputEngine(),
+        audit: AuditLogger = AuditLogger(),
+        eventObserver: EventObserver = EventObserver(),
+        planCache: PlanCache = PlanCache(filePath: PlanCache.defaultCachePath),
+        startEventTap: Bool = true
+    ) {
+        self.policy = policy
+        self.ax = ax
+        self.capture = capture
+        self.input = input
+        self.audit = audit
+        self.eventObserver = eventObserver
+        self.planCache = planCache
+        self.runner = ActionRunner(
+            ax: ax,
+            input: input,
+            policy: policy,
+            audit: audit,
+            eventObserver: eventObserver,
+            planCache: planCache
+        )
+        if startEventTap {
+            _ = input.watchdog.startTap()
+        }
+    }
+
+    deinit {
+        eventObserver.stop()
+        input.watchdog.stopTap()
+    }
+
+    // MARK: - Tool Dispatch
+
+    public struct ToolResponse {
+        public let payload: [String: Any]
+        public let imageBase64: String?
+        public let imageMimeType: String?
+        public let isError: Bool
+
+        public init(payload: [String: Any], imageBase64: String? = nil, imageMimeType: String? = nil, isError: Bool = false) {
+            self.payload = payload
+            self.imageBase64 = imageBase64
+            self.imageMimeType = imageMimeType
+            self.isError = isError
+        }
+    }
+
+    public func callTool(name: String, args: [String: Any]) async -> ToolResponse {
+        do {
+            switch name {
+            case "cu_status":
+                return try handleStatus()
+            case "cu_apps":
+                return try await handleApps(args)
+            case "cu_scope":
+                return try handleScope(args)
+            case "cu_observe":
+                return try await handleObserve(args)
+            case "cu_click":
+                return try handleClick(args)
+            case "cu_type":
+                return try handleType(args)
+            case "cu_key":
+                return try handleKey(args)
+            case "cu_scroll":
+                return try handleScroll(args)
+            case "cu_drag":
+                return try handleDrag(args)
+            case "cu_wait":
+                return try await handleWait(args)
+            case "cu_run":
+                return try handleRun(args)
+            case "cu_release":
+                return handleRelease(args)
+            default:
+                throw CUError(.invalidParams, "Unknown tool '\(name)'.")
+            }
+        } catch let err as CUError {
+            if err.code == .userTookOver {
+                watchdogTripped = true
+            } else if err.code == .sessionReleased {
+                clearScope(markHardKilled: true)
+            }
+            audit.record(
+                tool: name,
+                windowId: scopedWindowId,
+                bundleId: scopedBundleId,
+                ok: false,
+                errorCode: err.code.rawValue,
+                targetSummary: err.message
+            )
+            return ToolResponse(payload: err.toDictionary(), isError: true)
+        } catch {
+            let err = CUError(.actionFailed, error.localizedDescription)
+            audit.record(
+                tool: name,
+                windowId: scopedWindowId,
+                bundleId: scopedBundleId,
+                ok: false,
+                errorCode: err.code.rawValue,
+                targetSummary: err.message
+            )
+            return ToolResponse(payload: err.toDictionary(), isError: true)
+        }
+    }
+
+    // MARK: - Tool Implementations
+
+    private func handleStatus() throws -> ToolResponse {
+        let axTrusted = ax.isTrusted()
+        let srGranted = capture.hasScreenRecordingPermission()
+        let displays = DisplayGeometry.currentDisplays().map { $0.toDict() }
+        let front = ax.frontmostAppInfo()
+
+        var remediation: [String] = []
+        if !axTrusted {
+            remediation.append("Enable Accessibility for your terminal host in System Settings -> Privacy & Security -> Accessibility.")
+        }
+        if !srGranted {
+            remediation.append("Screen Recording is off: AX-first mode works now, while pixel/OCR observation needs System Settings -> Privacy & Security -> Screen & System Audio Recording enabled for your terminal host.")
+        }
+
+        var sessionInfo: [String: Any] = [
+            "scoped": scopedWindowId != nil,
+            "epoch": currentEpoch(),
+            "watchdog_tripped": watchdogTripped,
+            "hard_killed": sessionReleasedByHardKill || input.watchdog.isHardKilled,
+            "event_tap_active": input.watchdog.tapActive,
+            "ax_observer_active": eventObserver.isRunning,
+            "cached_images": imageTransforms.count,
+            "cached_plans": planCache.count()
+        ]
+        if let wid = scopedWindowId { sessionInfo["window_id"] = Int(wid) }
+        if let bid = scopedBundleId { sessionInfo["bundle_id"] = bid }
+        if let name = scopedAppName { sessionInfo["app_name"] = name }
+
+        var payload: [String: Any] = [
+            "ok": true,
+            "version": MCPServer.serverVersion,
+            "ax": axTrusted,
+            "screen_recording": srGranted,
+            "tier": srGranted ? "ax+vision+capture" : (axTrusted ? "ax_only" : "unavailable"),
+            "displays": displays,
+            "session": sessionInfo,
+            "policy_path": policy.policyPath,
+            "policy_loaded": FileManager.default.fileExists(atPath: policy.policyPath)
+        ]
+        if let front {
+            payload["frontmost"] = [
+                "pid": Int(front.pid),
+                "bundle_id": front.bundleId,
+                "app_name": front.appName
+            ]
+        }
+        if !remediation.isEmpty {
+            payload["remediation"] = remediation
+        }
+
+        audit.record(tool: "cu_status", windowId: scopedWindowId, bundleId: scopedBundleId, ok: true)
+        return ToolResponse(payload: payload)
+    }
+
+    private func handleApps(_ args: [String: Any]) async throws -> ToolResponse {
+        let action = (args["action"] as? String)?.lowercased() ?? "list"
+        if action == "list" {
+            let windows = ax.listWindows(policy: policy)
+            let list = windows.map { $0.toDict() }
+            audit.record(tool: "cu_apps", windowId: nil, bundleId: nil, ok: true, method: "list", targetSummary: "count=\(list.count)")
+            return ToolResponse(payload: [
+                "ok": true,
+                "action": "list",
+                "count": list.count,
+                "windows": list
+            ])
+        }
+
+        if action == "open" {
+            let bundleId = (args["bundle_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let appName = (args["app_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            var appURL: URL?
+            if let bid = bundleId, !bid.isEmpty {
+                appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid)
+            } else if let name = appName, !name.isEmpty {
+                let candidates = [
+                    "/System/Applications/\(name).app",
+                    "/System/Applications/Utilities/\(name).app",
+                    "/Applications/\(name).app"
+                ]
+                for c in candidates where FileManager.default.fileExists(atPath: c) {
+                    appURL = URL(fileURLWithPath: c)
+                    break
+                }
+            } else {
+                throw CUError(.invalidParams, "cu_apps(action:'open') requires bundle_id or app_name.")
+            }
+
+            guard let resolvedURL = appURL else {
+                throw CUError(.outOfScope, "Could not locate application for \(bundleId ?? appName ?? "unknown").")
+            }
+
+            let bundle = Bundle(url: resolvedURL)
+            let resolvedBundleId = bundle?.bundleIdentifier ?? bundleId ?? ""
+            let resolvedName = (bundle?.infoDictionary?["CFBundleName"] as? String) ?? appName ?? resolvedURL.deletingPathExtension().lastPathComponent
+            let exePath = bundle?.executableURL?.path ?? resolvedURL.path
+
+            if case .failure(let err) = policy.authorizeApp(
+                pid: 0,
+                bundleId: resolvedBundleId,
+                appName: resolvedName,
+                executablePath: exePath,
+                checkAncestry: false
+            ) {
+                throw err
+            }
+
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = true
+            let launched = try await NSWorkspace.shared.openApplication(at: resolvedURL, configuration: cfg)
+
+            var matchedWindows: [WindowDescriptor] = []
+            let deadline = Date().addingTimeInterval(4.0)
+            while Date() < deadline {
+                let wins = ax.listWindows(policy: policy).filter {
+                    $0.pid == launched.processIdentifier ||
+                    (!resolvedBundleId.isEmpty && $0.bundleId.lowercased() == resolvedBundleId.lowercased())
+                }
+                if !wins.isEmpty {
+                    matchedWindows = wins
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+
+            audit.record(tool: "cu_apps", windowId: matchedWindows.first?.windowId, bundleId: resolvedBundleId, ok: true, method: "open", targetSummary: resolvedName)
+            return ToolResponse(payload: [
+                "ok": true,
+                "action": "open",
+                "bundle_id": resolvedBundleId,
+                "app_name": resolvedName,
+                "pid": Int(launched.processIdentifier),
+                "windows": matchedWindows.map { $0.toDict() }
+            ])
+        }
+
+        throw CUError(.invalidParams, "Unsupported cu_apps action '\(action)'. Expected 'list' or 'open'.")
+    }
+
+    private func handleScope(_ args: [String: Any]) throws -> ToolResponse {
+        let widNum = (args["window_id"] as? NSNumber)?.uint32Value
+        let wid = widNum.map { CGWindowID($0) }
+        let bid = args["bundle_id"] as? String
+        let focus = (args["focus"] as? Bool) ?? true
+
+        let resolved = try ax.resolveWindow(windowId: wid, bundleId: bid, policy: policy)
+        let desc = resolved.descriptor
+
+        if focus {
+            input.focusAppAndWindow(pid: desc.pid, axWindow: resolved.axWindow)
+        }
+
+        let newEpoch = bumpEpoch()
+        scopedWindowId = desc.windowId
+        scopedPid = desc.pid
+        scopedBundleId = desc.bundleId
+        scopedAppName = desc.appName
+        scopedAXWindow = resolved.axWindow
+        watchdogTripped = false
+        sessionReleasedByHardKill = false
+        input.watchdog.arm()
+
+        _ = eventObserver.start(pid: desc.pid, axWindow: resolved.axWindow) { [weak self] in
+            // Bump epoch on live window move/resize so stale pixel images reject immediately (D3)
+            _ = self?.bumpEpoch()
+        }
+
+        let refreshed = (try? ax.refreshWindowDescriptor(windowId: desc.windowId, pid: desc.pid, axWindow: resolved.axWindow, policy: policy)) ?? desc
+        let snap = ax.captureSnapshot(
+            windowId: refreshed.windowId,
+            pid: refreshed.pid,
+            axWindow: resolved.axWindow,
+            epoch: newEpoch,
+            maxNodes: 200
+        )
+        if let sensitive = SecurityPolicy.sensitiveWindowReason(title: snap.windowTitle, url: snap.urlHint) {
+            clearScope()
+            throw CUError(.needsHuman, sensitive, details: ["window_id": Int(refreshed.windowId)])
+        }
+
+        lastSnapshot = snap
+        audit.record(tool: "cu_scope", windowId: refreshed.windowId, bundleId: refreshed.bundleId, ok: true, method: focus ? "scope+focus" : "scope", targetSummary: refreshed.title)
+
+        return ToolResponse(payload: [
+            "ok": true,
+            "epoch": newEpoch,
+            "state_hash": snap.stateHash,
+            "ax_observer_active": eventObserver.isRunning,
+            "event_tap_active": input.watchdog.tapActive,
+            "window": refreshed.toDict(),
+            "ax_node_count": snap.nodes.count,
+            "focus_ref": snap.focusRef as Any
+        ])
+    }
+
+    private func handleObserve(_ args: [String: Any]) async throws -> ToolResponse {
+        if let widNum = (args["window_id"] as? NSNumber)?.uint32Value {
+            let wid = CGWindowID(widNum)
+            if scopedWindowId != wid {
+                _ = try handleScope(["window_id": widNum, "focus": false])
+            }
+        }
+        let scope = try requireActiveScope()
+        try input.watchdog.checkForUserTakeover()
+
+        let clock = ContinuousClock()
+        let t0 = clock.now
+        let mode = ((args["mode"] as? String) ?? "ax").lowercased()
+        let query = args["query"] as? String
+        let maxNodes = max(10, min(400, (args["max_nodes"] as? NSNumber)?.intValue ?? 150))
+        let verbose = (args["verbose"] as? Bool) ?? false
+        let grid = (args["grid"] as? Bool) ?? false
+        let format = (args["format"] as? String) ?? "jpeg"
+        let inlineImage = (args["inline_image"] as? Bool) ?? true
+        let enableEnhancedUI = (args["enable_enhanced_ui"] as? Bool) ?? false
+
+        let newEpoch = bumpEpoch()
+        let snap = ax.captureSnapshot(
+            windowId: scope.descriptor.windowId,
+            pid: scope.descriptor.pid,
+            axWindow: scope.axWindow,
+            epoch: newEpoch,
+            query: query,
+            maxNodes: maxNodes,
+            verbose: verbose,
+            enableEnhancedUI: enableEnhancedUI
+        )
+        if let sensitive = SecurityPolicy.sensitiveWindowReason(title: snap.windowTitle, url: snap.urlHint) {
+            throw CUError(.needsHuman, sensitive, details: ["window_id": Int(scope.descriptor.windowId)])
+        }
+        lastSnapshot = snap
+
+        var payload: [String: Any] = [
+            "ok": true,
+            "mode": mode,
+            "epoch": newEpoch,
+            "state_hash": snap.stateHash,
+            "window_id": Int(scope.descriptor.windowId),
+            "bundle_id": scope.descriptor.bundleId,
+            "window_title": snap.windowTitle,
+            "window_frame": snap.windowFrame.toArray(),
+            "focus_ref": snap.focusRef as Any,
+            "secret_fields_redacted": snap.secretCount
+        ]
+
+        if mode == "ax" || mode == "both" {
+            payload["ax_lines"] = snap.nodes.map { $0.compactLine }
+            payload["ax_count"] = snap.nodes.count
+            payload["ax_truncated"] = snap.truncated
+            payload["ax_visited"] = snap.visitedCount
+        }
+
+        var imageBase64: String?
+        var imageMime: String?
+
+        if mode == "image" || mode == "ocr" || mode == "both" {
+            var roiInWindow: WindowRect?
+            if let regionArr = args["region"] as? [Any], regionArr.count == 4 {
+                let nums = regionArr.compactMap { ($0 as? NSNumber)?.doubleValue }
+                guard nums.count == 4 else {
+                    throw CUError(.invalidParams, "region must be [x, y, width, height].")
+                }
+                if let sourceImageId = args["image_id"] as? String {
+                    guard let prevTransform = imageTransforms[sourceImageId] else {
+                        throw CUError(.staleImage, "Unknown or expired image_id '\(sourceImageId)' for zoom ROI.")
+                    }
+                    let imgRect = CoordinateSpace.imageRect(x: nums[0], y: nums[1], width: nums[2], height: nums[3])
+                    roiInWindow = try prevTransform.subROI(imageRect: imgRect)
+                } else {
+                    roiInWindow = CoordinateSpace.windowRect(x: nums[0], y: nums[1], width: nums[2], height: nums[3])
+                }
+            }
+
+            let cap = try await capture.captureWindow(
+                windowId: scope.descriptor.windowId,
+                windowFrame: snap.windowFrame,
+                windowEpoch: newEpoch,
+                roiInWindow: roiInWindow,
+                maxEdge: 1568,
+                format: format,
+                grid: grid,
+                secretRects: snap.secretRects
+            )
+            imageTransforms[cap.imageId] = cap.transform
+            sessionCapturePaths.append(cap.imagePath)
+
+            payload["image"] = [
+                "image_id": cap.imageId,
+                "image_path": cap.imagePath,
+                "mime_type": cap.mimeType,
+                "width": cap.width,
+                "height": cap.height,
+                "pixel_secrets_redacted": cap.redactedSecretCount,
+                "transform": cap.transform.toMetadataDict()
+            ]
+
+            if mode == "ocr" || mode == "both" {
+                let boxes = try capture.runOCR(cgImage: cap.cgImage)
+                payload["ocr"] = boxes.map { $0.toDict() }
+                payload["ocr_count"] = boxes.count
+            }
+
+            if inlineImage && (mode == "image" || mode == "both") {
+                imageBase64 = cap.base64Data
+                imageMime = cap.mimeType
+            }
+        } else if mode != "ax" {
+            throw CUError(.invalidParams, "Unsupported observe mode '\(mode)'. Expected ax, image, ocr, or both.")
+        }
+
+        let d = t0.duration(to: clock.now)
+        let ms = Double(d.components.seconds) * 1000.0 + Double(d.components.attoseconds) / 1e15
+        payload["os_ms"] = (ms * 1000.0).rounded() / 1000.0
+
+        audit.record(tool: "cu_observe", windowId: scope.descriptor.windowId, bundleId: scope.descriptor.bundleId, ok: true, method: mode, targetSummary: "epoch=\(newEpoch)")
+        return ToolResponse(payload: payload, imageBase64: imageBase64, imageMimeType: imageMime)
+    }
+
+    private func handleRun(_ args: [String: Any]) throws -> ToolResponse {
+        let scope = try requireActiveScope()
+        try input.watchdog.checkForUserTakeover()
+
+        let initialSnap = ensureSnapshot(for: scope)
+        let initialEpoch = currentEpoch()
+        let res = try runner.execute(
+            rawArgs: args,
+            windowId: scope.descriptor.windowId,
+            pid: scope.descriptor.pid,
+            bundleId: scope.descriptor.bundleId,
+            axWindow: scope.axWindow,
+            initialEpoch: initialEpoch,
+            initialSnapshot: initialSnap,
+            imageTransforms: imageTransforms,
+            epochProvider: { [weak self] in self?.currentEpoch() ?? initialEpoch },
+            epochBumper: { [weak self] in self?.bumpEpoch() ?? (initialEpoch + 1) }
+        )
+        lastSnapshot = res.finalSnapshot
+        if res.hardKilled || input.watchdog.isHardKilled {
+            clearScope(markHardKilled: true)
+        } else if (res.payload["error_code"] as? String) == CUErrorCode.userTookOver.rawValue {
+            watchdogTripped = true
+        } else if (res.payload["error_code"] as? String) == CUErrorCode.focusEscapedToDeniedApp.rawValue {
+            clearScope()
+        }
+        return ToolResponse(payload: res.payload, isError: res.isError)
+    }
+
+    private func handleClick(_ args: [String: Any]) throws -> ToolResponse {
+        let clock = ContinuousClock()
+        let t0 = clock.now
+        let scope = try requireActiveScope()
+        try input.watchdog.checkForUserTakeover()
+        input.watchdog.beginExecutionWindow()
+        defer { input.watchdog.endExecutionWindow() }
+
+        let buttonRaw = ((args["button"] as? String) ?? "left").lowercased()
+        guard let button = MouseButtonType(rawValue: buttonRaw) else {
+            throw CUError(.invalidParams, "Invalid mouse button '\(buttonRaw)'. Expected left, right, or middle.")
+        }
+        let count = max(1, min(3, (args["count"] as? NSNumber)?.intValue ?? 1))
+        let modList = (args["mods"] as? [String]) ?? []
+        let modFlags = try KeyMap.parseModifiers(modList)
+        let preferAX = (args["prefer_ax"] as? Bool) ?? true
+
+        let beforeSnap = ensureSnapshot(for: scope)
+        let epochBefore = currentEpoch()
+        let obsSeq = eventObserver.currentSequence()
+
+        var method = "cgevent"
+        var resolvedTarget = ""
+
+        if let ref = args["ref"] as? String {
+            let (node, axEl) = try resolveRef(ref, in: beforeSnap)
+            if let destructive = SecurityPolicy.destructiveActionReason(label: node.bestLabel, keyCombo: nil) {
+                throw CUError(.confirmRequired, destructive, details: ["ref": ref, "label": node.bestLabel])
+            }
+            resolvedTarget = "\(ref) (\(node.bestLabel.isEmpty ? node.role : node.bestLabel))"
+
+            let canTryAXPress = preferAX && button == .left && count == 1 && modFlags.isEmpty && node.actions.contains("AXPress")
+            if canTryAXPress && ax.performPress(axEl) {
+                method = "ax_press"
+                input.watchdog.markSyntheticEvent()
+            } else {
+                let pt = node.frame.center
+                try validatePointInWindow(pt, windowFrame: scope.descriptor.frame)
+                input.focusAppAndWindow(pid: scope.descriptor.pid, axWindow: scope.axWindow)
+                try input.click(at: pt, button: button, count: count, modifiers: modFlags, restoreCursor: true)
+                method = "cgevent_at_ref"
+            }
+        } else {
+            let pt = try resolvePixelTarget(args: args, prefix: "", scope: scope)
+            try validatePointInWindow(pt, windowFrame: scope.descriptor.frame)
+            resolvedTarget = "point(\(Int(pt.x.rounded())),\(Int(pt.y.rounded())))"
+            input.focusAppAndWindow(pid: scope.descriptor.pid, axWindow: scope.axWindow)
+            try input.click(at: pt, button: button, count: count, modifiers: modFlags, restoreCursor: true)
+            method = "cgevent_pixel"
+        }
+
+        let obsWait = waitViaObserver(since: obsSeq, timeoutMs: 12)
+        return try finalizeMutation(
+            tool: "cu_click",
+            scope: scope,
+            beforeSnap: beforeSnap,
+            epochBefore: epochBefore,
+            method: method,
+            resolvedTarget: resolvedTarget,
+            startedAt: t0,
+            obsWait: obsWait
+        )
+    }
+
+    private func handleType(_ args: [String: Any]) throws -> ToolResponse {
+        let clock = ContinuousClock()
+        let t0 = clock.now
+        let scope = try requireActiveScope()
+        try input.watchdog.checkForUserTakeover()
+        input.watchdog.beginExecutionWindow()
+        defer { input.watchdog.endExecutionWindow() }
+
+        guard let text = args["text"] as? String else {
+            throw CUError(.invalidParams, "cu_type requires 'text'.")
+        }
+        let mode = ((args["mode"] as? String) ?? "auto").lowercased()
+        let clearFirst = (args["clear_first"] as? Bool) ?? false
+
+        let beforeSnap = ensureSnapshot(for: scope)
+        let epochBefore = currentEpoch()
+        let obsSeq = eventObserver.currentSequence()
+
+        var targetNode: AXNodeInfo?
+        var targetAX: AXUIElement?
+        if let ref = args["ref"] as? String {
+            let resolved = try resolveRef(ref, in: beforeSnap)
+            targetNode = resolved.node
+            targetAX = resolved.el
+        } else if let fRef = beforeSnap.focusRef, let resolved = try? resolveRef(fRef, in: beforeSnap) {
+            targetNode = resolved.node
+            targetAX = resolved.el
+        }
+
+        if let node = targetNode, node.isSecret {
+            throw CUError(
+                .secretFieldBlocked,
+                "Refusing to type into secret/password element \(node.ref) (\(node.bestLabel)). Ask the human to enter credentials directly.",
+                details: ["ref": node.ref]
+            )
+        }
+
+        let resolvedTarget = targetNode.map { "\($0.ref) (\($0.bestLabel.isEmpty ? $0.role : $0.bestLabel))" } ?? "focused_window"
+        var method = mode
+
+        if let node = targetNode, let el = targetAX {
+            let focused = ax.performFocus(el)
+            if !focused && node.frame.width >= 4 && node.frame.height >= 4 {
+                input.focusAppAndWindow(pid: scope.descriptor.pid, axWindow: scope.axWindow)
+                try input.click(at: node.frame.center, button: .left, count: 1, modifiers: [], restoreCursor: true)
+            } else {
+                input.focusAppAndWindow(pid: scope.descriptor.pid, axWindow: scope.axWindow)
+            }
+        } else {
+            input.focusAppAndWindow(pid: scope.descriptor.pid, axWindow: scope.axWindow)
+        }
+
+        if clearFirst {
+            try input.pressKeyCombo("cmd+a")
+            usleep(12_000)
+            try input.pressKeyCombo("delete")
+            usleep(12_000)
+        }
+
+        switch mode {
+        case "set_value":
+            guard let el = targetAX else {
+                throw CUError(.invalidParams, "mode='set_value' requires a valid 'ref' (or focused AX element).")
+            }
+            guard ax.performSetValue(el, text: text) else {
+                throw CUError(.actionFailed, "AXSetValue failed on \(resolvedTarget).")
+            }
+            method = "ax_set_value"
+        case "keys":
+            try input.typeUnicodeText(text)
+            method = "cgevent_keys"
+        case "paste":
+            try input.pasteTextPreservingClipboard(text)
+            method = "paste_clipboard_restored"
+        case "auto":
+            var usedSetValue = false
+            if let el = targetAX, !clearFirst {
+                var settable = DarwinBoolean(false)
+                if AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable) == .success, settable.boolValue {
+                    if ax.performSetValue(el, text: text) {
+                        if let currentVal = ax.readValue(el), currentVal == text {
+                            usedSetValue = true
+                            method = "ax_set_value"
+                        }
+                    }
+                }
+            }
+            if !usedSetValue {
+                let needsPaste = text.count > 48 || text.contains("\n") || !text.unicodeScalars.allSatisfy({ $0.isASCII })
+                if needsPaste {
+                    try input.pasteTextPreservingClipboard(text)
+                    method = "paste_clipboard_restored"
+                } else {
+                    try input.typeUnicodeText(text)
+                    method = "cgevent_keys"
+                }
+            }
+        default:
+            throw CUError(.invalidParams, "Invalid type mode '\(mode)'. Expected auto, set_value, keys, or paste.")
+        }
+
+        let obsWait = waitViaObserver(since: obsSeq, timeoutMs: 15)
+        return try finalizeMutation(
+            tool: "cu_type",
+            scope: scope,
+            beforeSnap: beforeSnap,
+            epochBefore: epochBefore,
+            method: method,
+            resolvedTarget: resolvedTarget,
+            startedAt: t0,
+            obsWait: obsWait,
+            auditExtra: ["char_count": text.count]
+        )
+    }
+
+    private func handleKey(_ args: [String: Any]) throws -> ToolResponse {
+        let clock = ContinuousClock()
+        let t0 = clock.now
+        let scope = try requireActiveScope()
+        try input.watchdog.checkForUserTakeover()
+        input.watchdog.beginExecutionWindow()
+        defer { input.watchdog.endExecutionWindow() }
+
+        guard let combo = args["combo"] as? String, !combo.isEmpty else {
+            throw CUError(.invalidParams, "cu_key requires 'combo' (e.g. 'cmd+s', 'return', 'escape').")
+        }
+        let repeatCount = max(1, min(20, (args["repeat"] as? NSNumber)?.intValue ?? 1))
+
+        if let destructive = SecurityPolicy.destructiveActionReason(label: nil, keyCombo: combo) {
+            throw CUError(.confirmRequired, destructive, details: ["combo": combo])
+        }
+
+        let beforeSnap = ensureSnapshot(for: scope)
+        let epochBefore = currentEpoch()
+        let obsSeq = eventObserver.currentSequence()
+
+        input.focusAppAndWindow(pid: scope.descriptor.pid, axWindow: scope.axWindow)
+        try input.pressKeyCombo(combo, repeatCount: repeatCount)
+
+        let obsWait = waitViaObserver(since: obsSeq, timeoutMs: 12)
+        return try finalizeMutation(
+            tool: "cu_key",
+            scope: scope,
+            beforeSnap: beforeSnap,
+            epochBefore: epochBefore,
+            method: "cgevent_key",
+            resolvedTarget: "\(combo) x\(repeatCount)",
+            startedAt: t0,
+            obsWait: obsWait
+        )
+    }
+
+    private func handleScroll(_ args: [String: Any]) throws -> ToolResponse {
+        let clock = ContinuousClock()
+        let t0 = clock.now
+        let scope = try requireActiveScope()
+        try input.watchdog.checkForUserTakeover()
+        input.watchdog.beginExecutionWindow()
+        defer { input.watchdog.endExecutionWindow() }
+
+        let dx = Int32((args["dx"] as? NSNumber)?.intValue ?? 0)
+        let dy = Int32((args["dy"] as? NSNumber)?.intValue ?? -240)
+        let beforeSnap = ensureSnapshot(for: scope)
+        let epochBefore = currentEpoch()
+        let obsSeq = eventObserver.currentSequence()
+
+        let point: GlobalPoint
+        let targetDesc: String
+        if let ref = args["ref"] as? String {
+            let (node, _) = try resolveRef(ref, in: beforeSnap)
+            point = node.frame.center
+            targetDesc = "\(ref) center"
+        } else if args["image_id"] != nil {
+            point = try resolvePixelTarget(args: args, prefix: "", scope: scope)
+            targetDesc = "image_point"
+        } else {
+            point = scope.descriptor.frame.center
+            targetDesc = "window_center"
+        }
+
+        try validatePointInWindow(point, windowFrame: scope.descriptor.frame)
+        input.focusAppAndWindow(pid: scope.descriptor.pid, axWindow: scope.axWindow)
+        try input.scroll(at: point, dx: dx, dy: dy, restoreCursor: true)
+
+        let obsWait = waitViaObserver(since: obsSeq, timeoutMs: 12)
+        return try finalizeMutation(
+            tool: "cu_scroll",
+            scope: scope,
+            beforeSnap: beforeSnap,
+            epochBefore: epochBefore,
+            method: "cgevent_scroll",
+            resolvedTarget: "\(targetDesc) dx=\(dx) dy=\(dy)",
+            startedAt: t0,
+            obsWait: obsWait
+        )
+    }
+
+    private func handleDrag(_ args: [String: Any]) throws -> ToolResponse {
+        let clock = ContinuousClock()
+        let t0 = clock.now
+        let scope = try requireActiveScope()
+        try input.watchdog.checkForUserTakeover()
+        input.watchdog.beginExecutionWindow()
+        defer { input.watchdog.endExecutionWindow() }
+
+        let durationMs = (args["duration_ms"] as? NSNumber)?.intValue ?? 200
+        let beforeSnap = ensureSnapshot(for: scope)
+        let epochBefore = currentEpoch()
+        let obsSeq = eventObserver.currentSequence()
+
+        let fromPt: GlobalPoint
+        if let ref = args["from_ref"] as? String {
+            fromPt = try resolveRef(ref, in: beforeSnap).node.frame.center
+        } else {
+            fromPt = try resolvePixelTarget(args: args, prefix: "from_", scope: scope)
+        }
+
+        let toPt: GlobalPoint
+        if let ref = args["to_ref"] as? String {
+            toPt = try resolveRef(ref, in: beforeSnap).node.frame.center
+        } else {
+            toPt = try resolvePixelTarget(args: args, prefix: "to_", scope: scope)
+        }
+
+        try validatePointInWindow(fromPt, windowFrame: scope.descriptor.frame)
+        try validatePointInWindow(toPt, windowFrame: scope.descriptor.frame)
+
+        input.focusAppAndWindow(pid: scope.descriptor.pid, axWindow: scope.axWindow)
+        try input.drag(from: fromPt, to: toPt, durationMs: durationMs, restoreCursor: false)
+
+        let obsWait = waitViaObserver(since: obsSeq, timeoutMs: 15)
+        return try finalizeMutation(
+            tool: "cu_drag",
+            scope: scope,
+            beforeSnap: beforeSnap,
+            epochBefore: epochBefore,
+            method: "cgevent_drag",
+            resolvedTarget: "(\(Int(fromPt.x)),\(Int(fromPt.y)))->(\(Int(toPt.x)),\(Int(toPt.y)))",
+            startedAt: t0,
+            obsWait: obsWait
+        )
+    }
+
+    private func handleWait(_ args: [String: Any]) async throws -> ToolResponse {
+        let scope = try requireActiveScope()
+        let textMatch = (args["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let refExists = args["ref_exists"] as? String
+        let refGone = args["ref_gone"] as? String
+        let titleContains = (args["window_title_contains"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let idleMs = (args["idle_ms"] as? NSNumber)?.intValue
+        let timeoutMs = max(50, min(30_000, (args["timeout_ms"] as? NSNumber)?.intValue ?? 5000))
+        let pollMs = max(25, min(1000, (args["poll_ms"] as? NSNumber)?.intValue ?? 50))
+
+        guard textMatch != nil || refExists != nil || refGone != nil || titleContains != nil || idleMs != nil else {
+            throw CUError(.invalidParams, "cu_wait requires at least one predicate: text, ref_exists, ref_gone, window_title_contains, or idle_ms.")
+        }
+
+        let start = Date()
+        let deadline = start.addingTimeInterval(Double(timeoutMs) / 1000.0)
+        var lastIdleDiffSnap: AXSnapshot?
+        var idleSince: Date?
+
+        while true {
+            try input.watchdog.checkForUserTakeover()
+            let seqBefore = eventObserver.currentSequence()
+            let newEpoch = bumpEpoch()
+            let snap = ax.captureSnapshot(
+                windowId: scope.descriptor.windowId,
+                pid: scope.descriptor.pid,
+                axWindow: scope.axWindow,
+                epoch: newEpoch,
+                maxNodes: 200
+            )
+            lastSnapshot = snap
+
+            var satisfied = true
+            var matchedDetail: String?
+
+            if let t = textMatch, !t.isEmpty {
+                let lower = t.lowercased()
+                if let hit = snap.nodes.first(where: { $0.compactLine.lowercased().contains(lower) }) {
+                    matchedDetail = hit.compactLine
+                } else {
+                    satisfied = false
+                }
+            }
+
+            if satisfied, let r = refExists {
+                if snap.elementsByRef[r] == nil {
+                    satisfied = false
+                }
+            }
+
+            if satisfied, let r = refGone {
+                if snap.elementsByRef[r] != nil {
+                    satisfied = false
+                }
+            }
+
+            if satisfied, let tc = titleContains, !tc.isEmpty {
+                if !snap.windowTitle.lowercased().contains(tc.lowercased()) {
+                    satisfied = false
+                }
+            }
+
+            if satisfied, let reqIdle = idleMs {
+                if let prev = lastIdleDiffSnap {
+                    let changes = AXEngine.diff(before: prev, after: snap, cap: 5)
+                    if changes.isEmpty {
+                        if let since = idleSince {
+                            if Date().timeIntervalSince(since) * 1000.0 >= Double(reqIdle) {
+                                matchedDetail = "idle>=\(reqIdle)ms"
+                            } else {
+                                satisfied = false
+                            }
+                        } else {
+                            idleSince = Date()
+                            satisfied = false
+                        }
+                    } else {
+                        idleSince = nil
+                        satisfied = false
+                    }
+                } else {
+                    satisfied = false
+                }
+                lastIdleDiffSnap = snap
+            }
+
+            let elapsedMs = Int(Date().timeIntervalSince(start) * 1000.0)
+            if satisfied {
+                audit.record(tool: "cu_wait", windowId: scope.descriptor.windowId, bundleId: scope.descriptor.bundleId, ok: true, method: "wait", targetSummary: "elapsed=\(elapsedMs)ms")
+                return ToolResponse(payload: [
+                    "ok": true,
+                    "satisfied": true,
+                    "elapsed_ms": elapsedMs,
+                    "epoch": newEpoch,
+                    "window_title": snap.windowTitle,
+                    "matched": matchedDetail as Any
+                ])
+            }
+
+            if Date() >= deadline {
+                return ToolResponse(payload: [
+                    "ok": true,
+                    "satisfied": false,
+                    "elapsed_ms": elapsedMs,
+                    "epoch": newEpoch,
+                    "window_title": snap.windowTitle
+                ])
+            }
+
+            if eventObserver.isRunning {
+                _ = eventObserver.waitForNotification(since: seqBefore, timeoutMs: pollMs)
+            } else {
+                try? await Task.sleep(nanoseconds: UInt64(pollMs) * 1_000_000)
+            }
+        }
+    }
+
+    private func handleRelease(_ args: [String: Any]) -> ToolResponse {
+        let wid = scopedWindowId
+        let bid = scopedBundleId
+        let reason = (args["reason"] as? String) ?? "session_complete"
+        let deletedCount = sessionCapturePaths.count
+        StoragePaths.deleteFiles(sessionCapturePaths)
+        clearScope()
+        audit.record(tool: "cu_release", windowId: wid, bundleId: bid, ok: true, method: "release", targetSummary: reason)
+        return ToolResponse(payload: [
+            "ok": true,
+            "released": true,
+            "reason": reason,
+            "deleted_captures": deletedCount
+        ])
+    }
+
+    // MARK: - Internal Invariants & Helpers
+
+    private func currentEpoch() -> Int {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return epoch
+    }
+
+    @discardableResult
+    private func bumpEpoch() -> Int {
+        stateLock.lock()
+        epoch += 1
+        let val = epoch
+        stateLock.unlock()
+        return val
+    }
+
+    private func clearScope(markHardKilled: Bool = false) {
+        eventObserver.stop()
+        scopedWindowId = nil
+        scopedPid = nil
+        scopedBundleId = nil
+        scopedAppName = nil
+        scopedAXWindow = nil
+        lastSnapshot = nil
+        imageTransforms.removeAll()
+        sessionCapturePaths.removeAll()
+        watchdogTripped = false
+        sessionReleasedByHardKill = markHardKilled
+        input.watchdog.reset()
+    }
+
+    private func requireActiveScope() throws -> (descriptor: WindowDescriptor, axWindow: AXUIElement) {
+        if sessionReleasedByHardKill || input.watchdog.isHardKilled {
+            clearScope(markHardKilled: true)
+            throw CUError(.sessionReleased, "Session was released by double-Escape hard kill. Call cu_scope to start a new session.")
+        }
+        if watchdogTripped {
+            throw CUError(.userTookOver, "Session paused after human takeover. Call cu_scope to resume.")
+        }
+        guard let wid = scopedWindowId, let pid = scopedPid, let axWin = scopedAXWindow else {
+            throw CUError(.outOfScope, "No window is currently scoped. Call cu_apps(action:'list') then cu_scope first.")
+        }
+        let desc = try ax.refreshWindowDescriptor(windowId: wid, pid: pid, axWindow: axWin, policy: policy)
+        return (desc, axWin)
+    }
+
+    private func ensureSnapshot(for scope: (descriptor: WindowDescriptor, axWindow: AXUIElement)) -> AXSnapshot {
+        if let snap = lastSnapshot, snap.windowId == scope.descriptor.windowId {
+            return snap
+        }
+        let newEpoch = bumpEpoch()
+        let snap = ax.captureSnapshot(
+            windowId: scope.descriptor.windowId,
+            pid: scope.descriptor.pid,
+            axWindow: scope.axWindow,
+            epoch: newEpoch,
+            maxNodes: 200
+        )
+        lastSnapshot = snap
+        return snap
+    }
+
+    private func resolveRef(_ ref: String, in snap: AXSnapshot) throws -> (node: AXNodeInfo, el: AXUIElement) {
+        guard let el = snap.elementsByRef[ref], let node = snap.nodes.first(where: { $0.ref == ref }) else {
+            throw CUError(.staleRef, "Unknown or stale ref '\(ref)' at epoch \(snap.epoch). Run cu_observe(mode:'ax') to refresh refs.")
+        }
+        return (node, el)
+    }
+
+    private func resolvePixelTarget(
+        args: [String: Any],
+        prefix: String,
+        scope: (descriptor: WindowDescriptor, axWindow: AXUIElement)
+    ) throws -> GlobalPoint {
+        guard let imageId = args["\(prefix)image_id"] as? String,
+              let xNum = args["\(prefix)x"] as? NSNumber,
+              let yNum = args["\(prefix)y"] as? NSNumber else {
+            throw CUError(.invalidParams, "Provide either '\(prefix)ref' or ('\(prefix)image_id', '\(prefix)x', '\(prefix)y').")
+        }
+        guard let transform = imageTransforms[imageId] else {
+            throw CUError(.staleImage, "Unknown or expired image_id '\(imageId)'. Run cu_observe(mode:'image') first.")
+        }
+        let imgPt = CoordinateSpace.imagePoint(x: xNum.doubleValue, y: yNum.doubleValue)
+        return try transform.toGlobal(
+            imgPt,
+            currentWindowId: scope.descriptor.windowId,
+            currentWindowFrame: scope.descriptor.frame,
+            currentEpoch: currentEpoch()
+        )
+    }
+
+    private func validatePointInWindow(_ pt: GlobalPoint, windowFrame: GlobalRect) throws {
+        guard windowFrame.contains(pt, tolerance: 1.5) else {
+            throw CUError(
+                .outOfBounds,
+                "Target point (\(Int(pt.x)), \(Int(pt.y))) lies outside scoped window frame \(windowFrame.toArray())."
+            )
+        }
+        guard DisplayGeometry.isPointOnAnyDisplay(pt) else {
+            throw CUError(
+                .outOfBounds,
+                "Target point (\(Int(pt.x)), \(Int(pt.y))) is outside active display bounds."
+            )
+        }
+    }
+
+    private func waitViaObserver(since seq: UInt64, timeoutMs: Int) -> (fired: Bool, notification: String?, elapsedMs: Double) {
+        if eventObserver.isRunning {
+            return eventObserver.waitForNotification(since: seq, timeoutMs: timeoutMs)
+        }
+        usleep(useconds_t(timeoutMs * 1000))
+        return (false, nil, Double(timeoutMs))
+    }
+
+    private func finalizeMutation(
+        tool: String,
+        scope: (descriptor: WindowDescriptor, axWindow: AXUIElement),
+        beforeSnap: AXSnapshot,
+        epochBefore: Int,
+        method: String,
+        resolvedTarget: String,
+        startedAt: ContinuousClock.Instant,
+        obsWait: (fired: Bool, notification: String?, elapsedMs: Double),
+        auditExtra: [String: Any] = [:]
+    ) throws -> ToolResponse {
+        try input.watchdog.checkForUserTakeover()
+
+        if let front = ax.frontmostAppInfo() {
+            let exe = SecurityPolicy.executablePath(for: front.pid)
+            if let denied = policy.deniedReason(
+                pid: front.pid,
+                bundleId: front.bundleId,
+                appName: front.appName,
+                executablePath: exe,
+                checkAncestry: true
+            ) {
+                clearScope()
+                throw CUError(
+                    .focusEscapedToDeniedApp,
+                    "Post-action focus escaped into denied app '\(front.appName)' (\(front.bundleId)): \(denied). Session released.",
+                    details: ["frontmost_bundle_id": front.bundleId, "frontmost_pid": Int(front.pid)]
+                )
+            }
+        }
+
+        let clock = ContinuousClock()
+        let axT0 = clock.now
+        let epochAfter = bumpEpoch()
+        let afterSnap = ax.captureSnapshot(
+            windowId: scope.descriptor.windowId,
+            pid: scope.descriptor.pid,
+            axWindow: scope.axWindow,
+            epoch: epochAfter,
+            maxNodes: 200
+        )
+        let axDur = axT0.duration(to: clock.now)
+        let axMs = Double(axDur.components.seconds) * 1000.0 + Double(axDur.components.attoseconds) / 1e15
+        lastSnapshot = afterSnap
+
+        let totalDur = startedAt.duration(to: clock.now)
+        let totalMs = Double(totalDur.components.seconds) * 1000.0 + Double(totalDur.components.attoseconds) / 1e15
+
+        let changes = AXEngine.diff(before: beforeSnap, after: afterSnap, cap: 25)
+        audit.record(
+            tool: tool,
+            windowId: scope.descriptor.windowId,
+            bundleId: scope.descriptor.bundleId,
+            ok: true,
+            method: method,
+            targetSummary: resolvedTarget,
+            extra: auditExtra
+        )
+
+        return ToolResponse(payload: [
+            "ok": true,
+            "method": method,
+            "resolved_target": resolvedTarget,
+            "epoch_before": epochBefore,
+            "epoch_after": epochAfter,
+            "focus_ref": afterSnap.focusRef as Any,
+            "changed": changes,
+            "timing": [
+                "total_ms": (totalMs * 1000.0).rounded() / 1000.0,
+                "ax_ms": (axMs * 1000.0).rounded() / 1000.0,
+                "observer_wait_ms": (obsWait.elapsedMs * 1000.0).rounded() / 1000.0,
+                "observer_fired": obsWait.fired
+            ]
+        ])
+    }
+}

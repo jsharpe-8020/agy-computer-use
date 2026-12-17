@@ -1,0 +1,376 @@
+import AppKit
+import CoreGraphics
+import CoreText
+import Foundation
+import ImageIO
+import ScreenCaptureKit
+import UniformTypeIdentifiers
+import Vision
+
+/// On-device Vision OCR detection in returned image pixel coordinates (top-left origin).
+public struct OCRBox: Sendable {
+    public let text: String
+    public let confidence: Double
+    public let rect: ImageRect
+
+    public func toDict() -> [String: Any] {
+        [
+            "text": text,
+            "confidence": (confidence * 1000).rounded() / 1000,
+            "rect": rect.toArray(),
+            "center": [Int(rect.center.x.rounded()), Int(rect.center.y.rounded())]
+        ]
+    }
+}
+
+/// Result of a window-targeted ScreenCaptureKit screenshot + coordinate transform.
+public struct CaptureResult {
+    public let imageId: String
+    public let imagePath: String
+    public let mimeType: String
+    public let base64Data: String
+    public let width: Int
+    public let height: Int
+    public let transform: ImageTransform
+    public let cgImage: CGImage
+    public let redactedSecretCount: Int
+}
+
+/// Window-targeted ScreenCaptureKit capture, secret-rect pixel redaction, grid overlay, and Apple Vision OCR.
+public final class CaptureEngine {
+    public init() {}
+
+    public func hasScreenRecordingPermission() -> Bool {
+        CGPreflightScreenCaptureAccess()
+    }
+
+    /// Capture the target window (or an ROI within it), redact secret rects, resize to `maxEdge`, optionally draw grid, and save/encode.
+    public func captureWindow(
+        windowId: CGWindowID,
+        windowFrame: GlobalRect,
+        windowEpoch: Int,
+        roiInWindow: WindowRect?,
+        maxEdge: Int = 1568,
+        format: String = "jpeg",
+        quality: Double = 0.82,
+        grid: Bool = false,
+        secretRects: [GlobalRect] = []
+    ) async throws -> CaptureResult {
+        guard hasScreenRecordingPermission() else {
+            throw CUError(
+                .needsPermission,
+                "Screen Recording permission is not granted for the host terminal/agent process. Open System Settings -> Privacy & Security -> Screen & System Audio Recording, enable your terminal host (e.g. Rex), and restart the session.",
+                details: [
+                    "ax_trusted": AXIsProcessTrusted(),
+                    "screen_recording": false,
+                    "remediation": "System Settings -> Privacy & Security -> Screen & System Audio Recording"
+                ]
+            )
+        }
+
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        guard let scWindow = content.windows.first(where: { $0.windowID == windowId }) else {
+            throw CUError(.outOfScope, "ScreenCaptureKit could not find window_id \(windowId) on screen.")
+        }
+
+        let filter = SCContentFilter(desktopIndependentWindow: scWindow)
+        let config = SCStreamConfiguration()
+        let scale = max(1.0, Double(NSScreen.main?.backingScaleFactor ?? 1.0))
+        config.width = max(1, Int((Double(scWindow.frame.width) * scale).rounded()))
+        config.height = max(1, Int((Double(scWindow.frame.height) * scale).rounded()))
+        config.showsCursor = false
+        config.capturesAudio = false
+
+        let fullCG = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+
+        let effectiveWindowFrame = GlobalRect(
+            x: Double(scWindow.frame.origin.x),
+            y: Double(scWindow.frame.origin.y),
+            width: Double(scWindow.frame.width),
+            height: Double(scWindow.frame.height)
+        )
+
+        let fullWindowROI = WindowRect(x: 0, y: 0, width: effectiveWindowFrame.width, height: effectiveWindowFrame.height)
+        let activeROI = roiInWindow ?? fullWindowROI
+
+        // Crop to ROI if requested
+        let croppedCG: CGImage
+        if let roi = roiInWindow, effectiveWindowFrame.width > 0, effectiveWindowFrame.height > 0 {
+            let pxPerPtX = Double(fullCG.width) / effectiveWindowFrame.width
+            let pxPerPtY = Double(fullCG.height) / effectiveWindowFrame.height
+            let cropRect = CGRect(
+                x: max(0, (roi.x * pxPerPtX).rounded(.down)),
+                y: max(0, (roi.y * pxPerPtY).rounded(.down)),
+                width: max(1, min(Double(fullCG.width), (roi.width * pxPerPtX).rounded(.up))),
+                height: max(1, min(Double(fullCG.height), (roi.height * pxPerPtY).rounded(.up)))
+            )
+            croppedCG = fullCG.cropping(to: cropRect) ?? fullCG
+        } else {
+            croppedCG = fullCG
+        }
+
+        // Resize if long edge exceeds maxEdge (never upscale)
+        let boundedMaxEdge = max(320, min(2400, maxEdge))
+        let srcW = croppedCG.width
+        let srcH = croppedCG.height
+        let longEdge = max(srcW, srcH)
+        let targetW: Int
+        let targetH: Int
+        if longEdge > boundedMaxEdge {
+            let ratio = Double(boundedMaxEdge) / Double(longEdge)
+            targetW = max(1, Int((Double(srcW) * ratio).rounded()))
+            targetH = max(1, Int((Double(srcH) * ratio).rounded()))
+        } else {
+            targetW = srcW
+            targetH = srcH
+        }
+
+        let imageId = "img_\(Int(Date().timeIntervalSince1970))_\(UUID().uuidString.prefix(6))"
+        let transform = ImageTransform(
+            imageId: imageId,
+            windowId: windowId,
+            windowEpoch: windowEpoch,
+            windowFrame: effectiveWindowFrame.width > 0 ? effectiveWindowFrame : windowFrame,
+            roiInWindow: activeROI,
+            imageWidth: targetW,
+            imageHeight: targetH
+        )
+
+        // Render resized image, redact secret fields in pixel space, and optionally draw grid
+        let rendered = try renderImage(
+            croppedCG,
+            targetWidth: targetW,
+            targetHeight: targetH,
+            transform: transform,
+            secretRects: secretRects,
+            drawGrid: grid
+        )
+
+        // Encode to JPEG (default) or PNG
+        let usePNG = format.lowercased() == "png"
+        let (encodedData, mimeType, ext) = try encodeImage(rendered.image, asPNG: usePNG, quality: quality)
+
+        StoragePaths.ensureDirectories()
+        StoragePaths.pruneExpiredCaptures(maxAgeSeconds: 600)
+        let filePath = (StoragePaths.capturesDir as NSString).appendingPathComponent("\(imageId).\(ext)")
+        FileManager.default.createFile(
+            atPath: filePath,
+            contents: encodedData,
+            attributes: [.posixPermissions: 0o600]
+        )
+
+        return CaptureResult(
+            imageId: imageId,
+            imagePath: filePath,
+            mimeType: mimeType,
+            base64Data: encodedData.base64EncodedString(),
+            width: targetW,
+            height: targetH,
+            transform: transform,
+            cgImage: rendered.image,
+            redactedSecretCount: rendered.redactedCount
+        )
+    }
+
+    /// Render source CGImage to target pixel dimensions, redact secret rectangles in-place, and optionally draw grid.
+    public func renderImage(
+        _ source: CGImage,
+        targetWidth: Int,
+        targetHeight: Int,
+        transform: ImageTransform,
+        secretRects: [GlobalRect],
+        drawGrid: Bool
+    ) throws -> (image: CGImage, redactedCount: Int) {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let ctx = CGContext(
+            data: nil,
+            width: targetWidth,
+            height: targetHeight,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            throw CUError(.actionFailed, "Failed to allocate CGContext for image rendering.")
+        }
+
+        ctx.interpolationQuality = .high
+        ctx.draw(source, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
+
+        var redactedCount = 0
+        if !secretRects.isEmpty {
+            let imageRects = secretRects.compactMap { transform.toImageRect($0) }
+            redactedCount = redactSecretRects(in: ctx, imageHeight: targetHeight, rects: imageRects)
+        }
+
+        if drawGrid {
+            drawCoordinateGrid(in: ctx, width: targetWidth, height: targetHeight)
+        }
+
+        guard let out = ctx.makeImage() else {
+            throw CUError(.actionFailed, "Failed to finalize rendered CGImage.")
+        }
+        return (out, redactedCount)
+    }
+
+    /// Black out secret rectangles (top-left `ImageRect` space) inside a standard bottom-left `CGContext`.
+    /// Exposed publicly for deterministic unit testing without Screen Recording TCC.
+    @discardableResult
+    public func redactSecretRects(in ctx: CGContext, imageHeight: Int, rects: [ImageRect]) -> Int {
+        guard !rects.isEmpty else { return 0 }
+        ctx.saveGState()
+        ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1))
+        var count = 0
+        for r in rects {
+            // Convert top-left ImageRect to CGContext bottom-left coordinates
+            let cgY = Double(imageHeight) - r.y - r.height
+            let cgRect = CGRect(x: r.x, y: cgY, width: r.width, height: r.height)
+            ctx.fill(cgRect)
+            count += 1
+        }
+        ctx.restoreGState()
+        return count
+    }
+
+    /// Convenience helper for tests: redact secret rects directly on a `CGImage`.
+    public func redactSecretRectsOnImage(_ source: CGImage, rects: [ImageRect]) throws -> CGImage {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: source.width,
+            height: source.height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            throw CUError(.actionFailed, "Failed to allocate CGContext for redaction.")
+        }
+        ctx.draw(source, in: CGRect(x: 0, y: 0, width: source.width, height: source.height))
+        redactSecretRects(in: ctx, imageHeight: source.height, rects: rects)
+        guard let out = ctx.makeImage() else {
+            throw CUError(.actionFailed, "Failed to extract redacted CGImage.")
+        }
+        return out
+    }
+
+    private func drawCoordinateGrid(in ctx: CGContext, width: Int, height: Int) {
+        let step = max(width, height) > 1000 ? 200 : 100
+        ctx.saveGState()
+
+        ctx.setStrokeColor(CGColor(red: 1.0, green: 0.25, blue: 0.15, alpha: 0.35))
+        ctx.setLineWidth(1.0)
+        for x in stride(from: step, to: width, by: step) {
+            ctx.move(to: CGPoint(x: Double(x) + 0.5, y: 0))
+            ctx.addLine(to: CGPoint(x: Double(x) + 0.5, y: Double(height)))
+        }
+        for yTop in stride(from: step, to: height, by: step) {
+            let cgY = Double(height) - (Double(yTop) + 0.5)
+            ctx.move(to: CGPoint(x: 0, y: cgY))
+            ctx.addLine(to: CGPoint(x: Double(width), y: cgY))
+        }
+        ctx.strokePath()
+
+        let font = CTFontCreateWithName("Menlo-Bold" as CFString, 10.0, nil)
+        let fgColor = CGColor(red: 1, green: 1, blue: 1, alpha: 1)
+        let bgColor = CGColor(red: 0, green: 0, blue: 0, alpha: 0.72)
+
+        func drawLabel(_ text: String, topLeftX: Double, topLeftY: Double) {
+            let attrs: [NSAttributedString.Key: Any] = [
+                kCTFontAttributeName as NSAttributedString.Key: font,
+                kCTForegroundColorAttributeName as NSAttributedString.Key: fgColor
+            ]
+            let attrStr = NSAttributedString(string: text, attributes: attrs)
+            let line = CTLineCreateWithAttributedString(attrStr)
+            let bounds = CTLineGetBoundsWithOptions(line, .useOpticalBounds)
+            let boxW = ceil(bounds.width) + 6
+            let boxH = ceil(bounds.height) + 4
+            let cgY = Double(height) - topLeftY - boxH
+
+            ctx.setFillColor(bgColor)
+            ctx.fill(CGRect(x: topLeftX, y: cgY, width: boxW, height: boxH))
+            ctx.textPosition = CGPoint(x: topLeftX + 3, y: cgY + 3)
+            CTLineDraw(line, ctx)
+        }
+
+        for x in stride(from: step, to: width, by: step) {
+            drawLabel("\(x)", topLeftX: Double(x) + 2, topLeftY: 2)
+        }
+        for yTop in stride(from: step, to: height, by: step) {
+            drawLabel("\(yTop)", topLeftX: 2, topLeftY: Double(yTop) + 2)
+        }
+
+        ctx.restoreGState()
+    }
+
+    private func encodeImage(_ image: CGImage, asPNG: Bool, quality: Double) throws -> (Data, String, String) {
+        if asPNG {
+            let data = NSMutableData()
+            guard let dest = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else {
+                throw CUError(.actionFailed, "Failed to create PNG image destination.")
+            }
+            CGImageDestinationAddImage(dest, image, nil)
+            guard CGImageDestinationFinalize(dest) else {
+                throw CUError(.actionFailed, "Failed to finalize PNG encoding.")
+            }
+            return (data as Data, "image/png", "png")
+        }
+
+        var q = max(0.35, min(0.95, quality))
+        for _ in 0..<3 {
+            let data = NSMutableData()
+            guard let dest = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else {
+                throw CUError(.actionFailed, "Failed to create JPEG image destination.")
+            }
+            let props = [kCGImageDestinationLossyCompressionQuality: q] as CFDictionary
+            CGImageDestinationAddImage(dest, image, props)
+            guard CGImageDestinationFinalize(dest) else {
+                throw CUError(.actionFailed, "Failed to finalize JPEG encoding.")
+            }
+            if data.length <= 1_200_000 || q <= 0.45 {
+                return (data as Data, "image/jpeg", "jpg")
+            }
+            q -= 0.18
+        }
+
+        throw CUError(.actionFailed, "Failed to encode JPEG image within size limit.")
+    }
+
+    /// Run on-device Apple Vision text recognition on an image and return boxes in top-left image pixels.
+    public func runOCR(cgImage: CGImage) throws -> [OCRBox] {
+        var ocrBoxes: [OCRBox] = []
+        var requestError: Error?
+
+        let req = VNRecognizeTextRequest { request, error in
+            if let error {
+                requestError = error
+                return
+            }
+            guard let observations = request.results as? [VNRecognizedTextObservation] else { return }
+            let w = Double(cgImage.width)
+            let h = Double(cgImage.height)
+            for obs in observations {
+                guard let candidate = obs.topCandidates(1).first else { continue }
+                let bb = obs.boundingBox
+                // Vision boundingBox is normalized [0,1] with bottom-left origin -> convert to top-left pixel ImageRect
+                let rect = ImageRect(
+                    x: Double(bb.origin.x) * w,
+                    y: (1.0 - Double(bb.origin.y) - Double(bb.size.height)) * h,
+                    width: Double(bb.size.width) * w,
+                    height: Double(bb.size.height) * h
+                )
+                ocrBoxes.append(OCRBox(text: candidate.string, confidence: Double(candidate.confidence), rect: rect))
+            }
+        }
+        req.recognitionLevel = .accurate
+        req.usesLanguageCorrection = true
+
+        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+        try handler.perform([req])
+        if let requestError {
+            throw requestError
+        }
+        return ocrBoxes
+    }
+}
