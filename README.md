@@ -1,0 +1,110 @@
+# agy-cu — Native macOS Computer Use Engine
+
+A zero-dependency Swift MCP server giving AI coding agents native macOS GUI control built from first principles: **Accessibility-first perception**, **ScreenCaptureKit ROI capture**, **Vision OCR**, a **transactional `cu_run` micro-VM**, and **fail-closed hardware/policy safety**.
+
+---
+
+## Architecture
+
+1. **AX-First Perception + Hybrid Pixel Fallback (`AXEngine`, `CaptureEngine`)**
+   - Reads the live `AXUIElement` hierarchy directly (`~8.7 ms` p50), assigns epoch-scoped element refs (`e1`, `e2`, …), computes deterministic UI `state_hash` values, and skips screenshots unless pixel inspection is needed (`mode: "image"`, `"both"`, or `"ocr"`).
+   - Window-scoped **ScreenCaptureKit** capture (`~32.3 ms` p50) with optional coordinate grid overlay, **Vision `VNRecognizeTextRequest`** OCR, and **pre-encode pixel black-out** (`0,0,0`) over detected secret fields (`AXSecureTextField`, OTP/2FA, secret identifiers).
+2. **Type-Safe Multi-Display Coordinate Algebra (`Coordinates.swift`)**
+   - Explicit conversions across `GlobalPoint`, `WindowPoint`, and `ImagePoint` with epoch + window-bounds verification (`STALE_IMAGE`, `OUT_OF_BOUNDS`) so stale screenshots cannot click shifted windows.
+3. **Transactional `cu_run` Micro-VM + `AXObserver` Wakeup + `PlanCache`**
+   - Executes multi-step UI micro-programs locally at OS speed (`click`, `type`, `key`, `scroll`, `wait`, `assert`) with:
+     - **Epoch-0 ref pinning (`CFEqual`)** + semantic rebinding (`{role, label, contains, path_hint}`) rejecting ambiguous rebuilds (`AMBIGUOUS_TARGET`).
+     - **`AXObserver` notifications** waking waits immediately instead of fixed polling.
+     - **Post-step `expect` predicates** halting immediately on divergence (`PREDICATE_FAILED`) with single-payload failure context for single-turn replanning.
+     - **Speculative `PlanCache`** keyed by `(bundle_id, state_hash, goal)` that demotes on divergence and requires verified `expect` predicates to un-demote.
+4. **Fail-Closed Safety & Physical Takeover Abort (`Policy.swift`, `EventTapWatchdog.swift`, `InputEngine.swift`)**
+   - **Immutable hard denylist**: Terminals, password managers, Keychain, System Settings, Screen Sharing, Mail, Messages, and coding hosts blocked by both `bundleId` and executable path + process ancestry.
+   - **Hardware HID watchdog (`CGEventTap`)**: Tagged synthetic events (`per-session 64-bit random magic`) distinguish human input; physical mouse/keyboard/scroll/drag movement aborts within `~19.6 ms` (`USER_TOOK_OVER`); **double-Escape** hard-kills the session (`SESSION_RELEASED`, ignoring OS key autorepeat).
+   - **`ClipboardGuard`**: Multi-type `NSPasteboard` save/restore via `defer` even on aborted paste steps.
+   - **Fail-closed policy loading**: Malformed `policy.json` or an empty `allowedBundleIds: []` blocks execution rather than widening scope.
+
+---
+
+## Benchmarks
+
+Measured on Apple Silicon (`arm64`, macOS `27.2.0`, 12 CPUs, Dell U4919DW `5120x1440`, Swift 6.4.2 CommandLineTools release build). See [`benchmarks/results.json`](benchmarks/results.json).
+
+> **Honest OS-floor note:** Standard AppKit `NSButton` highlight + `performClick` animations enforce an OS floor of **`~137.9 ms` per click** (`p50`, `N=200`), compared to SwiftUI Calculator where a **9-operation chain** (`171 ms` total, **`~19 ms/op`**) bypasses legacy `NSButton` animation delays. Real end-to-end wins come from collapsing model round-trips via `cu_run` + `PlanCache` and sub-20ms HID human-takeover aborts.
+
+### OS Floor Microbenchmarks (`N=200` / `N=50` / `N=15`)
+
+| Operation | N | p50 | p95 | p99 | Mean |
+|---|---:|---:|---:|---:|---:|
+| AX tree snapshot | 200 | 8.71 ms | 9.22 ms | 10.13 ms | 8.25 ms |
+| AppKit `NSButton` click | 200 | 137.92 ms | 140.96 ms | 143.19 ms | 136.76 ms |
+| ScreenCaptureKit window capture | 15 | 32.34 ms | 98.09 ms | 98.09 ms | 37.03 ms |
+| HID takeover abort (callback -> return) | 50 | 19.64 ms | 125.72 ms | 130.39 ms | 25.91 ms |
+
+### Scripted Arm Comparison (`N=30` trials)
+
+| Arm | Pass Rate | Model Round-trips | Wall p50 | Payload Bytes p50 |
+|---|---:|---:|---:|---:|
+| `v1_stripped_single_step` | 30/30 | 6 | 749.99 ms | 1,962 B |
+| `v2_cu_run_cold` | 30/30 | 1 | 750.46 ms | 1,691 B |
+| `v2_plan_cache_warm` | 30/30 | 0 | 749.93 ms | 1,706 B |
+
+### Live-Model Unscripted D1 Divergence (`N=6` trials, 50% mid-batch mutations)
+
+| Arm | Success Rate | Mean Round-trips | Wall p50 | Wall Mean | Model p50 | Mean Out Tokens |
+|---|---:|---:|---:|---:|---:|---:|
+| `v1_live_model` | 5/6 | 4.0 | 16,039.5 ms | 16,376.1 ms | 7,132 ms | 685 |
+| `v2_live_model` | **6/6** | **1.5** | **4,810.7 ms** (`3.33x` faster) | 6,276.9 ms | 2,279 ms | **365** (`46.7%` fewer) |
+
+### Real macOS Apps & Held-Out Fault Suite
+
+- **Calculator (9-op arithmetic):** Passed in `171 ms`, AX readback `val="45"`.
+- **TextEdit (Unicode + emoji + multi-line clipboard restore):** Passed (`"Carmack + Dean 🚀 λ=42\nLine two ✓"`), clipboard SHA-256 intact.
+- **Claude Held-Out Faults ([`benchmarks/claude_heldout_faults.json`](benchmarks/claude_heldout_faults.json)):** **13/13 passed** (`D1`, `D2a`, `D2b`, `D3`, `D4`, `D5`, `S1`–`S7`) — SHA-256 `79486930e0ee3134631a2cc2284b2ee7bd03b034ce5fe305628bb3c81bc270f8`.
+- **Unit Test Suite (`agy-cu-tests`):** **54/54 passed, 0 failed**.
+
+---
+
+## MCP Tools (12 Tools)
+
+| Tool | Purpose |
+|---|---|
+| `cu_status` | Inspect Accessibility / Screen Recording TCC state, displays, and session health |
+| `cu_apps` | List visible authorized windows (`list`) or launch allowlisted apps (`open`) |
+| `cu_scope` | Bind session to one window (or bundle), arm `EventTapWatchdog` + `AXObserver` |
+| `cu_observe` | Capture bounded AX tree (`ax`), ScreenCaptureKit image (`image`), `ocr`, or `both` |
+| `cu_click` | Click by AX `ref` or image coordinates (`left`/`right`/`middle`, modifiers) |
+| `cu_type` | Safe text entry with secret-field blocking and clipboard-restoring paste |
+| `cu_key` | Send key combos (e.g. `cmd+s`, `return`, `tab`) with destructive shortcut gating |
+| `cu_scroll` | Directional scroll wheel within scoped window or at target element |
+| `cu_drag` | Coordinate or ref-to-ref drag |
+| `cu_wait` | Event/poll wait for text, ref appear/disappear, title change, or UI settle |
+| `cu_run` | Transactional batched UI micro-program with `expect` predicates & `PlanCache` |
+| `cu_release` | Unscope window, disarm watchdog, restore session state |
+
+---
+
+## Requirements & Permissions
+
+- **macOS 14+** (Apple Silicon or Intel), **Swift 5.9+ / CommandLineTools** (no full Xcode IDE required).
+- **Accessibility** permission (required for AX inspection & synthetic HID input).
+- **Screen Recording** permission (optional; needed only for `image`/`ocr` observation modes — `ax` mode works without it).
+- **Input Monitoring** permission (recommended so `EventTapWatchdog` monitors hardware mouse/keyboard takeover).
+
+## Build, Test & Install
+
+```bash
+make test         # Build release binary and run 54 native tests (CommandLineTools compatible)
+make bench-quick  # Fast verification including real Calculator/TextEdit and 13/13 held-out faults
+make install      # Build, ad-hoc sign, and install into ~/.gemini/config/plugins/computer-use/bin/agy-cu
+```
+
+## Security Model
+
+- Immutable hard denylist covering terminals, password managers, credential stores, system security panes, communication apps, and agent host IDEs.
+- Secret element blocking (`SECRET_FIELD_BLOCKED`) + pre-encode black-out (`0,0,0`) before PNG/JPEG encoding.
+- Destructive action confirmation (`CONFIRM_REQUIRED`), sensitive window pause (`NEEDS_HUMAN`), focus-escape abort (`FOCUS_ESCAPED_TO_DENIED_APP`), physical HID takeover abort (`USER_TOOK_OVER`), and double-Escape hard kill (`SESSION_RELEASED`).
+- Redacted JSONL audit log at `/tmp/agy-cu/audit.jsonl` with automatic 10-minute TTL capture pruning.
+
+## License
+
+[MIT](LICENSE)
