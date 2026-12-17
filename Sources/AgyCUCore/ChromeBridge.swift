@@ -831,12 +831,13 @@ public final class ChromeBridge {
         return (title, url, payload)
     }
 
-    /// Populate a local `<input type="file">` inside a Chrome tab (including open Shadow DOM) directly via
-    /// `DataTransfer` + `File` without opening `NSOpenPanel` or stealing window focus.
+    /// Populate a local `<input type="file">` (or drag-and-drop dropzone via `dropSelector`) inside a Chrome tab
+    /// (including open Shadow DOM) directly via `DataTransfer` + `File` without opening `NSOpenPanel` or stealing window focus.
     public func uploadFile(
         path rawPath: String,
         selector: String? = nil,
         triggerSelector: String? = nil,
+        dropSelector: String? = nil,
         windowIndex: Int? = nil,
         tabIndex: Int? = nil
     ) throws -> [String: Any] {
@@ -869,6 +870,7 @@ public final class ChromeBridge {
         let fileExt = expandedURL.pathExtension.lowercased()
         let trimmedSelector = selector?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let trimmedTrigger = triggerSelector?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedDrop = dropSelector?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
         let js = """
         (() => {
@@ -899,10 +901,43 @@ public final class ChromeBridge {
 
           const selector = \(ChromeBridge.jsStringLiteral(trimmedSelector));
           const triggerSelector = \(ChromeBridge.jsStringLiteral(trimmedTrigger));
+          const dropSelector = \(ChromeBridge.jsStringLiteral(trimmedDrop));
           const fileName = \(ChromeBridge.jsStringLiteral(fileName));
           const mimeType = \(ChromeBridge.jsStringLiteral(mimeType));
           const fileExt = \(ChromeBridge.jsStringLiteral(fileExt));
           const b64 = \(ChromeBridge.jsStringLiteral(b64));
+
+          const bin = atob(b64);
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          const file = new File([bytes], fileName, { type: mimeType, lastModified: Date.now() });
+          const dt = new DataTransfer();
+          dt.items.add(file);
+
+          if (dropSelector) {
+            const dropTarget = queryAllDeep(dropSelector)[0] || null;
+            if (!dropTarget) {
+              return JSON.stringify({ ok: false, error: 'NO_DROP_TARGET', count: 0 });
+            }
+            for (const evType of ['dragenter', 'dragover', 'drop']) {
+              dropTarget.dispatchEvent(new DragEvent(evType, {
+                bubbles: true,
+                cancelable: true,
+                composed: true,
+                dataTransfer: dt
+              }));
+            }
+            return JSON.stringify({
+              ok: true,
+              file_name: fileName,
+              mime_type: mimeType,
+              byte_count: bytes.length,
+              files_count: 1,
+              input_accept: '',
+              used_trigger: false,
+              used_drop: true
+            });
+          }
 
           let captured = (window.__agyCapturedFileInput && window.__agyCapturedFileInput.isConnected && window.__agyCapturedFileInput.tagName === 'INPUT' && window.__agyCapturedFileInput.type === 'file')
             ? window.__agyCapturedFileInput
@@ -950,12 +985,6 @@ public final class ChromeBridge {
             return JSON.stringify({ ok: false, error: 'NO_FILE_INPUT', count: 0, used_trigger: usedTrigger });
           }
 
-          const bin = atob(b64);
-          const bytes = new Uint8Array(bin.length);
-          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-          const file = new File([bytes], fileName, { type: mimeType, lastModified: Date.now() });
-          const dt = new DataTransfer();
-          dt.items.add(file);
           target.files = dt.files;
           target.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
           target.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
@@ -968,7 +997,8 @@ public final class ChromeBridge {
             byte_count: bytes.length,
             files_count: target.files ? target.files.length : 0,
             input_accept: target.accept || '',
-            used_trigger: usedTrigger
+            used_trigger: usedTrigger,
+            used_drop: false
           });
         })()
         """
@@ -984,6 +1014,9 @@ public final class ChromeBridge {
             }
             if errTag == "NO_FILE_INPUT" {
                 throw CUError(.actionFailed, "No <input type=\"file\"> found in target Chrome tab (including open Shadow DOM). Open the upload UI first or pass trigger_selector.")
+            }
+            if errTag == "NO_DROP_TARGET" {
+                throw CUError(.actionFailed, "No element matched drop_selector '\(trimmedDrop)' in target Chrome tab.")
             }
             throw CUError(.actionFailed, "Chrome upload_file failed: \(errTag)")
         }

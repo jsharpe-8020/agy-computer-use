@@ -417,8 +417,9 @@ private func runMCPProtocolTest() async {
         let names = Set(tools.compactMap { $0["name"] as? String })
         check(tools.count == 14 && names.contains("cu_run") && names.contains("cu_chrome") && names.contains("cu_file_pick"), "MCP tools/list returns all 14 tools including cu_run, cu_chrome, and cu_file_pick (got \(tools.count))")
         let scopeSchema = (tools.first(where: { ($0["name"] as? String) == "cu_scope" })?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]
-        let chromeActionEnum = (((tools.first(where: { ($0["name"] as? String) == "cu_chrome" })?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any])?["action"] as? [String: Any])?["enum"] as? [String] ?? []
-        check(scopeSchema?["background"] != nil && chromeActionEnum.contains("extract_page") && chromeActionEnum.contains("new_tab") && chromeActionEnum.contains("upload_file"), "MCP schemas include background coexist, extract_page, new_tab, and upload_file")
+        let chromeProps = ((tools.first(where: { ($0["name"] as? String) == "cu_chrome" })?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]) ?? [:]
+        let chromeActionEnum = (chromeProps["action"] as? [String: Any])?["enum"] as? [String] ?? []
+        check(scopeSchema?["background"] != nil && chromeActionEnum.contains("extract_page") && chromeActionEnum.contains("new_tab") && chromeActionEnum.contains("upload_file") && chromeProps["drop_selector"] != nil, "MCP schemas include background coexist, extract_page, new_tab, upload_file, and drop_selector")
     } else {
         check(false, "MCP tools/list returns valid JSON tool array")
     }

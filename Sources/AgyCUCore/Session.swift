@@ -1301,10 +1301,12 @@ public final class CUSession {
             }
             let selector = args["selector"] as? String
             let triggerSelector = args["trigger_selector"] as? String
+            let dropSelector = args["drop_selector"] as? String
             out = try chromeBridge.uploadFile(
                 path: path,
                 selector: selector,
                 triggerSelector: triggerSelector,
+                dropSelector: dropSelector,
                 windowIndex: wIdx,
                 tabIndex: tIdx
             )
