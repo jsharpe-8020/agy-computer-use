@@ -362,6 +362,30 @@ public final class SecurityPolicy: @unchecked Sendable {
         return nil
     }
 
+    /// Detect credential, key, cookie, or system files before typing a path into a native open dialog.
+    public static func isSensitiveFilePath(_ rawPath: String) -> String? {
+        let expanded = (rawPath as NSString).expandingTildeInPath
+        let resolved = URL(fileURLWithPath: expanded).resolvingSymlinksInPath().path
+        let lower = resolved.lowercased()
+        let base = URL(fileURLWithPath: resolved).lastPathComponent.lowercased()
+
+        let blockedPathFragments = [
+            "/.ssh/", "/.aws/", "/.gnupg/", "/keychains/",
+            "/.env.", "/etc/shadow", "/etc/sudoers"
+        ]
+        for frag in blockedPathFragments where lower.contains(frag) {
+            return "File path '\(resolved)' references a protected credential or system location ('\(frag)')."
+        }
+
+        if base == ".env" || base.hasPrefix(".env.") ||
+           base == "cookies" || base == "login data" ||
+           base == "id_rsa" || base == "id_ed25519" ||
+           base.hasSuffix(".pem") || base.hasSuffix(".p12") || base.hasSuffix(".key") {
+            return "File '\(base)' appears to contain credentials or private keys."
+        }
+        return nil
+    }
+
     /// Detect high-risk destructive / financial / external-send actions requiring explicit human confirmation.
     public static func destructiveActionReason(label: String?, keyCombo: String?) -> String? {
         if let combo = keyCombo?.lowercased().replacingOccurrences(of: " ", with: ""), !combo.isEmpty {

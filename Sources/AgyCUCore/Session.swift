@@ -110,6 +110,8 @@ public final class CUSession {
                 return try handleRun(args)
             case "cu_chrome":
                 return try handleChrome(args)
+            case "cu_file_pick":
+                return try handleFilePick(args)
             case "cu_release":
                 return handleRelease(args)
             default:
@@ -801,6 +803,9 @@ public final class CUSession {
         } else if args["image_id"] != nil {
             point = try resolvePixelTarget(args: args, prefix: "", scope: scope)
             targetDesc = "image_point"
+        } else if let xNum = args["x"] as? NSNumber, let yNum = args["y"] as? NSNumber {
+            point = CoordinateSpace.globalPoint(x: xNum.doubleValue, y: yNum.doubleValue)
+            targetDesc = "global_point(\(Int(point.x)),\(Int(point.y)))"
         } else {
             point = scope.descriptor.frame.center
             targetDesc = "window_center"
@@ -1158,6 +1163,14 @@ public final class CUSession {
         }
 
         let action = ((args["action"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let sheetTitle = ChromeBridge.detectOpenModalSheet(chromePid: chromePid) {
+            throw CUError(
+                .modalSheetOpen,
+                "Google Chrome has an open macOS modal sheet ('\(sheetTitle)') which blocks Apple Events. Call cu_file_pick(path) or dismiss the sheet via cu_observe(web_only: false) first.",
+                details: ["sheet_title": sheetTitle]
+            )
+        }
+
         let isMutating = (action != "tabs" && action != "extract_page" && action != "dom_snapshot")
         if isMutating {
             input.watchdog.beginExecutionWindow()
@@ -1169,34 +1182,42 @@ public final class CUSession {
         }
 
         let wIdx = try parseStrictInt(args["window_index"])
+        let tIdx = try parseStrictInt(args["tab_index"])
         let out: [String: Any]
         switch action {
         case "tabs":
             out = try chromeBridge.tabs()
         case "focus_tab":
-            let tIdx = try parseStrictInt(args["tab_index"])
             let urlContains = args["url_contains"] as? String
             let bg = (args["background"] as? Bool) ?? false
             out = try chromeBridge.focusTab(windowIndex: wIdx, tabIndex: tIdx, urlContains: urlContains, background: bg)
+        case "new_tab":
+            guard let url = args["url"] as? String else {
+                throw CUError(.invalidParams, "cu_chrome(action:'new_tab') requires url.")
+            }
+            let bg = (args["background"] as? Bool) ?? true
+            let waitReady = (args["wait_ready"] as? Bool) ?? false
+            let timeoutMs = try parseStrictInt(args["timeout_ms"]) ?? 8000
+            out = try chromeBridge.newTab(url: url, windowIndex: wIdx, background: bg, waitReady: waitReady, timeoutMs: timeoutMs)
         case "navigate":
             guard let url = args["url"] as? String else {
                 throw CUError(.invalidParams, "cu_chrome(action:'navigate') requires url.")
             }
             let waitReady = (args["wait_ready"] as? Bool) ?? false
             let timeoutMs = try parseStrictInt(args["timeout_ms"]) ?? 8000
-            out = try chromeBridge.navigate(url: url, windowIndex: wIdx, waitReady: waitReady, timeoutMs: timeoutMs)
+            out = try chromeBridge.navigate(url: url, windowIndex: wIdx, tabIndex: tIdx, waitReady: waitReady, timeoutMs: timeoutMs)
         case "dom_snapshot":
             let maxEls = try parseStrictInt(args["max_elements"]) ?? 120
-            out = try chromeBridge.domSnapshot(maxElements: maxEls, windowIndex: wIdx)
+            out = try chromeBridge.domSnapshot(maxElements: maxEls, windowIndex: wIdx, tabIndex: tIdx)
         case "extract_page":
-            out = try chromeBridge.extractPage(windowIndex: wIdx)
+            out = try chromeBridge.extractPage(windowIndex: wIdx, tabIndex: tIdx)
         case "eval":
             guard let js = args["js"] as? String else {
                 throw CUError(.invalidParams, "cu_chrome(action:'eval') requires js.")
             }
-            out = try chromeBridge.evalJS(js, windowIndex: wIdx)
+            out = try chromeBridge.evalJS(js, windowIndex: wIdx, tabIndex: tIdx)
         default:
-            throw CUError(.invalidParams, "Unsupported cu_chrome action '\(action)'. Expected tabs|focus_tab|navigate|dom_snapshot|extract_page|eval.")
+            throw CUError(.invalidParams, "Unsupported cu_chrome action '\(action)'. Expected tabs|focus_tab|new_tab|navigate|dom_snapshot|extract_page|eval.")
         }
 
         if isMutating {
@@ -1212,6 +1233,191 @@ public final class CUSession {
             targetSummary: action
         )
         return ToolResponse(payload: out)
+    }
+
+    private func handleFilePick(_ args: [String: Any]) throws -> ToolResponse {
+        let clock = ContinuousClock()
+        let t0 = clock.now
+        let scope = try requireActiveScope()
+        try input.watchdog.checkForUserTakeover()
+
+        guard let rawPath = (args["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawPath.isEmpty else {
+            throw CUError(.invalidParams, "cu_file_pick requires non-empty 'path'.")
+        }
+        let expandedPath = URL(fileURLWithPath: (rawPath as NSString).expandingTildeInPath).standardizedFileURL.path
+        if let sensitive = SecurityPolicy.isSensitiveFilePath(expandedPath) {
+            throw CUError(.needsHuman, sensitive, details: ["path": expandedPath])
+        }
+        guard FileManager.default.fileExists(atPath: expandedPath) else {
+            throw CUError(.invalidParams, "File does not exist at path '\(expandedPath)'.")
+        }
+
+        let confirmOpen = (args["confirm_open"] as? Bool) ?? true
+        let timeoutMs = max(1000, min(15_000, (args["timeout_ms"] as? NSNumber)?.intValue ?? 6000))
+
+        input.watchdog.beginExecutionWindow()
+        defer { input.watchdog.endExecutionWindow() }
+
+        let beforeSnap = ax.captureSnapshot(
+            windowId: scope.descriptor.windowId,
+            pid: scope.descriptor.pid,
+            axWindow: scope.axWindow,
+            epoch: bumpEpoch(),
+            maxNodes: 250,
+            webOnly: false
+        )
+        lastSnapshot = beforeSnap
+
+        guard let sheetNode = beforeSnap.nodes.first(where: { $0.role == "AXSheet" }),
+              let sheetEl = beforeSnap.elementsByRef[sheetNode.ref] else {
+            throw CUError(.outOfScope, "No open macOS file picker sheet (AXSheet) found in scoped window. Click the upload/file button first.")
+        }
+
+        // Focus host window and click inside the sheet so NSOpenPanel (never Chrome's Find bar) owns cmd+shift+g.
+        input.focusAppAndWindow(pid: scope.descriptor.pid, axWindow: scope.axWindow)
+        _ = ax.performRaise(sheetEl)
+        let focusPt = CoordinateSpace.globalPoint(
+            x: sheetNode.frame.x + min(40.0, max(12.0, sheetNode.frame.width * 0.1)),
+            y: sheetNode.frame.y + min(24.0, max(12.0, sheetNode.frame.height * 0.08))
+        )
+        if scope.descriptor.frame.contains(focusPt, tolerance: 1.5) {
+            try input.click(at: focusPt, button: .left, count: 1, modifiers: [], restoreCursor: true)
+        }
+        usleep(120_000)
+
+        try input.pressKeyCombo("cmd+shift+g")
+        usleep(250_000)
+
+        // Locate the Go-to-Folder combo/text field inside the open sheet bounds.
+        let goDeadline = Date().addingTimeInterval(2.5)
+        var goFieldEl: AXUIElement?
+        var goSnap: AXSnapshot?
+        while Date() < goDeadline {
+            let snap = ax.captureSnapshot(
+                windowId: scope.descriptor.windowId,
+                pid: scope.descriptor.pid,
+                axWindow: scope.axWindow,
+                epoch: bumpEpoch(),
+                maxNodes: 300,
+                webOnly: false
+            )
+            goSnap = snap
+            let sheetFrame = sheetNode.frame
+            let candidates = snap.nodes.filter { node in
+                let inSheet = sheetFrame.contains(node.frame.center, tolerance: 24.0)
+                guard inSheet && !node.isSecret else { return false }
+                let isInput = (node.role == "AXComboBox" || node.role == "AXTextField")
+                let desc = "\(node.title) \(node.descriptionText) \(node.valueText)".lowercased()
+                let isSearch = desc.contains("search")
+                return isInput && !isSearch
+            }
+            if let hit = candidates.first(where: { $0.focused && ($0.role == "AXComboBox" || $0.frame.y < sheetFrame.y + 180) })
+                ?? candidates.first(where: { $0.role == "AXComboBox" })
+                ?? candidates.first(where: { $0.focused }) {
+                goFieldEl = snap.elementsByRef[hit.ref]
+                break
+            }
+            usleep(120_000)
+        }
+
+        if let fieldEl = goFieldEl {
+            _ = ax.performFocus(fieldEl)
+            if !ax.performSetValue(fieldEl, text: expandedPath) {
+                try input.pressKeyCombo("cmd+a")
+                usleep(20_000)
+                try input.typeUnicodeText(expandedPath)
+            }
+        } else {
+            // Fallback: Go-to-Folder popover already focuses its text field on macOS even when collapsed in AX.
+            try input.pressKeyCombo("cmd+a")
+            usleep(20_000)
+            try input.typeUnicodeText(expandedPath)
+        }
+
+        usleep(220_000)
+        try input.pressKeyCombo("return")
+        usleep(250_000)
+
+        // Wait for an enabled Open / Choose / Upload button inside the sheet (in case Go-to-Folder highlighted the file rather than auto-submitting).
+        var clickedOpen = false
+        var sheetClosed = false
+        let openDeadline = Date().addingTimeInterval(Double(timeoutMs) / 1000.0)
+        while Date() < openDeadline {
+            let snap = ax.captureSnapshot(
+                windowId: scope.descriptor.windowId,
+                pid: scope.descriptor.pid,
+                axWindow: scope.axWindow,
+                epoch: bumpEpoch(),
+                maxNodes: 300,
+                webOnly: false
+            )
+            lastSnapshot = snap
+            guard let curSheet = snap.nodes.first(where: { $0.role == "AXSheet" }) else {
+                sheetClosed = true
+                break
+            }
+            if confirmOpen && !clickedOpen {
+                let btn = snap.nodes.first { node in
+                    guard node.role == "AXButton" && node.enabled else { return false }
+                    guard curSheet.frame.contains(node.frame.center, tolerance: 8.0) else { return false }
+                    let lbl = node.bestLabel.lowercased()
+                    return lbl == "open" || lbl == "choose" || lbl == "upload" || lbl == "select"
+                }
+                if let btn, let el = snap.elementsByRef[btn.ref] {
+                    if !ax.performPress(el) {
+                        try input.click(at: btn.frame.center, button: .left, count: 1, modifiers: [], restoreCursor: true)
+                    }
+                    clickedOpen = true
+                }
+            } else if !confirmOpen {
+                break
+            }
+            usleep(120_000)
+        }
+
+        if confirmOpen && !sheetClosed {
+            let closeDeadline = Date().addingTimeInterval(2.5)
+            while Date() < closeDeadline {
+                let snap = ax.captureSnapshot(
+                    windowId: scope.descriptor.windowId,
+                    pid: scope.descriptor.pid,
+                    axWindow: scope.axWindow,
+                    epoch: bumpEpoch(),
+                    maxNodes: 80,
+                    webOnly: false
+                )
+                lastSnapshot = snap
+                if !snap.nodes.contains(where: { $0.role == "AXSheet" }) {
+                    sheetClosed = true
+                    break
+                }
+                usleep(120_000)
+            }
+        }
+
+        if confirmOpen && !sheetClosed {
+            throw CUError(.actionFailed, "Selected '\(expandedPath)' via Go to Folder, but NSOpenPanel sheet did not close before timeout.")
+        }
+
+        let totalDur = t0.duration(to: clock.now)
+        let totalMs = Double(totalDur.components.seconds) * 1000.0 + Double(totalDur.components.attoseconds) / 1e15
+        audit.record(
+            tool: "cu_file_pick",
+            windowId: scope.descriptor.windowId,
+            bundleId: scope.descriptor.bundleId,
+            ok: true,
+            method: goSnap != nil && goFieldEl != nil ? "nsopenpanel_ax_goto" : "nsopenpanel_goto_keys",
+            targetSummary: URL(fileURLWithPath: expandedPath).lastPathComponent
+        )
+        return ToolResponse(payload: [
+            "ok": true,
+            "path": expandedPath,
+            "sheet_closed": sheetClosed,
+            "confirm_open": confirmOpen,
+            "method": goFieldEl != nil ? "nsopenpanel_ax_goto" : "nsopenpanel_goto_keys",
+            "elapsed_ms": (totalMs * 1000.0).rounded() / 1000.0
+        ])
     }
 
     private func waitViaObserver(since seq: UInt64, timeoutMs: Int) -> (fired: Bool, notification: String?, elapsedMs: Double) {

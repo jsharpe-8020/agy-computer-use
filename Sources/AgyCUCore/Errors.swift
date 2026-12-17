@@ -17,6 +17,7 @@ public enum CUErrorCode: String, Sendable {
     case ambiguousTarget = "AMBIGUOUS_TARGET"
     case sessionReleased = "SESSION_RELEASED"
     case invalidParams = "INVALID_PARAMS"
+    case modalSheetOpen = "MODAL_SHEET_OPEN"
     case actionFailed = "ACTION_FAILED"
 }
 

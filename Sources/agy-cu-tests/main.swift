@@ -162,6 +162,17 @@ private func runSecurityPolicyTests() {
           "Flags cmd+delete")
     check(SecurityPolicy.destructiveActionReason(label: "7", keyCombo: nil) == nil,
           "Allows Calculator digit 7")
+
+    check(SecurityPolicy.isSensitiveFilePath("~/.ssh/id_ed25519") != nil,
+          "isSensitiveFilePath blocks SSH private key")
+    check(SecurityPolicy.isSensitiveFilePath("/tmp/project/.env") != nil,
+          "isSensitiveFilePath blocks .env files")
+    check(SecurityPolicy.isSensitiveFilePath("~/.aws/credentials") != nil,
+          "isSensitiveFilePath blocks AWS credentials directory")
+    check(SecurityPolicy.isSensitiveFilePath("/tmp/demo-video.mp4") == nil,
+          "isSensitiveFilePath permits regular media file")
+    check(CUErrorCode.modalSheetOpen.rawValue == "MODAL_SHEET_OPEN",
+          "CUErrorCode exposes MODAL_SHEET_OPEN")
 }
 
 private func runAXDiffAndResolverTests() throws {
@@ -395,7 +406,7 @@ private func runMCPProtocolTest() async {
 
     let initLine = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}"
     let initResp = await server.handleJSONLine(initLine) ?? ""
-    check(initResp.contains("\"protocolVersion\":\"2024-11-05\"") && initResp.contains("agy-cu"), "MCP initialize responds cleanly")
+    check(initResp.contains("\"protocolVersion\":\"2024-11-05\"") && initResp.contains("agy-cu") && initResp.contains("2.1.0"), "MCP initialize responds cleanly with v2.1.0")
 
     let listLine = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}"
     let listResp = await server.handleJSONLine(listLine) ?? ""
@@ -404,10 +415,10 @@ private func runMCPProtocolTest() async {
        let result = obj["result"] as? [String: Any],
        let tools = result["tools"] as? [[String: Any]] {
         let names = Set(tools.compactMap { $0["name"] as? String })
-        check(tools.count == 13 && names.contains("cu_run") && names.contains("cu_chrome"), "MCP tools/list returns all 13 tools including cu_run and cu_chrome (got \(tools.count))")
+        check(tools.count == 14 && names.contains("cu_run") && names.contains("cu_chrome") && names.contains("cu_file_pick"), "MCP tools/list returns all 14 tools including cu_run, cu_chrome, and cu_file_pick (got \(tools.count))")
         let scopeSchema = (tools.first(where: { ($0["name"] as? String) == "cu_scope" })?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]
         let chromeActionEnum = (((tools.first(where: { ($0["name"] as? String) == "cu_chrome" })?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any])?["action"] as? [String: Any])?["enum"] as? [String] ?? []
-        check(scopeSchema?["background"] != nil && chromeActionEnum.contains("extract_page"), "MCP schemas include background coexist and extract_page")
+        check(scopeSchema?["background"] != nil && chromeActionEnum.contains("extract_page") && chromeActionEnum.contains("new_tab"), "MCP schemas include background coexist, extract_page, and new_tab")
     } else {
         check(false, "MCP tools/list returns valid JSON tool array")
     }
@@ -585,6 +596,28 @@ private func runCoexistTests() {
         allowedBgKeys = false
     }
     check(allowedBgKeys, "Allows auto/keys in background: true and paste in foreground")
+
+    let atomicJS = ChromeBridge.atomicJSScript()
+    check(
+        atomicJS.contains("set t to tab tIdx of targetWin") &&
+        atomicJS.contains("NO_CHROME_TAB"),
+        "ChromeBridge atomicJSScript supports non-active tab_index routing"
+    )
+
+    let newTabBg = ChromeBridge.newTabScript(background: true)
+    check(
+        newTabBg.contains("set origTabIdx to active tab index of targetWin") &&
+        newTabBg.contains("set active tab index of targetWin to origTabIdx") &&
+        !newTabBg.contains("activate"),
+        "ChromeBridge newTabScript(background: true) opens tab and restores origTabIdx without activating"
+    )
+
+    let newTabFg = ChromeBridge.newTabScript(background: false)
+    check(
+        newTabFg.contains("set active tab index of targetWin to newIdx") &&
+        newTabFg.contains("activate"),
+        "ChromeBridge newTabScript(background: false) focuses new tab cleanly"
+    )
 }
 
 @main

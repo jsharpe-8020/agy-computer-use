@@ -1,0 +1,5 @@
+{
+  "name": "computer-use",
+  "version": "2.1.0",
+  "description": "Native macOS Computer Use MCP server (AX-first perception, ScreenCaptureKit, transactional cu_run micro-VM, background Chrome bridge, and NSOpenPanel picker)."
+}

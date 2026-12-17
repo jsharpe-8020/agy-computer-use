@@ -419,7 +419,18 @@ public final class ActionRunner {
                 case "scroll":
                     let dx = Int32(step.dx ?? 0)
                     let dy = Int32(step.dy ?? -240)
-                    let pt = resolvedNode?.frame.center ?? winDesc.frame.center
+                    let pt: GlobalPoint
+                    if let nodePt = resolvedNode?.frame.center {
+                        pt = nodePt
+                    } else if let sx = step.x, let sy = step.y {
+                        let cand = CoordinateSpace.globalPoint(x: sx, y: sy)
+                        guard winDesc.frame.contains(cand, tolerance: 1.5) else {
+                            throw CUError(.outOfBounds, "Scroll target (\(Int(cand.x)), \(Int(cand.y))) lies outside scoped window frame \(winDesc.frame.toArray()).")
+                        }
+                        pt = cand
+                    } else {
+                        pt = winDesc.frame.center
+                    }
                     input.focusAppAndWindow(pid: pid, axWindow: axWindow)
                     try input.scroll(at: pt, dx: dx, dy: dy, restoreCursor: true)
                     method = "cgevent_scroll"
