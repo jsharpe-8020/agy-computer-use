@@ -9,6 +9,8 @@ Built in awe of what **Claude Code** and **OpenAI Skydive** pioneered — bringi
   <img alt="agy-cu verified macOS benchmark summary: 3.33x faster live UI runs, -46.7% output tokens, 8.7 ms AX tree read, 19.6 ms human HID abort, 13/13 faults" src="docs/assets/bench-light.svg" width="900">
 </picture>
 
+![Player 3 Joins the Open Arcade — agy-cu](docs/assets/cu-gemini.gif)
+
 ## 60-Second Setup (Works With Every MCP Client)
 
 ```bash
