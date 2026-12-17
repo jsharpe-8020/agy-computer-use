@@ -157,6 +157,7 @@ public final class AXSnapshot {
     public let secretCount: Int
     public let truncated: Bool
     public let visitedCount: Int
+    public let webRootFound: Bool
     public let stateHash: String
 
     public init(
@@ -172,7 +173,8 @@ public final class AXSnapshot {
         secretRects: [GlobalRect],
         secretCount: Int,
         truncated: Bool,
-        visitedCount: Int
+        visitedCount: Int,
+        webRootFound: Bool = false
     ) {
         self.epoch = epoch
         self.windowId = windowId
@@ -187,6 +189,7 @@ public final class AXSnapshot {
         self.secretCount = secretCount
         self.truncated = truncated
         self.visitedCount = visitedCount
+        self.webRootFound = webRootFound
         self.stateHash = AXSnapshot.computeStateHash(windowTitle: windowTitle, nodes: nodes)
     }
 
@@ -447,23 +450,61 @@ public final class AXEngine {
     public static func isBrowserOrElectron(_ bundleId: String) -> Bool {
         let lower = bundleId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !lower.isEmpty else { return false }
-        let prefixes = [
+        let exactIds: Set<String> = [
             "com.google.chrome",
+            "com.google.chrome.canary",
+            "com.google.chrome.beta",
             "org.chromium.chromium",
             "com.brave.browser",
             "com.microsoft.edgemac",
             "company.thebrowser.browser",
             "com.vivaldi.vivaldi",
             "com.apple.safari",
-            "com.electron.",
+            "com.apple.safaritechnologypreview",
             "com.tinyspeck.slackmacgap",
             "com.hnc.discord",
             "notion.id",
             "com.linear",
             "com.figma.desktop",
-            "com.microsoft.vscode"
+            "com.microsoft.vscode",
+            "com.microsoft.vscodeinsiders"
         ]
-        return prefixes.contains { lower == $0 || lower.hasPrefix($0) }
+        if exactIds.contains(lower) { return true }
+        return lower.hasPrefix("com.electron.")
+    }
+
+    /// Extract active URL hint early (from AXWebArea AXURL or toolbar address bar) before snapshot traversal can truncate.
+    public func extractURLHint(in axWindow: AXUIElement) -> String? {
+        if let webArea = findWebArea(in: axWindow, maxNodes: 400, maxDepth: 12) {
+            if let urlObj = copyAttribute(webArea, kAXURLAttribute) as? URL {
+                return urlObj.absoluteString
+            } else if let nsUrl = copyAttribute(webArea, kAXURLAttribute) as? NSURL, let s = nsUrl.absoluteString {
+                return s
+            } else if let urlStr = copyAttribute(webArea, kAXURLAttribute) as? String, !urlStr.isEmpty {
+                return urlStr
+            }
+        }
+        var queue: [(AXUIElement, Int)] = [(axWindow, 0)]
+        var head = 0
+        while head < queue.count && head < 250 {
+            let (el, depth) = queue[head]
+            head += 1
+            let role = (copyAttribute(el, kAXRoleAttribute) as? String) ?? ""
+            if role == "AXTextField" || role == "AXComboBox" {
+                let title = cleanString(copyAttribute(el, kAXTitleAttribute)).lowercased()
+                let desc = cleanString(copyAttribute(el, kAXDescriptionAttribute)).lowercased()
+                if title.contains("address") || desc.contains("address") || desc.contains("url") {
+                    let val = stringifyAXValue(copyAttribute(el, kAXValueAttribute))
+                    if !val.isEmpty { return val }
+                }
+            }
+            if depth < 8, let children = copyAttribute(el, kAXChildrenAttribute) as? [AXUIElement] {
+                for c in children.prefix(60) {
+                    queue.append((c, depth + 1))
+                }
+            }
+        }
+        return nil
     }
 
     /// Breadth-first search within an AX window for the first `AXWebArea` container.
@@ -542,14 +583,15 @@ public final class AXEngine {
         var focusRef: String?
         var secretRects: [GlobalRect] = []
         var secretCount = 0
-        var urlHint: String?
+        var urlHint: String? = extractURLHint(in: axWindow)
 
         let queryLower = query?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let hasQuery = !(queryLower ?? "").isEmpty
 
         let webRoot = webOnly ? findWebArea(in: axWindow) : nil
-        let maxVisited = webRoot != nil ? 6000 : (enableEnhancedUI || webOnly ? 5000 : 4000)
-        let maxDepth = webRoot != nil ? 36 : (enableEnhancedUI || webOnly ? 28 : 18)
+        let webRootFound = webRoot != nil
+        let maxVisited = webRootFound ? 6000 : (enableEnhancedUI || webOnly ? 5000 : 4000)
+        let maxDepth = webRootFound ? 36 : (enableEnhancedUI || webOnly ? 28 : 18)
         var visited = 0
         var truncated = false
         var refCounter = 0
@@ -674,7 +716,8 @@ public final class AXEngine {
             secretRects: secretRects,
             secretCount: secretCount,
             truncated: truncated,
-            visitedCount: visited
+            visitedCount: visited,
+            webRootFound: webRootFound
         )
     }
 

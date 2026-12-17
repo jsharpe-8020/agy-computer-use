@@ -390,12 +390,50 @@ private func runChromeBridgeTests() {
     check(AXEngine.isBrowserOrElectron("com.microsoft.VSCode"), "Recognizes VS Code as browser/Electron host")
     check(!AXEngine.isBrowserOrElectron("com.apple.calculator"), "Does not flag Calculator as browser/Electron host")
 
+    check(!AXEngine.isBrowserOrElectron("com.linear.fakeapp"), "Does not over-broadly match com.linear* suffixes")
+    check(AXEngine.isBrowserOrElectron("com.linear"), "Matches exact com.linear bundle ID")
+
     check(
         {
             if case .failure(let e) = ChromeBridge.validateTargetURL("chrome://settings/passwords") { return e.code == .deniedApp }
             return false
         }(),
         "ChromeBridge blocks chrome://settings/passwords"
+    )
+    check(
+        {
+            if case .failure(let e) = ChromeBridge.validateTargetURL("view-source:https://example.com") { return e.code == .deniedApp }
+            return false
+        }(),
+        "ChromeBridge blocks view-source: URLs"
+    )
+    check(
+        {
+            if case .failure(let e) = ChromeBridge.validateTargetURL("devtools://devtools/bundled/inspector.html") { return e.code == .deniedApp }
+            return false
+        }(),
+        "ChromeBridge blocks devtools:// URLs"
+    )
+    check(
+        {
+            if case .failure(let e) = ChromeBridge.validateJavaScript("1)); fetch('//evil.example'); ((1") { return e.code == .deniedApp || e.code == .invalidParams }
+            return false
+        }(),
+        "ChromeBridge blocks JS expression breakout injection"
+    )
+    check(
+        {
+            if case .failure(let e) = ChromeBridge.validateJavaScript("document['title']") { return e.code == .deniedApp }
+            return false
+        }(),
+        "ChromeBridge blocks bracket property lookup in eval"
+    )
+    check(
+        {
+            if case .failure(let e) = ChromeBridge.validateJavaScript("1)); ((2") { return e.code == .invalidParams }
+            return false
+        }(),
+        "ChromeBridge JSC parser rejects unbalanced syntax injection"
     )
     check(
         {

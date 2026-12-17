@@ -223,17 +223,17 @@ public final class MCPServer {
             ],
             [
                 "name": "cu_chrome",
-                "description": "Direct Chrome browser bridge (Tier 2): list/focus tabs, navigate to https/http URLs, capture password-redacted DOM element snapshots, or run constrained JS in the active tab via Apple Events (with CDP localhost:9222 tab fallback).",
+                "description": "Direct Chrome browser bridge (Tier 2): list/focus tabs, navigate to https/http URLs, capture password/payment-redacted DOM element snapshots, or run synchronous read-only JS in the active tab via atomic Apple Events (with CDP localhost:9222 tab fallback).",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
-                        "action": ["type": "string", "enum": ["tabs", "focus_tab", "navigate", "dom_snapshot", "eval"], "description": "Chrome bridge action."],
-                        "window_index": ["type": "integer", "description": "1-based Chrome window index (for focus_tab)."],
-                        "tab_index": ["type": "integer", "description": "1-based tab index within window (for focus_tab)."],
-                        "url_contains": ["type": "string", "description": "Case-insensitive substring matching tab URL or title (for focus_tab)."],
-                        "url": ["type": "string", "description": "Explicit http:// or https:// URL (for navigate)."],
-                        "js": ["type": "string", "description": "JavaScript expression/IIFE to evaluate in the active tab (for eval; cookie/storage access blocked)."],
-                        "max_elements": ["type": "integer", "description": "Max visible interactive DOM elements to return in dom_snapshot (default 120, max 300)."]
+                        "action": ["type": "string", "enum": ["tabs", "focus_tab", "navigate", "dom_snapshot", "eval"], "description": "Chrome bridge action. focus_tab requires tab_index or url_contains; navigate requires url; eval requires js."],
+                        "window_index": ["type": "integer", "minimum": 1, "description": "1-based Chrome window index (for focus_tab)."],
+                        "tab_index": ["type": "integer", "minimum": 1, "description": "1-based tab index within window (for focus_tab)."],
+                        "url_contains": ["type": "string", "description": "Case-insensitive substring matching accessible tab URL or title (for focus_tab)."],
+                        "url": ["type": "string", "description": "Explicit http:// or https:// URL (required for navigate)."],
+                        "js": ["type": "string", "description": "Single synchronous JS expression/IIFE (required for eval; cookie/storage/network/password selectors blocked)."],
+                        "max_elements": ["type": "integer", "minimum": 10, "maximum": 300, "description": "Max visible interactive DOM elements to return in dom_snapshot (default 120, range 10..300)."]
                     ],
                     "required": ["action"]
                 ]

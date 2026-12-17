@@ -1,4 +1,6 @@
+import Darwin
 import Foundation
+import JavaScriptCore
 
 /// Safe bridge to Google Chrome tabs, navigation, redacted DOM snapshots, and constrained JS evaluation
 /// via Apple Events (`osascript`) with CDP (`http://127.0.0.1:9222/json/list`) fallback for tab discovery.
@@ -6,12 +8,18 @@ public final class ChromeBridge {
     private static let blockedURLSchemes = [
         "chrome://",
         "chrome-extension://",
+        "chrome-untrusted://",
+        "chrome-search://",
+        "devtools://",
+        "view-source:",
         "edge://",
         "brave://",
         "about:",
         "file://",
         "javascript:",
-        "data:"
+        "data:",
+        "blob:",
+        "filesystem:"
     ]
 
     private static let forbiddenJSTokens = [
@@ -21,7 +29,23 @@ public final class ChromeBridge {
         "indexeddb",
         "navigator.credentials",
         "chrome.runtime",
-        "chrome.storage"
+        "chrome.storage",
+        "type=password",
+        "type=\"password\"",
+        "type='password'",
+        "fetch(",
+        "xmlhttprequest",
+        "sendbeacon",
+        "new image",
+        "eval(",
+        "function(",
+        "import(",
+        "atob(",
+        "fromcharcode",
+        "reflect.",
+        "globalthis[",
+        "window[",
+        "document["
     ]
 
     public init() {}
@@ -54,7 +78,7 @@ public final class ChromeBridge {
         return validateTargetURL(trimmed)
     }
 
-    /// Validate caller-supplied JS snippet size and forbid credential/cookie/storage access tokens.
+    /// Validate caller-supplied JS expression syntax (preventing statement breakout), length, and forbidden APIs.
     public static func validateJavaScript(_ js: String) -> Result<Void, CUError> {
         let trimmed = js.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -67,15 +91,32 @@ public final class ChromeBridge {
         for token in forbiddenJSTokens where lower.contains(token) {
             return .failure(CUError(.deniedApp, "Blocked restricted JavaScript token '\(token)' in cu_chrome eval."))
         }
+
+        // Parse as a single strict arrow-expression in JavaScriptCore without executing it,
+        // preventing expression-breakout injections like `1)); evil(); ((1`.
+        guard let ctx = JSContext() else {
+            return .failure(CUError(.actionFailed, "Failed to initialize JS parser."))
+        }
+        var parseErr: String?
+        ctx.exceptionHandler = { _, exc in
+            parseErr = exc?.toString() ?? "SyntaxError"
+        }
+        _ = ctx.evaluateScript("const __agy_check = () => (\n\(trimmed)\n);")
+        if let parseErr {
+            return .failure(CUError(.invalidParams, "Invalid or multi-statement JS expression: \(parseErr)"))
+        }
         return .success(())
     }
 
     // MARK: - Actions
 
     public func tabs() throws -> [String: Any] {
+        // Use ASCII Record Separator (30) and Unit Separator (31) so titles with newlines/tabs never corrupt parsing.
         let script = #"""
         tell application "Google Chrome"
-            if (count of windows) = 0 then return "[]"
+            if (count of windows) = 0 then return ""
+            set rs to character id 30
+            set us to character id 31
             set outList to ""
             set wCount to count of windows
             repeat with wIdx from 1 to wCount
@@ -88,11 +129,11 @@ public final class ChromeBridge {
                     set ttl to title of t
                     set isAct to "false"
                     if tIdx = activeIdx then set isAct to "true"
-                    set rec to (wIdx as text) & "\t" & (tIdx as text) & "\t" & isAct & "\t" & u & "\t" & ttl
+                    set rec to (wIdx as text) & us & (tIdx as text) & us & isAct & us & u & us & ttl
                     if outList is "" then
                         set outList to rec
                     else
-                        set outList to outList & "\n" & rec
+                        set outList to outList & rs & rec
                     end if
                 end repeat
             end repeat
@@ -101,20 +142,25 @@ public final class ChromeBridge {
         """#
 
         if let res = try? runAppleScript(script, timeoutSec: 5.0), res.exitCode == 0 {
-            let trimmed = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
             var tabItems: [[String: Any]] = []
-            if trimmed != "[]" && !trimmed.isEmpty {
-                for line in trimmed.split(separator: "\n", omittingEmptySubsequences: true) {
-                    let parts = line.split(separator: "\t", maxSplits: 4, omittingEmptySubsequences: false).map(String.init)
+            let raw = res.stdout.trimmingCharacters(in: CharacterSet(charactersIn: "\r\n"))
+            if !raw.isEmpty {
+                let records = raw.split(separator: Character(UnicodeScalar(30)), omittingEmptySubsequences: true)
+                for rec in records {
+                    let parts = rec.split(separator: Character(UnicodeScalar(31)), maxSplits: 4, omittingEmptySubsequences: false).map(String.init)
                     guard parts.count >= 5,
                           let wIdx = Int(parts[0]),
                           let tIdx = Int(parts[1]) else { continue }
+                    let url = parts[3]
+                    let cleanTitle = parts[4].replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
+                    let isRestricted = ChromeBridge.isRestrictedOrSensitiveTab(title: cleanTitle, url: url)
                     tabItems.append([
                         "window_index": wIdx,
                         "tab_index": tIdx,
                         "active": parts[2] == "true",
-                        "url": parts[3],
-                        "title": parts[4]
+                        "url": isRestricted ? "<RESTRICTED>" : url,
+                        "title": isRestricted ? "<REDACTED>" : cleanTitle,
+                        "restricted": isRestricted
                     ])
                 }
             }
@@ -139,12 +185,13 @@ public final class ChromeBridge {
 
         throw CUError(
             .actionFailed,
-            "Failed to list Google Chrome tabs via Apple Events or local CDP (127.0.0.1:9222). Ensure Google Chrome is running and Automation permissions are allowed."
+            "Failed to list Google Chrome tabs via Apple Events or local CDP (127.0.0.1:9222). Ensure Google Chrome is open and Automation permissions are allowed."
         )
     }
 
     public func focusTab(windowIndex: Int?, tabIndex: Int?, urlContains: String?) throws -> [String: Any] {
         let current = try tabs()
+        let backend = current["backend"] as? String ?? "apple_events"
         guard let list = current["tabs"] as? [[String: Any]], !list.isEmpty else {
             throw CUError(.outOfScope, "No open Chrome tabs found.")
         }
@@ -152,6 +199,7 @@ public final class ChromeBridge {
         var matched: [String: Any]?
         if let needle = urlContains?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !needle.isEmpty {
             matched = list.first { item in
+                if (item["restricted"] as? Bool) == true { return false }
                 let u = (item["url"] as? String ?? "").lowercased()
                 let t = (item["title"] as? String ?? "").lowercased()
                 return u.contains(needle) || t.contains(needle)
@@ -166,15 +214,35 @@ public final class ChromeBridge {
             throw CUError(.invalidParams, "focus_tab requires tab_index, (window_index + tab_index), or url_contains.")
         }
 
-        guard let target = matched,
-              let targetURL = target["url"] as? String,
-              let wIdx = target["window_index"] as? Int,
-              let tIdx = target["tab_index"] as? Int else {
-            throw CUError(.outOfScope, "No matching Chrome tab found to focus.")
+        guard let target = matched else {
+            throw CUError(.outOfScope, "No accessible Chrome tab matched focus criteria.")
+        }
+        if (target["restricted"] as? Bool) == true {
+            throw CUError(.needsHuman, "Matched Chrome tab is restricted or sensitive; focus skipped.")
         }
 
+        let targetURL = target["url"] as? String ?? ""
         if case .failure(let err) = ChromeBridge.validateTargetURL(targetURL) {
             throw err
+        }
+
+        if backend == "cdp" {
+            if let targetId = target["cdp_id"] as? String, !targetId.isEmpty, activateCDPTab(id: targetId) {
+                return [
+                    "ok": true,
+                    "action": "focus_tab",
+                    "backend": "cdp",
+                    "cdp_id": targetId,
+                    "url": targetURL,
+                    "title": target["title"] as? String ?? ""
+                ]
+            }
+            throw CUError(.needsPermission, "Chrome tab discovery fell back to CDP; cannot focus via Apple Events without Automation permission.")
+        }
+
+        guard let wIdx = target["window_index"] as? Int,
+              let tIdx = target["tab_index"] as? Int else {
+            throw CUError(.outOfScope, "Tab descriptor missing Chrome window_index/tab_index.")
         }
 
         let script = """
@@ -195,6 +263,7 @@ public final class ChromeBridge {
         return [
             "ok": true,
             "action": "focus_tab",
+            "backend": "apple_events",
             "window_index": wIdx,
             "tab_index": tIdx,
             "url": targetURL,
@@ -207,41 +276,51 @@ public final class ChromeBridge {
             throw err
         }
 
-        let script = """
+        let script = #"""
         on run argv
             set targetUrl to item 1 of argv
             tell application "Google Chrome"
                 if (count of windows) = 0 then error "NO_CHROME_WINDOW"
+                set us to character id 31
                 set URL of active tab of front window to targetUrl
-                delay 0.05
-                return (title of active tab of front window) & "\t" & (URL of active tab of front window)
+                delay 0.08
+                return (title of active tab of front window) & us & (URL of active tab of front window)
             end tell
         end run
-        """
+        """#
         let res = try runAppleScript(script, args: [url], timeoutSec: 6.0)
         if res.exitCode != 0 {
             throw mapAppleScriptError(res.stderr)
         }
         let parts = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            .split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false)
+            .split(separator: Character(UnicodeScalar(31)), maxSplits: 1, omittingEmptySubsequences: false)
             .map(String.init)
+        let finalTitle = parts.count > 0 ? parts[0] : ""
+        let finalURL = parts.count > 1 ? parts[1] : url
+
+        // Post-redirect gate: catch redirects into internal chrome:// or credential/login pages.
+        if !finalURL.isEmpty {
+            try enforceTabSafety(title: finalTitle, url: finalURL)
+        }
+
         return [
             "ok": true,
             "action": "navigate",
-            "title": parts.count > 0 ? parts[0] : "",
-            "url": parts.count > 1 ? parts[1] : url
+            "title": finalTitle,
+            "url": finalURL
         ]
     }
 
     public func domSnapshot(maxElements: Int = 120) throws -> [String: Any] {
         let clampedMax = min(max(10, maxElements), 300)
-        let active = try activeTabInfo()
-        try enforceActiveTabSafety(title: active.title, url: active.url)
-
         let js = """
         (() => {
+          const href = (location.href || '').toLowerCase();
+          if (!href.startsWith('http://') && !href.startsWith('https://')) {
+            return JSON.stringify({ error: 'BLOCKED_SCHEME', url: location.href || '' });
+          }
           const maxEl = \(clampedMax);
-          const secretRe = /pass(word|code|phrase)?|secret|token|otp|2fa|mfa|cvv|ssn|pin|auth[-_]?code/i;
+          const secretRe = /pass(word|code|phrase)?|secret|token|otp|2fa|mfa|cvv|cvc|ssn|pin|auth[-_]?code|cc[-_ ]?(number|csc|cvv|cvc|exp|name)|card[-_ ]?(number|num)|iban|routing|account[-_ ]?num|credit[-_ ]?card|security[-_ ]?code/i;
           const nodes = Array.from(document.querySelectorAll('a, button, input, textarea, select, [role="button"], [role="link"], [role="textbox"], [contenteditable="true"]'));
           const items = [];
           let redactedCount = 0;
@@ -260,7 +339,11 @@ public final class ChromeBridge {
             const placeholder = el.getAttribute('placeholder') || '';
             const autocomplete = (el.getAttribute('autocomplete') || '').toLowerCase();
             const meta = [type, name, id, aria, placeholder, autocomplete].join(' ');
-            const isSecret = (tag === 'input' && type === 'password') || autocomplete === 'one-time-code' || autocomplete.includes('password') || secretRe.test(meta);
+            const isSecret = (tag === 'input' && type === 'password')
+              || autocomplete === 'one-time-code'
+              || autocomplete.includes('password')
+              || autocomplete.startsWith('cc-')
+              || secretRe.test(meta);
             let value = '';
             if (isSecret) {
               value = '<REDACTED>';
@@ -268,7 +351,10 @@ public final class ChromeBridge {
             } else if ('value' in el && el.value !== undefined && el.value !== null) {
               value = String(el.value).slice(0, 120);
             }
-            const label = (aria || el.innerText || el.textContent || placeholder || name || id || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
+            const rawLabel = isSecret
+              ? (aria || placeholder || name || id || '')
+              : (aria || el.innerText || el.textContent || placeholder || name || id || '');
+            const label = rawLabel.replace(/\\s+/g, ' ').trim().slice(0, 120);
             items.push({
               index: items.length,
               tag,
@@ -293,16 +379,19 @@ public final class ChromeBridge {
         })()
         """
 
-        let rawJSON = try executeJSInActiveTab(js)
-        guard let data = rawJSON.data(using: .utf8),
+        let execResult = try executeAtomicJSInActiveTab(js)
+        guard let data = execResult.payload.data(using: .utf8),
               var parsed = JSONCodec.parseObject(data) else {
             return [
                 "ok": true,
                 "action": "dom_snapshot",
-                "title": active.title,
-                "url": active.url,
-                "raw": rawJSON
+                "title": execResult.title,
+                "url": execResult.url,
+                "raw": execResult.payload
             ]
+        }
+        if (parsed["error"] as? String) == "BLOCKED_SCHEME" {
+            throw CUError(.deniedApp, "Blocked restricted URL scheme inside Chrome DOM snapshot.")
         }
         parsed["ok"] = true
         parsed["action"] = "dom_snapshot"
@@ -313,76 +402,117 @@ public final class ChromeBridge {
         if case .failure(let err) = ChromeBridge.validateJavaScript(js) {
             throw err
         }
-        let active = try activeTabInfo()
-        try enforceActiveTabSafety(title: active.title, url: active.url)
 
+        let trimmed = js.trimmingCharacters(in: .whitespacesAndNewlines)
         let wrapped = """
         (() => {
-          const __r = (() => { return (\(js)); })();
+          const href = (location.href || '').toLowerCase();
+          if (!href.startsWith('http://') && !href.startsWith('https://')) {
+            return JSON.stringify({ ok: false, error: 'BLOCKED_SCHEME' });
+          }
+          const __r = (() => { return (
+        \(trimmed)
+          ); })();
+          if (__r && typeof __r.then === 'function') {
+            return JSON.stringify({ ok: false, error: 'ASYNC_PROMISE_UNSUPPORTED' });
+          }
           return JSON.stringify({ ok: true, result: __r === undefined ? null : __r });
         })()
         """
-        let raw = try executeJSInActiveTab(wrapped)
-        if let data = raw.data(using: .utf8), let parsed = JSONCodec.parseObject(data) {
-            var out = parsed
-            out["action"] = "eval"
-            out["url"] = active.url
-            out["title"] = active.title
-            return out
+        let execResult = try executeAtomicJSInActiveTab(wrapped)
+        guard let data = execResult.payload.data(using: .utf8),
+              var parsed = JSONCodec.parseObject(data) else {
+            return [
+                "ok": true,
+                "action": "eval",
+                "url": execResult.url,
+                "title": execResult.title,
+                "result": execResult.payload
+            ]
         }
-        return [
-            "ok": true,
-            "action": "eval",
-            "url": active.url,
-            "title": active.title,
-            "result": raw
-        ]
+        if let errTag = parsed["error"] as? String {
+            if errTag == "BLOCKED_SCHEME" {
+                throw CUError(.deniedApp, "Blocked restricted URL scheme inside cu_chrome eval.")
+            }
+            if errTag == "ASYNC_PROMISE_UNSUPPORTED" {
+                throw CUError(.invalidParams, "cu_chrome eval received an async Promise; only synchronous expressions are supported.")
+            }
+        }
+        parsed["action"] = "eval"
+        parsed["url"] = execResult.url
+        parsed["title"] = execResult.title
+        return parsed
     }
 
     // MARK: - Internal Helpers
 
-    private func activeTabInfo() throws -> (title: String, url: String) {
-        let script = #"""
-        tell application "Google Chrome"
-            if (count of windows) = 0 then error "NO_CHROME_WINDOW"
-            set t to active tab of front window
-            return (title of t) & "\t" & (URL of t)
-        end tell
-        """#
-        let res = try runAppleScript(script, timeoutSec: 5.0)
-        if res.exitCode != 0 {
-            throw mapAppleScriptError(res.stderr)
+    private static func isRestrictedOrSensitiveTab(title: String, url: String) -> Bool {
+        if case .failure = validateTargetURL(url) {
+            return true
         }
-        let parts = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            .split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false)
-            .map(String.init)
-        return (parts.count > 0 ? parts[0] : "", parts.count > 1 ? parts[1] : "")
+        return SecurityPolicy.sensitiveWindowReason(title: title, url: url) != nil
     }
 
-    private func enforceActiveTabSafety(title: String, url: String) throws {
+    private func enforceTabSafety(title: String, url: String) throws {
         if case .failure(let err) = ChromeBridge.validateTargetURL(url) {
             throw err
         }
         if let sensitive = SecurityPolicy.sensitiveWindowReason(title: title, url: url) {
-            throw CUError(.needsHuman, sensitive, details: ["url": url])
+            throw CUError(.needsHuman, sensitive)
         }
     }
 
-    private func executeJSInActiveTab(_ js: String) throws -> String {
-        let script = """
+    /// Atomically checks active tab scheme & safety INSIDE the same Apple Event that executes JS,
+    /// closing any two-process TOCTOU window between inspect and execute.
+    private func executeAtomicJSInActiveTab(_ js: String) throws -> (title: String, url: String, payload: String) {
+        let script = #"""
         on run argv
             set jsCode to item 1 of argv
             tell application "Google Chrome"
                 if (count of windows) = 0 then error "NO_CHROME_WINDOW"
-                return execute active tab of front window javascript jsCode
+                set t to active tab of front window
+                set u to URL of t
+                set ttl to title of t
+                set us to character id 31
+                ignoring case
+                    set isHttp to (u starts with "http://") or (u starts with "https://")
+                    if not isHttp then
+                        return "PRECHECK_BLOCKED" & us & ttl & us & u & us & "NON_HTTP_SCHEME"
+                    end if
+                    repeat with badPat in {"accounts.google", "passwords.google", "1password", "bitwarden", "lastpass", "dashlane", "captcha", "verify you are human", "challenge", "bank", "checkout", "payment"}
+                        if (u contains badPat) or (ttl contains badPat) then
+                            return "PRECHECK_SENSITIVE" & us & ttl & us & u & us & badPat
+                        end if
+                    end repeat
+                end ignoring
+                set jsOut to execute t javascript jsCode
+                return "OK" & us & ttl & us & u & us & jsOut
             end tell
         end run
-        """
+        """#
         let res = try runAppleScript(script, args: [js], timeoutSec: 6.0)
         if res.exitCode != 0 {
             throw mapAppleScriptError(res.stderr)
         }
-        return res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = res.stdout.trimmingCharacters(in: CharacterSet(charactersIn: "\r\n"))
+            .split(separator: Character(UnicodeScalar(31)), maxSplits: 3, omittingEmptySubsequences: false)
+            .map(String.init)
+        guard parts.count >= 4 else {
+            throw CUError(.actionFailed, "Unexpected response format from Chrome Apple Event.")
+        }
+        let status = parts[0]
+        let title = parts[1]
+        let url = parts[2]
+        let payload = parts[3]
+
+        if status == "PRECHECK_BLOCKED" {
+            throw CUError(.deniedApp, "Blocked restricted Chrome tab scheme before JS execution.")
+        }
+        if status == "PRECHECK_SENSITIVE" {
+            throw CUError(.needsHuman, "Active Chrome tab '\(title)' looks sensitive (\(payload)); paused for human review.")
+        }
+        try enforceTabSafety(title: title, url: url)
+        return (title, url, payload)
     }
 
     private func mapAppleScriptError(_ stderr: String) -> CUError {
@@ -425,14 +555,15 @@ public final class ChromeBridge {
                 return
             }
             var tabs: [[String: Any]] = []
-            for (idx, item) in raw.enumerated() where (item["type"] as? String) == "page" {
+            for item in raw where (item["type"] as? String) == "page" {
+                let pageURL = item["url"] as? String ?? ""
+                let title = (item["title"] as? String ?? "").replacingOccurrences(of: "\n", with: " ")
+                let restricted = ChromeBridge.isRestrictedOrSensitiveTab(title: title, url: pageURL)
                 tabs.append([
-                    "window_index": 1,
-                    "tab_index": idx + 1,
-                    "active": idx == 0,
-                    "url": item["url"] as? String ?? "",
-                    "title": item["title"] as? String ?? "",
-                    "id": item["id"] as? String ?? ""
+                    "cdp_id": item["id"] as? String ?? "",
+                    "url": restricted ? "<RESTRICTED>" : pageURL,
+                    "title": restricted ? "<REDACTED>" : title,
+                    "restricted": restricted
                 ])
             }
             result = tabs
@@ -440,6 +571,26 @@ public final class ChromeBridge {
         task.resume()
         _ = sem.wait(timeout: .now() + timeoutSec + 0.5)
         return result
+    }
+
+    private func activateCDPTab(id: String, port: Int = 9222, timeoutSec: Double = 1.5) -> Bool {
+        guard let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+              let url = URL(string: "http://127.0.0.1:\(port)/json/activate/\(encoded)") else {
+            return false
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = timeoutSec
+        let session = URLSession(configuration: config)
+        let sem = DispatchSemaphore(value: 0)
+        var ok = false
+        session.dataTask(with: url) { _, response, _ in
+            if let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
+                ok = true
+            }
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + timeoutSec + 0.5)
+        return ok
     }
 
     private func runAppleScript(_ script: String, args: [String] = [], timeoutSec: Double = 5.0) throws -> (stdout: String, stderr: String, exitCode: Int32) {
@@ -457,6 +608,7 @@ public final class ChromeBridge {
         let doneSem = DispatchSemaphore(value: 0)
         proc.terminationHandler = { _ in doneSem.signal() }
 
+        let dataLock = NSLock()
         var stdoutData = Data()
         var stderrData = Data()
         let ioGroup = DispatchGroup()
@@ -464,32 +616,48 @@ public final class ChromeBridge {
         try proc.run()
 
         if let data = script.data(using: .utf8) {
-            stdinPipe.fileHandleForWriting.write(data)
+            try? stdinPipe.fileHandleForWriting.write(contentsOf: data)
         }
         try? stdinPipe.fileHandleForWriting.close()
 
         ioGroup.enter()
         DispatchQueue.global(qos: .userInitiated).async {
-            stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+            let chunk = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+            dataLock.lock()
+            stdoutData = chunk
+            dataLock.unlock()
             ioGroup.leave()
         }
         ioGroup.enter()
         DispatchQueue.global(qos: .userInitiated).async {
-            stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+            let chunk = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+            dataLock.lock()
+            stderrData = chunk
+            dataLock.unlock()
             ioGroup.leave()
         }
 
         if doneSem.wait(timeout: .now() + timeoutSec) == .timedOut {
             proc.terminate()
-            _ = doneSem.wait(timeout: .now() + 0.5)
-            _ = ioGroup.wait(timeout: .now() + 0.5)
-            return ("", "osascript timed out after \(timeoutSec)s", -1)
+            if doneSem.wait(timeout: .now() + 0.2) == .timedOut {
+                Darwin.kill(proc.processIdentifier, SIGKILL)
+                _ = doneSem.wait(timeout: .now() + 0.3)
+            }
+            let ioDone = ioGroup.wait(timeout: .now() + 0.3) == .success
+            if !ioDone {
+                return ("", "osascript timed out after \(timeoutSec)s (terminated; side-effect status unknown)", -1)
+            }
+            dataLock.lock()
+            let errText = String(data: stderrData, encoding: .utf8) ?? ""
+            dataLock.unlock()
+            return ("", "osascript timed out after \(timeoutSec)s (\(errText))", -1)
         }
-        _ = ioGroup.wait(timeout: .now() + 1.0)
-        return (
-            String(data: stdoutData, encoding: .utf8) ?? "",
-            String(data: stderrData, encoding: .utf8) ?? "",
-            proc.terminationStatus
-        )
+
+        let ioOk = ioGroup.wait(timeout: .now() + 1.0) == .success
+        dataLock.lock()
+        let outStr = ioOk ? (String(data: stdoutData, encoding: .utf8) ?? "") : ""
+        let errStr = ioOk ? (String(data: stderrData, encoding: .utf8) ?? "") : ""
+        dataLock.unlock()
+        return (outStr, errStr, proc.terminationStatus)
     }
 }

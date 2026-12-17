@@ -29,6 +29,7 @@ public final class CUSession {
     private var sessionCapturePaths: [String] = []
     private var watchdogTripped: Bool = false
     private var sessionReleasedByHardKill: Bool = false
+    private var enhancedUIPid: pid_t?
 
     public init(
         policy: SecurityPolicy = SecurityPolicy(),
@@ -313,7 +314,17 @@ public final class CUSession {
         }
 
         let isBrowser = AXEngine.isBrowserOrElectron(desc.bundleId)
-        let webHydrated = isBrowser ? ax.hydrateWebArea(pid: desc.pid, axWindow: resolved.axWindow, timeoutMs: 350) : false
+        var webHydrated = false
+        if isBrowser {
+            let appEl = AXUIElementCreateApplication(desc.pid)
+            var alreadyEnabledRef: CFTypeRef?
+            let hadEnhanced = (AXUIElementCopyAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, &alreadyEnabledRef) == .success)
+                && ((alreadyEnabledRef as? Bool) == true)
+            webHydrated = ax.hydrateWebArea(pid: desc.pid, axWindow: resolved.axWindow, timeoutMs: 350)
+            if !hadEnhanced {
+                enhancedUIPid = desc.pid
+            }
+        }
 
         let refreshed = (try? ax.refreshWindowDescriptor(windowId: desc.windowId, pid: desc.pid, axWindow: resolved.axWindow, policy: policy)) ?? desc
         let snap = ax.captureSnapshot(
@@ -402,7 +413,8 @@ public final class CUSession {
             "window_frame": snap.windowFrame.toArray(),
             "focus_ref": snap.focusRef as Any,
             "secret_fields_redacted": snap.secretCount,
-            "web_only": webOnly
+            "web_only": webOnly,
+            "web_root_found": snap.webRootFound
         ]
         if let urlHint = snap.urlHint, !urlHint.isEmpty {
             payload["url_hint"] = urlHint
@@ -979,6 +991,12 @@ public final class CUSession {
         sessionCapturePaths.removeAll()
         watchdogTripped = false
         sessionReleasedByHardKill = markHardKilled
+        if let pid = enhancedUIPid {
+            let appEl = AXUIElementCreateApplication(pid)
+            AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanFalse)
+            AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanFalse)
+            enhancedUIPid = nil
+        }
         input.watchdog.reset()
     }
 
@@ -1057,32 +1075,58 @@ public final class CUSession {
         }
     }
 
+    private func parseStrictInt(_ raw: Any?) throws -> Int? {
+        guard let raw else { return nil }
+        guard let num = raw as? NSNumber else {
+            throw CUError(.invalidParams, "Expected integer parameter.")
+        }
+        if CFGetTypeID(num) == CFBooleanGetTypeID() {
+            throw CUError(.invalidParams, "Boolean is not valid where integer was expected.")
+        }
+        return num.intValue
+    }
+
     private func handleChrome(_ args: [String: Any]) throws -> ToolResponse {
         try input.watchdog.checkForUserTakeover()
 
-        let runningChrome = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome").first
-        let chromePid = runningChrome?.processIdentifier ?? 0
-        let exePath = runningChrome.map { SecurityPolicy.executablePath(for: $0.processIdentifier) }
-            ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+        if let activeBundle = scopedBundleId, activeBundle.lowercased() != "com.google.chrome" {
+            throw CUError(.outOfScope, "Session is scoped to '\(activeBundle)'. Release or scope Chrome before calling cu_chrome.")
+        }
+
+        guard let runningChrome = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome").first else {
+            throw CUError(.outOfScope, "Google Chrome is not running. Start Chrome (or launch via cu_apps) before using cu_chrome.")
+        }
+        let chromePid = runningChrome.processIdentifier
+        let exePath = SecurityPolicy.executablePath(for: chromePid)
 
         if case .failure(let err) = policy.authorizeApp(
             pid: chromePid,
             bundleId: "com.google.Chrome",
-            appName: "Google Chrome",
+            appName: runningChrome.localizedName ?? "Google Chrome",
             executablePath: exePath,
-            checkAncestry: chromePid != 0
+            checkAncestry: true
         ) {
             throw err
         }
 
         let action = ((args["action"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isMutating = action != "tabs"
+        if isMutating {
+            input.watchdog.beginExecutionWindow()
+        }
+        defer {
+            if isMutating {
+                input.watchdog.endExecutionWindow()
+            }
+        }
+
         let out: [String: Any]
         switch action {
         case "tabs":
             out = try chromeBridge.tabs()
         case "focus_tab":
-            let wIdx = (args["window_index"] as? NSNumber)?.intValue
-            let tIdx = (args["tab_index"] as? NSNumber)?.intValue
+            let wIdx = try parseStrictInt(args["window_index"])
+            let tIdx = try parseStrictInt(args["tab_index"])
             let urlContains = args["url_contains"] as? String
             out = try chromeBridge.focusTab(windowIndex: wIdx, tabIndex: tIdx, urlContains: urlContains)
         case "navigate":
@@ -1091,7 +1135,7 @@ public final class CUSession {
             }
             out = try chromeBridge.navigate(url: url)
         case "dom_snapshot":
-            let maxEls = (args["max_elements"] as? NSNumber)?.intValue ?? 120
+            let maxEls = try parseStrictInt(args["max_elements"]) ?? 120
             out = try chromeBridge.domSnapshot(maxElements: maxEls)
         case "eval":
             guard let js = args["js"] as? String else {
@@ -1100,6 +1144,10 @@ public final class CUSession {
             out = try chromeBridge.evalJS(js)
         default:
             throw CUError(.invalidParams, "Unsupported cu_chrome action '\(action)'. Expected tabs|focus_tab|navigate|dom_snapshot|eval.")
+        }
+
+        if isMutating {
+            try input.watchdog.checkForUserTakeover()
         }
 
         audit.record(
