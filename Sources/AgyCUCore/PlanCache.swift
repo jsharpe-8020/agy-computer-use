@@ -189,13 +189,20 @@ public final class PlanCache: @unchecked Sendable {
     }
 
     /// Store or promote a verified compiled micro-program.
+    /// A previously demoted entry is only re-promoted if the program includes verified `expect` predicates.
     public func recordSuccess(bundleId: String, stateHash: String, goal: String, steps: [CompiledStep]) {
         let cleanGoal = goal.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanGoal.isEmpty, !steps.isEmpty else { return }
         let key = PlanCache.makeKey(bundleId: bundleId, stateHash: stateHash, goal: cleanGoal)
+        let hasPostcondition = steps.contains { $0.expect != nil }
 
         lock.lock()
         if var existing = entries[key] {
+            if existing.demoted && !hasPostcondition {
+                // Keep demoted until a verified postcondition run proves the plan is healthy again
+                lock.unlock()
+                return
+            }
             existing.steps = steps
             existing.successes += 1
             existing.demoted = false

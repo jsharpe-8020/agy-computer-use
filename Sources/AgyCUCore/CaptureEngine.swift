@@ -75,7 +75,7 @@ public final class CaptureEngine {
 
         let filter = SCContentFilter(desktopIndependentWindow: scWindow)
         let config = SCStreamConfiguration()
-        let scale = max(1.0, Double(NSScreen.main?.backingScaleFactor ?? 1.0))
+        let scale = max(1.0, Double(filter.pointPixelScale))
         config.width = max(1, Int((Double(scWindow.frame.width) * scale).rounded()))
         config.height = max(1, Int((Double(scWindow.frame.height) * scale).rounded()))
         config.showsCursor = false
@@ -91,22 +91,40 @@ public final class CaptureEngine {
         )
 
         let fullWindowROI = WindowRect(x: 0, y: 0, width: effectiveWindowFrame.width, height: effectiveWindowFrame.height)
-        let activeROI = roiInWindow ?? fullWindowROI
-
-        // Crop to ROI if requested
+        let activeROI: WindowRect
         let croppedCG: CGImage
+
         if let roi = roiInWindow, effectiveWindowFrame.width > 0, effectiveWindowFrame.height > 0 {
+            let clampedX1 = max(0.0, min(effectiveWindowFrame.width, roi.x))
+            let clampedY1 = max(0.0, min(effectiveWindowFrame.height, roi.y))
+            let clampedX2 = max(0.0, min(effectiveWindowFrame.width, roi.maxX))
+            let clampedY2 = max(0.0, min(effectiveWindowFrame.height, roi.maxY))
+            guard clampedX2 - clampedX1 >= 4, clampedY2 - clampedY1 >= 4 else {
+                throw CUError(.outOfBounds, "Requested ROI does not overlap window \(windowId) bounds.")
+            }
+
             let pxPerPtX = Double(fullCG.width) / effectiveWindowFrame.width
             let pxPerPtY = Double(fullCG.height) / effectiveWindowFrame.height
-            let cropRect = CGRect(
-                x: max(0, (roi.x * pxPerPtX).rounded(.down)),
-                y: max(0, (roi.y * pxPerPtY).rounded(.down)),
-                width: max(1, min(Double(fullCG.width), (roi.width * pxPerPtX).rounded(.up))),
-                height: max(1, min(Double(fullCG.height), (roi.height * pxPerPtY).rounded(.up)))
+            let pxX1 = max(0, Int((clampedX1 * pxPerPtX).rounded(.down)))
+            let pxY1 = max(0, Int((clampedY1 * pxPerPtY).rounded(.down)))
+            let pxX2 = min(fullCG.width, Int((clampedX2 * pxPerPtX).rounded(.up)))
+            let pxY2 = min(fullCG.height, Int((clampedY2 * pxPerPtY).rounded(.up)))
+            let cropRect = CGRect(x: pxX1, y: pxY1, width: max(1, pxX2 - pxX1), height: max(1, pxY2 - pxY1))
+
+            guard let cropped = fullCG.cropping(to: cropRect) else {
+                throw CUError(.actionFailed, "Failed to crop captured window image to ROI \(cropRect).")
+            }
+            croppedCG = cropped
+            // Derive exact activeROI from the actual cropped integer pixel rectangle to eliminate rounding drift
+            activeROI = WindowRect(
+                x: Double(pxX1) / pxPerPtX,
+                y: Double(pxY1) / pxPerPtY,
+                width: Double(cropped.width) / pxPerPtX,
+                height: Double(cropped.height) / pxPerPtY
             )
-            croppedCG = fullCG.cropping(to: cropRect) ?? fullCG
         } else {
             croppedCG = fullCG
+            activeROI = fullWindowROI
         }
 
         // Resize if long edge exceeds maxEdge (never upscale)
@@ -220,12 +238,18 @@ public final class CaptureEngine {
     public func redactSecretRects(in ctx: CGContext, imageHeight: Int, rects: [ImageRect]) -> Int {
         guard !rects.isEmpty else { return 0 }
         ctx.saveGState()
+        ctx.setShouldAntialias(false)
         ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1))
         var count = 0
         for r in rects {
-            // Convert top-left ImageRect to CGContext bottom-left coordinates
-            let cgY = Double(imageHeight) - r.y - r.height
-            let cgRect = CGRect(x: r.x, y: cgY, width: r.width, height: r.height)
+            // Integer-snap outward (+2px pad) and disable antialiasing so zero secret fringe survives downscaling
+            let pad = 2.0
+            let x1 = floor(r.x - pad)
+            let y1 = floor(r.y - pad)
+            let x2 = ceil(r.x + r.width + pad)
+            let y2 = ceil(r.y + r.height + pad)
+            let cgY = Double(imageHeight) - y2
+            let cgRect = CGRect(x: x1, y: cgY, width: max(1, x2 - x1), height: max(1, y2 - y1))
             ctx.fill(cgRect)
             count += 1
         }

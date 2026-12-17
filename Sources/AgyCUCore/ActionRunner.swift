@@ -103,6 +103,9 @@ public final class ActionRunner {
             if let ref = step.ref {
                 guard let node = initialSnapshot.nodes.first(where: { $0.ref == ref }),
                       let el = initialSnapshot.elementsByRef[ref] else {
+                    if cacheHit, let g = goal, !g.isEmpty {
+                        planCache.demote(bundleId: bundleId, stateHash: initialStateHash, goal: g, reason: "step \(idx) stale initial ref '\(ref)'")
+                    }
                     throw CUError(.staleRef, "Unknown ref '\(ref)' at epoch \(initialEpoch). Run cu_observe(mode:'ax') first.")
                 }
                 initialRefBindings[idx] = (node, el)
@@ -502,10 +505,14 @@ public final class ActionRunner {
         }
 
         // All steps succeeded! Record/promote plan cache if goal provided & cache_mode != bypass
+        // Only cache from unfiltered snapshots and when either a cache hit succeeded or steps carry predicates/multi-step structure.
         var cachedStored = false
         if cacheMode != "bypass", let g = goal, !g.isEmpty {
-            planCache.recordSuccess(bundleId: bundleId, stateHash: initialStateHash, goal: g, steps: stepsToRun)
-            cachedStored = true
+            let hasPredicate = stepsToRun.contains { $0.expect != nil }
+            if cacheHit || hasPredicate || stepsToRun.count >= 2 {
+                planCache.recordSuccess(bundleId: bundleId, stateHash: initialStateHash, goal: g, steps: stepsToRun)
+                cachedStored = true
+            }
         }
 
         let totalMs = elapsedMs(since: runStart, clock: clock)

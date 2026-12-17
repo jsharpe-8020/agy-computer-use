@@ -12,70 +12,41 @@ private func agyEventTapCallback(
     guard let userInfo else {
         return Unmanaged.passUnretained(event)
     }
-    let watchdog = Unmanaged<EventTapWatchdog>.fromOpaque(userInfo).takeUnretainedValue()
-    watchdog.handleTapEvent(type: type, event: event)
+    let worker = Unmanaged<TapWorker>.fromOpaque(userInfo).takeUnretainedValue()
+    worker.handleEvent(type: type, event: event)
     return Unmanaged.passUnretained(event)
 }
 
-/// Hardware-level listen-only CGEventTap watchdog with random per-session tag,
-/// sub-millisecond human-takeover detection, and double-Escape hard kill.
-public final class EventTapWatchdog: @unchecked Sendable {
-    /// Cryptographically random non-zero 64-bit tag kept strictly in server memory (never exposed over MCP).
-    public let sessionSyntheticTag: Int64
-
+/// Dedicated CFRunLoop worker owning a single listen-only CGEventTap instance.
+/// Separated from `EventTapWatchdog` so `EventTapWatchdog.deinit` always stops it cleanly.
+private final class TapWorker: @unchecked Sendable {
+    let generation: UInt64
     private let lock = NSLock()
-    private var armed = false
-    private var executing = false
-    private var userTookOver = false
-    private var hardKilled = false
-    private var abortReason: String?
-    private var abortDetectedAt: ContinuousClock.Instant?
-    private var lastSyntheticActivityWallTime: Date = .distantPast
-    private var expectedCursorGlobal: GlobalPoint?
-    private var recentEscapeTimes: [ContinuousClock.Instant] = []
-
-    private var tapThread: Thread?
-    private var tapRunLoop: CFRunLoop?
+    private let onEvent: (UInt64, CGEventType, CGEvent) -> Void
+    private var runLoop: CFRunLoop?
     private var eventTap: CFMachPort?
-    private var stoppedSem: DispatchSemaphore?
-    private(set) public var tapActive: Bool = false
+    private var startSuccess = false
+    private var cancelRequested = false
+    private let readySem = DispatchSemaphore(value: 0)
+    private let stoppedSem = DispatchSemaphore(value: 0)
 
-    public init() {
-        var rnd: UInt64 = 0
-        repeat {
-            rnd = UInt64.random(in: 1...UInt64.max)
-        } while rnd == 0
-        self.sessionSyntheticTag = Int64(bitPattern: rnd)
+    init(generation: UInt64, onEvent: @escaping (UInt64, CGEventType, CGEvent) -> Void) {
+        self.generation = generation
+        self.onEvent = onEvent
     }
 
-    deinit {
-        stopTap()
-    }
-
-    /// Start the background listen-only CGEventTap thread (degrades cleanly to HID idle polling if unavailable).
-    @discardableResult
-    public func startTap() -> Bool {
-        stopTap()
-
-        let readySem = DispatchSemaphore(value: 0)
-        let doneSem = DispatchSemaphore(value: 0)
-
-        lock.lock()
-        self.stoppedSem = doneSem
-        lock.unlock()
-
-        let t = Thread { [weak self] in
-            guard let self else {
-                readySem.signal()
-                doneSem.signal()
-                return
-            }
-
+    func start() -> Bool {
+        let t = Thread {
             let mask: CGEventMask =
                 (1 << CGEventType.mouseMoved.rawValue) |
                 (1 << CGEventType.leftMouseDown.rawValue) |
                 (1 << CGEventType.rightMouseDown.rawValue) |
-                (1 << CGEventType.keyDown.rawValue)
+                (1 << CGEventType.otherMouseDown.rawValue) |
+                (1 << CGEventType.leftMouseDragged.rawValue) |
+                (1 << CGEventType.rightMouseDragged.rawValue) |
+                (1 << CGEventType.scrollWheel.rawValue) |
+                (1 << CGEventType.keyDown.rawValue) |
+                (1 << CGEventType.flagsChanged.rawValue)
 
             let userInfo = Unmanaged.passUnretained(self).toOpaque()
             let tap = CGEvent.tapCreate(
@@ -96,26 +67,31 @@ public final class EventTapWatchdog: @unchecked Sendable {
 
             guard let machPort = tap,
                   let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, machPort, 0) else {
-                self.lock.lock()
-                self.tapActive = false
-                self.lock.unlock()
-                readySem.signal()
-                doneSem.signal()
+                self.readySem.signal()
+                self.stoppedSem.signal()
                 return
             }
 
             let rl = CFRunLoopGetCurrent()
             CFRunLoopAddSource(rl, source, .commonModes)
-            CGEvent.tapEnable(tap: machPort, enable: true)
 
             self.lock.lock()
-            self.eventTap = machPort
-            self.tapRunLoop = rl
-            self.tapActive = true
+            let cancelled = self.cancelRequested
+            if !cancelled {
+                self.eventTap = machPort
+                self.runLoop = rl
+                self.startSuccess = true
+            }
             self.lock.unlock()
 
-            readySem.signal()
-            CFRunLoopRun()
+            if !cancelled {
+                CGEvent.tapEnable(tap: machPort, enable: true)
+            }
+            self.readySem.signal()
+
+            if !cancelled {
+                CFRunLoopRun()
+            }
 
             CGEvent.tapEnable(tap: machPort, enable: false)
             CFRunLoopRemoveSource(rl, source, .commonModes)
@@ -123,37 +99,135 @@ public final class EventTapWatchdog: @unchecked Sendable {
 
             self.lock.lock()
             self.eventTap = nil
-            self.tapRunLoop = nil
-            self.tapActive = false
+            self.runLoop = nil
+            self.startSuccess = false
             self.lock.unlock()
 
-            doneSem.signal()
+            self.stoppedSem.signal()
         }
-        t.name = "agy-cu.event-tap"
+        t.name = "agy-cu.event-tap-\(generation)"
         t.qualityOfService = .userInteractive
-        self.tapThread = t
         t.start()
 
         _ = readySem.wait(timeout: .now() + .seconds(1))
         lock.lock()
-        let active = tapActive
+        let ok = startSuccess && !cancelRequested
         lock.unlock()
-        return active
+        if !ok {
+            stop()
+        }
+        return ok
     }
 
-    public func stopTap() {
+    func stop() {
         lock.lock()
-        let rl = tapRunLoop
-        let doneSem = stoppedSem
-        tapRunLoop = nil
-        stoppedSem = nil
+        cancelRequested = true
+        let rl = runLoop
         lock.unlock()
 
         if let rl {
             CFRunLoopStop(rl)
-            _ = doneSem?.wait(timeout: .now() + .milliseconds(500))
+            _ = stoppedSem.wait(timeout: .now() + .milliseconds(500))
         }
-        tapThread = nil
+    }
+
+    var isActive: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return eventTap != nil && runLoop != nil && !cancelRequested
+    }
+
+    func handleEvent(type: CGEventType, event: CGEvent) {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            lock.lock()
+            let port = eventTap
+            let cancelled = cancelRequested
+            lock.unlock()
+            if let port, !cancelled {
+                CGEvent.tapEnable(tap: port, enable: true)
+            }
+            return
+        }
+        onEvent(generation, type, event)
+    }
+}
+
+/// Hardware-level listen-only CGEventTap watchdog with random per-session tag,
+/// sub-millisecond human-takeover detection, and double-Escape hard kill.
+public final class EventTapWatchdog: @unchecked Sendable {
+    /// Cryptographically random non-zero 64-bit tag kept strictly in server memory (never exposed over MCP).
+    public let sessionSyntheticTag: Int64
+
+    private let lock = NSLock()
+    private var armed = false
+    private var executing = false
+    private var userTookOver = false
+    private var hardKilled = false
+    private var abortReason: String?
+    private var abortDetectedAt: ContinuousClock.Instant?
+    private var lastSyntheticActivityWallTime: Date = .distantPast
+    private var expectedCursorGlobal: GlobalPoint?
+    private var recentEscapeTimes: [ContinuousClock.Instant] = []
+
+    private var generation: UInt64 = 0
+    private var worker: TapWorker?
+
+    public var tapActive: Bool {
+        lock.lock()
+        let w = worker
+        lock.unlock()
+        return w?.isActive ?? false
+    }
+
+    public init() {
+        var rnd: UInt64 = 0
+        repeat {
+            rnd = UInt64.random(in: 1...UInt64.max)
+        } while rnd == 0
+        self.sessionSyntheticTag = Int64(bitPattern: rnd)
+    }
+
+    deinit {
+        stopTap()
+    }
+
+    /// Start the background listen-only CGEventTap thread (degrades cleanly to HID idle polling if unavailable).
+    @discardableResult
+    public func startTap() -> Bool {
+        stopTap()
+
+        lock.lock()
+        generation &+= 1
+        let gen = generation
+        lock.unlock()
+
+        let w = TapWorker(generation: gen) { [weak self] cbGen, type, event in
+            self?.handleTapEvent(generation: cbGen, type: type, event: event)
+        }
+
+        lock.lock()
+        self.worker = w
+        lock.unlock()
+
+        let ok = w.start()
+        if !ok {
+            lock.lock()
+            if self.generation == gen {
+                self.worker = nil
+            }
+            lock.unlock()
+        }
+        return ok
+    }
+
+    public func stopTap() {
+        lock.lock()
+        generation &+= 1
+        let old = worker
+        worker = nil
+        lock.unlock()
+
+        old?.stop()
     }
 
     public func arm() {
@@ -230,36 +304,46 @@ public final class EventTapWatchdog: @unchecked Sendable {
     }
 
     /// Inject an untagged event directly for unit-testing tap logic without posting HID events.
-    public func injectSyntheticTestCallback(isTagged: Bool, isEscapeKeyDown: Bool, isMouseClick: Bool, mouseGlobal: GlobalPoint? = nil) {
+    public func injectSyntheticTestCallback(
+        isTagged: Bool,
+        isEscapeKeyDown: Bool,
+        isAutorepeat: Bool = false,
+        isMouseClick: Bool,
+        isScrollOrDrag: Bool = false,
+        mouseGlobal: GlobalPoint? = nil
+    ) {
         let now = ContinuousClock.now
         processIncomingEvent(
             isTagged: isTagged,
-            isEscapeKeyDown: isEscapeKeyDown,
-            isKeyDown: isEscapeKeyDown,
-            isMouseButtonDown: isMouseClick,
-            isMouseMoved: mouseGlobal != nil && !isMouseClick && !isEscapeKeyDown,
+            isEscapeKeyDown: isEscapeKeyDown && !isAutorepeat,
+            isInputAction: (isMouseClick || isScrollOrDrag),
+            isMouseMoved: mouseGlobal != nil && !isMouseClick && !isEscapeKeyDown && !isScrollOrDrag,
             locationGlobal: mouseGlobal,
             now: now
         )
     }
 
-    fileprivate func handleTapEvent(type: CGEventType, event: CGEvent) {
-        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            lock.lock()
-            let port = eventTap
-            lock.unlock()
-            if let port {
-                CGEvent.tapEnable(tap: port, enable: true)
-            }
-            return
-        }
+    private func handleTapEvent(generation cbGen: UInt64, type: CGEventType, event: CGEvent) {
+        lock.lock()
+        let activeGen = self.generation
+        lock.unlock()
+        guard cbGen == activeGen else { return }
 
         let tag = event.getIntegerValueField(.eventSourceUserData)
         let isTagged = (tag == sessionSyntheticTag)
         let isKeyDown = (type == .keyDown)
         let keyCode = isKeyDown ? Int(event.getIntegerValueField(.keyboardEventKeycode)) : -1
-        let isEscape = isKeyDown && (keyCode == Int(kVK_Escape))
-        let isMouseDown = (type == .leftMouseDown || type == .rightMouseDown)
+        let isAutorepeat = isKeyDown && (event.getIntegerValueField(.keyboardEventAutorepeat) != 0)
+        let isEscape = isKeyDown && (keyCode == Int(kVK_Escape)) && !isAutorepeat
+        let isInputAction =
+            (isKeyDown && keyCode != Int(kVK_Escape)) ||
+            type == .leftMouseDown ||
+            type == .rightMouseDown ||
+            type == .otherMouseDown ||
+            type == .leftMouseDragged ||
+            type == .rightMouseDragged ||
+            type == .scrollWheel ||
+            type == .flagsChanged
         let isMouseMoved = (type == .mouseMoved)
         let loc = event.location
         let globalLoc = GlobalPoint(x: Double(loc.x), y: Double(loc.y))
@@ -267,8 +351,7 @@ public final class EventTapWatchdog: @unchecked Sendable {
         processIncomingEvent(
             isTagged: isTagged,
             isEscapeKeyDown: isEscape,
-            isKeyDown: isKeyDown,
-            isMouseButtonDown: isMouseDown,
+            isInputAction: isInputAction,
             isMouseMoved: isMouseMoved,
             locationGlobal: globalLoc,
             now: ContinuousClock.now
@@ -278,8 +361,7 @@ public final class EventTapWatchdog: @unchecked Sendable {
     private func processIncomingEvent(
         isTagged: Bool,
         isEscapeKeyDown: Bool,
-        isKeyDown: Bool,
-        isMouseButtonDown: Bool,
+        isInputAction: Bool,
         isMouseMoved: Bool,
         locationGlobal: GlobalPoint?,
         now: ContinuousClock.Instant
@@ -290,8 +372,7 @@ public final class EventTapWatchdog: @unchecked Sendable {
         defer { lock.unlock() }
         guard armed else { return }
 
-        // Double-Escape hard kill works anytime the session is armed!
-        // Single Escape records timestamp without prematurely tripping USER_TOOK_OVER before Escape #2 arrives.
+        // Double-Escape hard kill (ignoring key auto-repeat) works anytime the session is armed!
         if isEscapeKeyDown {
             recentEscapeTimes.append(now)
             recentEscapeTimes.removeAll { prev in
@@ -307,15 +388,13 @@ public final class EventTapWatchdog: @unchecked Sendable {
             return
         }
 
-        // During active execution, any untagged key, click, or significant cursor jump (>25pt) aborts immediately.
+        // During active execution, any untagged key, click, drag, scroll, modifier, or cursor jump aborts immediately.
         guard executing else { return }
 
-        if isKeyDown || isMouseButtonDown {
+        if isInputAction {
             userTookOver = true
             if abortDetectedAt == nil { abortDetectedAt = now }
-            abortReason = isKeyDown
-                ? "Untagged human keyboard input detected during execution."
-                : "Untagged human mouse click detected during execution."
+            abortReason = "Untagged human keyboard/mouse/scroll input detected during execution."
             return
         }
 
@@ -344,7 +423,7 @@ public final class EventTapWatchdog: @unchecked Sendable {
         let reason = abortReason
         let expected = expectedCursorGlobal
         let lastSynth = lastSyntheticActivityWallTime
-        let hasTap = tapActive
+        let hasTap = (worker?.isActive ?? false)
         lock.unlock()
 
         if killed {
@@ -356,7 +435,6 @@ public final class EventTapWatchdog: @unchecked Sendable {
             throw CUError(.userTookOver, reason ?? "Human input detected. Aborting; re-run cu_scope to resume.")
         }
 
-        // Cursor displacement check (always active if we positioned the cursor or entered execution window)
         if let expected {
             let actual = currentMouseGlobal ?? EventTapWatchdog.liveCursorGlobal()
             let dx = actual.x - expected.x
@@ -371,7 +449,6 @@ public final class EventTapWatchdog: @unchecked Sendable {
             }
         }
 
-        // Fallback HID idle check when CGEventTap is unavailable
         if !hasTap {
             let sinceSynth = Date().timeIntervalSince(lastSynth)
             if sinceSynth > 0.35 {

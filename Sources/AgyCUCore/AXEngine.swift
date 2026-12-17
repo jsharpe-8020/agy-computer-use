@@ -190,12 +190,13 @@ public final class AXSnapshot {
         self.stateHash = AXSnapshot.computeStateHash(windowTitle: windowTitle, nodes: nodes)
     }
 
-    /// Compute a deterministic SHA-256 hash over window structure (roles, labels, paths) to guard plan-cache replay.
+    /// Compute a deterministic SHA-256 hash over window structure (roles, labels, paths, enabled state)
+    /// to guard plan-cache replay without conflating live editable field values.
     public static func computeStateHash(windowTitle: String, nodes: [AXNodeInfo]) -> String {
         var lines: [String] = ["TITLE|\(windowTitle)"]
         lines.reserveCapacity(nodes.count + 1)
         for n in nodes {
-            lines.append("\(n.role)|\(n.title)|\(n.descriptionText)|\(n.pathTag)")
+            lines.append("\(n.role)|\(n.title)|\(n.descriptionText)|\(n.pathTag)|\(n.enabled ? 1 : 0)")
         }
         let joined = lines.joined(separator: "\n")
         let digest = SHA256.hash(data: Data(joined.utf8))
@@ -497,6 +498,8 @@ public final class AXEngine {
             let title = cleanString(copyAttribute(el, kAXTitleAttribute))
             let desc = cleanString(copyAttribute(el, kAXDescriptionAttribute))
             let placeholder = cleanString(copyAttribute(el, kAXPlaceholderValueAttribute))
+            let identifier = cleanString(copyAttribute(el, kAXIdentifierAttribute))
+            let helpText = cleanString(copyAttribute(el, kAXHelpAttribute))
             let rawValue = stringifyAXValue(copyAttribute(el, kAXValueAttribute))
             let enabled = (copyAttribute(el, kAXEnabledAttribute) as? Bool) ?? true
             let actions = copyActionNames(el)
@@ -514,7 +517,9 @@ public final class AXEngine {
                 subrole: subrole,
                 title: title,
                 description: desc,
-                placeholder: placeholder
+                placeholder: placeholder,
+                identifier: identifier,
+                help: helpText
             )
             if isSecret {
                 secretCount += 1

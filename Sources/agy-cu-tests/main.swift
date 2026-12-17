@@ -124,6 +124,27 @@ private func runSecurityPolicyTests() {
         check(false, "Allowlist permits Calculator")
     }
 
+    // Fail-closed on empty allowlist and malformed policy.json
+    let emptyAllow = SecurityPolicy(config: UserPolicyConfig(allowedBundleIds: []))
+    if case .failure(let err) = emptyAllow.authorizeApp(pid: 0, bundleId: "com.apple.calculator", appName: "Calculator", executablePath: nil, checkAncestry: false) {
+        check(err.code == .deniedApp, "Empty allowedBundleIds fails closed")
+    } else {
+        check(false, "Empty allowedBundleIds fails closed")
+    }
+
+    let badPolicyPath = "/tmp/agy_cu_malformed_policy_test.json"
+    try? "{not valid json".write(toFile: badPolicyPath, atomically: true, encoding: .utf8)
+    let malformedPolicy = SecurityPolicy(policyPath: badPolicyPath)
+    if case .failure(let err) = malformedPolicy.authorizeApp(pid: 0, bundleId: "com.apple.calculator", appName: "Calculator", executablePath: nil, checkAncestry: false) {
+        check(err.code == .deniedApp, "Malformed policy.json fails closed")
+    } else {
+        check(false, "Malformed policy.json fails closed")
+    }
+    try? FileManager.default.removeItem(atPath: badPolicyPath)
+
+    check(SecurityPolicy.isSecretElement(role: "AXTextField", subrole: nil, title: nil, description: nil, placeholder: nil, identifier: "auth_token", help: nil),
+          "Detects secret via AXIdentifier")
+
     check(SecurityPolicy.isSecretElement(role: "AXSecureTextField", subrole: nil, title: nil, description: nil, placeholder: nil),
           "Detects AXSecureTextField")
     check(SecurityPolicy.isSecretElement(role: "AXTextField", subrole: nil, title: "Enter 2FA OTP", description: nil, placeholder: nil),
@@ -200,6 +221,11 @@ private func runPlanCacheTests() {
     check(cache.lookup(bundleId: "com.agycu.fixture", stateHash: snapA.stateHash, goal: "run_steps") == nil, "Demoted plan is not replayed")
     let raw = cache.inspectEntry(bundleId: "com.agycu.fixture", stateHash: snapA.stateHash, goal: "run_steps")
     check(raw?.demoted == true && raw?.failures == 1, "Demoted plan remains preserved with failures==1 (D4)")
+
+    // Unverified recordSuccess cannot silently un-demote a demoted entry
+    cache.recordSuccess(bundleId: "com.agycu.fixture", stateHash: snapA.stateHash, goal: "run_steps", steps: steps)
+    check(cache.lookup(bundleId: "com.agycu.fixture", stateHash: snapA.stateHash, goal: "run_steps") == nil,
+          "Unverified steps do not silently un-demote a demoted plan")
 }
 
 private func runScreenshotRedactionTest() throws {
@@ -297,10 +323,28 @@ private func runWatchdogTests() {
     } catch {}
     check(tripped, "Watchdog trips USER_TOOK_OVER on untagged mouse jump")
 
+    // Held Escape autorepeat must NOT trigger double-Escape hard kill
+    wd1.arm()
+    wd1.injectSyntheticTestCallback(isTagged: false, isEscapeKeyDown: true, isAutorepeat: false, isMouseClick: false)
+    wd1.injectSyntheticTestCallback(isTagged: false, isEscapeKeyDown: true, isAutorepeat: true, isMouseClick: false)
+    check(!wd1.isHardKilled, "Held Escape autorepeat does not false-trigger double-Escape hard kill")
+
+    // Untagged scroll/drag aborts during execution window
+    wd1.arm()
+    wd1.beginExecutionWindow()
+    wd1.injectSyntheticTestCallback(isTagged: false, isEscapeKeyDown: false, isMouseClick: false, isScrollOrDrag: true)
+    var scrollTripped = false
+    do {
+        try wd1.checkForUserTakeover()
+    } catch let err as CUError {
+        scrollTripped = (err.code == .userTookOver)
+    } catch {}
+    check(scrollTripped, "Untagged scroll/drag trips USER_TOOK_OVER immediately")
+
     // Double-Escape hard kill trips SESSION_RELEASED
     wd1.arm()
-    wd1.injectSyntheticTestCallback(isTagged: false, isEscapeKeyDown: true, isMouseClick: false)
-    wd1.injectSyntheticTestCallback(isTagged: false, isEscapeKeyDown: true, isMouseClick: false)
+    wd1.injectSyntheticTestCallback(isTagged: false, isEscapeKeyDown: true, isAutorepeat: false, isMouseClick: false)
+    wd1.injectSyntheticTestCallback(isTagged: false, isEscapeKeyDown: true, isAutorepeat: false, isMouseClick: false)
     var killed = false
     do {
         try wd1.checkForUserTakeover()

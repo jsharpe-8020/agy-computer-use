@@ -26,6 +26,7 @@ public final class SecurityPolicy: @unchecked Sendable {
         // Host & terminals (prevents self-modification / shell escape)
         "com.superlogical.rex",
         "com.google.antigravity",
+        "com.anthropic.claudefordesktop",
         "com.apple.terminal",
         "com.googlecode.iterm2",
         "dev.warp.warp-stable",
@@ -36,6 +37,8 @@ public final class SecurityPolicy: @unchecked Sendable {
         "net.kovidgoyal.kitty",
         "com.github.wez.wezterm",
         "co.zeit.hyper",
+        "org.tabby",
+        "com.apple.screensharing",
         // Automation & scripting hosts
         "com.apple.scripteditor2",
         "com.apple.automator",
@@ -50,6 +53,12 @@ public final class SecurityPolicy: @unchecked Sendable {
         "com.bitwarden.desktop",
         "com.lastpass.lastpass",
         "org.keepassxc.keepassxc",
+        "com.dashlane.dashlanephonefinal",
+        "com.dashlane.dashlane",
+        "in.sinew.enpass-desktop",
+        "com.nordpass.macos.nordpass",
+        "me.proton.pass.electron",
+        "com.callpod.keeperpasswordmanager.mac",
         "com.apple.systempreferences",
         "com.apple.systemsettings",
         "com.apple.loginwindow",
@@ -61,6 +70,7 @@ public final class SecurityPolicy: @unchecked Sendable {
     public static let hardDeniedExecutableTokens: [String] = [
         "/rex.app/",
         "/antigravity.app/",
+        "/claude.app/",
         "/terminal.app/",
         "/iterm.app/",
         "/warp.app/",
@@ -68,6 +78,9 @@ public final class SecurityPolicy: @unchecked Sendable {
         "/alacritty.app/",
         "/kitty.app/",
         "/wezterm.app/",
+        "/hyper.app/",
+        "/tabby.app/",
+        "/screen sharing.app/",
         "/script editor.app/",
         "/automator.app/",
         "/shortcuts.app/",
@@ -75,6 +88,11 @@ public final class SecurityPolicy: @unchecked Sendable {
         "/passwords.app/",
         "/1password",
         "/bitwarden",
+        "/dashlane",
+        "/enpass",
+        "/nordpass",
+        "/proton pass",
+        "/keeper",
         "/system settings.app/",
         "/system preferences.app/",
         "securityagent",
@@ -83,20 +101,31 @@ public final class SecurityPolicy: @unchecked Sendable {
 
     public let userConfig: UserPolicyConfig
     public let policyPath: String
+    public let policyLoadError: String?
 
     public init(policyPath: String = SecurityPolicy.defaultPolicyPath) {
         self.policyPath = policyPath
-        if let data = FileManager.default.contents(atPath: policyPath),
-           let parsed = try? JSONDecoder().decode(UserPolicyConfig.self, from: data) {
-            self.userConfig = parsed
+        if FileManager.default.fileExists(atPath: policyPath) {
+            if let data = FileManager.default.contents(atPath: policyPath),
+               let parsed = try? JSONDecoder().decode(UserPolicyConfig.self, from: data) {
+                self.userConfig = parsed
+                self.policyLoadError = nil
+            } else {
+                // Fail-closed: malformed policy.json must never fall back to wide-open policy!
+                self.userConfig = UserPolicyConfig(allowedBundleIds: [])
+                self.policyLoadError = "Failed to parse policy file at '\(policyPath)'. Failing closed until repaired."
+                fputs("[agy-cu] SECURITY: \(self.policyLoadError ?? "")\n", stderr)
+            }
         } else {
             self.userConfig = UserPolicyConfig()
+            self.policyLoadError = nil
         }
     }
 
     public init(config: UserPolicyConfig) {
         self.policyPath = SecurityPolicy.defaultPolicyPath
         self.userConfig = config
+        self.policyLoadError = nil
     }
 
     /// Resolve executable path for a PID using `proc_pidpath`.
@@ -169,8 +198,15 @@ public final class SecurityPolicy: @unchecked Sendable {
         }
 
         if let name = appName?.lowercased(), !name.isEmpty {
-            let deniedNames = ["keychain access", "passwords", "1password", "bitwarden", "script editor", "automator", "terminal", "iterm2", "ghostty", "warp", "rex", "antigravity"]
-            if deniedNames.contains(name) {
+            let deniedNameTokens = [
+                "keychain access", "passwords", "1password", "bitwarden",
+                "dashlane", "enpass", "nordpass", "proton pass", "keepass",
+                "script editor", "automator", "shortcuts",
+                "terminal", "iterm", "ghostty", "warp", "alacritty", "kitty", "wezterm", "hyper", "tabby",
+                "system settings", "system preferences", "screen sharing",
+                "antigravity", "claude"
+            ]
+            if name == "rex" || name.hasPrefix("rex ") || deniedNameTokens.contains(where: { name.contains($0) }) {
                 return "Application name '\(appName ?? name)' is on the hard denylist."
             }
         }
@@ -201,6 +237,15 @@ public final class SecurityPolicy: @unchecked Sendable {
         executablePath: String?,
         checkAncestry: Bool = true
     ) -> Result<Void, CUError> {
+        if let loadErr = policyLoadError {
+            return .failure(CUError(.deniedApp, loadErr))
+        }
+
+        if (bundleId ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+           (executablePath ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return .failure(CUError(.deniedApp, "Cannot verify identity of app with both empty bundle_id and nil executablePath."))
+        }
+
         if let reason = deniedReason(
             pid: pid,
             bundleId: bundleId,
@@ -215,13 +260,15 @@ public final class SecurityPolicy: @unchecked Sendable {
             ]))
         }
 
-        if let allowed = userConfig.allowedBundleIds, !allowed.isEmpty {
+        if let allowed = userConfig.allowedBundleIds {
             let lowerAllowed = Set(allowed.map { $0.lowercased() })
             let lowerBundle = (bundleId ?? "").lowercased()
-            if lowerBundle.isEmpty || !lowerAllowed.contains(lowerBundle) {
+            if lowerAllowed.isEmpty || lowerBundle.isEmpty || !lowerAllowed.contains(lowerBundle) {
                 return .failure(CUError(
                     .deniedApp,
-                    "Bundle '\(bundleId ?? "unknown")' is not in ~/.config/agy-cu/policy.json allowedBundleIds.",
+                    lowerAllowed.isEmpty
+                        ? "policy.json defines an empty allowedBundleIds list; denying all apps."
+                        : "Bundle '\(bundleId ?? "unknown")' is not in policy.json allowedBundleIds.",
                     details: ["bundle_id": bundleId ?? "", "allowed_bundle_ids": allowed]
                 ))
             }
@@ -236,27 +283,34 @@ public final class SecurityPolicy: @unchecked Sendable {
         subrole: String?,
         title: String?,
         description: String?,
-        placeholder: String?
+        placeholder: String?,
+        identifier: String? = nil,
+        help: String? = nil
     ) -> Bool {
         if role == "AXSecureTextField" || subrole == "AXSecureTextField" {
             return true
         }
-        let combined = [title, description, placeholder]
+        let combined = [title, description, placeholder, identifier, help]
             .compactMap { $0?.lowercased() }
             .joined(separator: " ")
         guard !combined.isEmpty else { return false }
 
         let secretPatterns = [
-            "password", "passcode", "passphrase", "pin code", "enter pin",
-            "one-time code", "verification code", "2fa", "two-factor", "totp",
-            "otp", "cvv", "cvc", "security code", "card number",
+            "password", "passcode", "passphrase", "pin code", "enter pin", "secret pin",
+            "one-time code", "verification code", "2fa", "two-factor", "totp", "mfa",
+            "authenticator", "auth code", "otp", "cvv", "cvc", "security code",
+            "card number", "iban", "routing number", "account number", "expiry",
             "ssn", "social security", "secret key", "api key", "private key",
-            "seed phrase", "recovery phrase"
+            "seed phrase", "recovery phrase", "credential", "access token"
         ]
-        return secretPatterns.contains { combined.contains($0) }
+        if secretPatterns.contains(where: { combined.contains($0) }) {
+            return true
+        }
+        let words = Set(combined.split { !$0.isLetter && !$0.isNumber }.map(String.init))
+        return words.contains("pin") || words.contains("token") || words.contains("secret")
     }
 
-    /// Detect sensitive browser/app windows (password managers, anti-bot CAPTCHAs, policy files).
+    /// Detect sensitive browser/app windows (password managers, anti-bot CAPTCHAs, policy/credential files).
     public static func sensitiveWindowReason(title: String?, url: String?) -> String? {
         let combined = [title, url]
             .compactMap { $0?.lowercased() }
@@ -266,10 +320,14 @@ public final class SecurityPolicy: @unchecked Sendable {
         let passwordManagerSignals = [
             "chrome://settings/passwords",
             "chrome://password-manager",
+            "edge://wallet",
+            "about:logins",
+            "chrome-extension://nngceckbapebfimnlniiiahkandclblb",
             "passwords.google.com",
             "apple.com/passwords",
             "1password",
             "bitwarden",
+            "dashlane",
             "lastpass",
             "keychain"
         ]
@@ -279,7 +337,10 @@ public final class SecurityPolicy: @unchecked Sendable {
 
         let policySignals = [
             "agy-cu/policy.json",
-            ".credentials.json"
+            ".credentials.json",
+            ".aws/credentials",
+            "id_rsa",
+            ".env"
         ]
         for sig in policySignals where combined.contains(sig) {
             return "Window references protected credential/policy file ('\(sig)')."
