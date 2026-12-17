@@ -1,6 +1,40 @@
 # agy-cu — Native macOS Computer Use Engine
 
-A zero-dependency Swift MCP server giving AI coding agents native macOS GUI control built from first principles: **Accessibility-first perception**, **ScreenCaptureKit ROI capture**, **Vision OCR**, a **transactional `cu_run` micro-VM**, and **fail-closed hardware/policy safety**.
+*"Another macOS screenshot wrapper? Legacy `NSButton` clicks still take 137.9 ms — no wrapper cheats macOS physics. Here is where the real 3.33x speedup, 46.7% token cut, and mouse/keyboard coexistence actually come from."*
+
+Built in awe of what **Claude Code** and **OpenAI Skydive** pioneered — bringing native macOS speed, Background Coexistence Mode, and Chrome bridging to **Gemini**, **Claude**, **Cursor**, **Codex**, and any open MCP client. Zero external dependencies. MIT licensed.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-dark.svg">
+  <img alt="agy-cu verified macOS benchmark summary: 3.33x faster live UI runs, -46.7% output tokens, 8.7 ms AX tree read, 19.6 ms human HID abort, 13/13 faults" src="docs/assets/bench-light.svg" width="900">
+</picture>
+
+## 30-Second Setup (Works With Every MCP Client)
+
+```bash
+git clone https://github.com/jsharpe-8020/agy-computer-use
+cd agy-computer-use
+make test && make install
+```
+
+Add `agy-cu` to your MCP config (`~/.gemini/config/mcp_config.json`, Claude Code `.mcp.json`, Cursor `.cursor/mcp.json`, Codex, or Cline):
+
+```json
+{
+  "mcpServers": {
+    "computer-use": {
+      "command": "~/.gemini/config/plugins/computer-use/bin/agy-cu",
+      "args": []
+    }
+  }
+}
+```
+
+> Replace `~` with `$HOME` if your MCP client does not expand `~`.
+
+## Public Arcade Challenge (Fault #14)
+
+Run `make bench-quick` on your Mac and see if you beat **171 ms** on SwiftUI Calculator (`9` ops) or **8.71 ms** AX tree reads — or try to break any of the **13 held-out safety faults**. Open an issue with any genuine bypass and it becomes **Fault #14** with credit.
 
 ---
 

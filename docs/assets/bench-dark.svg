@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 380" role="img" aria-label="agy-cu Benchmark Summary (Dark Theme)">
+  <rect width="920" height="380" rx="16" fill="#14110f" stroke="#3d3228" stroke-width="2"/>
+  <text x="36" y="46" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif" font-size="22" font-weight="800" fill="#f7f3eb">agy-cu — Verified macOS Speed &amp; Token Economics</text>
+  <text x="36" y="72" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" fill="#b8ab99">Apple Silicon arm64 · Zero-dependency Swift · N=200 OS floor, N=30 arms, N=50 HID abort, N=6 live divergence</text>
+
+  <rect x="36" y="96" width="848" height="74" rx="12" fill="#1e1915" stroke="#3d3228" stroke-width="1.5"/>
+  <text x="56" y="124" font-family="ui-sans-serif, -apple-system, sans-serif" font-size="15" font-weight="700" fill="#f7f3eb">Live Unscripted UI Task (with 50% mid-batch shifts, N=6)</text>
+  <rect x="56" y="138" width="520" height="16" rx="6" fill="#27201a"/>
+  <rect x="56" y="138" width="156" height="16" rx="6" fill="#19e76e"/>
+  <text x="590" y="151" font-family="ui-monospace, Menlo, monospace" font-size="13" font-weight="700" fill="#19e76e">4.81s (6/6) vs 16.04s (5/6) — 3.33x faster</text>
+
+  <rect x="36" y="182" width="848" height="74" rx="12" fill="#1e1915" stroke="#3d3228" stroke-width="1.5"/>
+  <text x="56" y="210" font-family="ui-sans-serif, -apple-system, sans-serif" font-size="15" font-weight="700" fill="#f7f3eb">Model Output Tokens (1.5 vs 4.0 mean roundtrips · 0 on PlanCache hit)</text>
+  <rect x="56" y="224" width="520" height="16" rx="6" fill="#27201a"/>
+  <rect x="56" y="224" width="277" height="16" rx="6" fill="#f4c430"/>
+  <text x="590" y="237" font-family="ui-monospace, Menlo, monospace" font-size="13" font-weight="700" fill="#f4c430">365 vs 685 tokens (-46.7%) · ~1.7 KB AX tree</text>
+
+  <rect x="36" y="272" width="200" height="82" rx="12" fill="#1e1915" stroke="#19e76e" stroke-width="1.8"/>
+  <text x="136" y="308" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="24" font-weight="800" fill="#19e76e">8.7 ms</text>
+  <text x="136" y="334" text-anchor="middle" font-family="ui-sans-serif, sans-serif" font-size="12" font-weight="600" fill="#b8ab99">AX Tree Snapshot (p50)</text>
+
+  <rect x="252" y="272" width="200" height="82" rx="12" fill="#1e1915" stroke="#f4c430" stroke-width="1.8"/>
+  <text x="352" y="308" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="24" font-weight="800" fill="#f4c430">19.6 ms</text>
+  <text x="352" y="334" text-anchor="middle" font-family="ui-sans-serif, sans-serif" font-size="12" font-weight="600" fill="#b8ab99">Human HID Abort (p50)</text>
+
+  <rect x="468" y="272" width="200" height="82" rx="12" fill="#1e1915" stroke="#19e76e" stroke-width="1.8"/>
+  <text x="568" y="308" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="24" font-weight="800" fill="#19e76e">171 ms</text>
+  <text x="568" y="334" text-anchor="middle" font-family="ui-sans-serif, sans-serif" font-size="12" font-weight="600" fill="#b8ab99">Calculator 9-Op Chain</text>
+
+  <rect x="684" y="272" width="200" height="82" rx="12" fill="#1e1915" stroke="#3d3228" stroke-width="1.8"/>
+  <text x="784" y="308" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="24" font-weight="800" fill="#f7f3eb">13/13 · 80/80</text>
+  <text x="784" y="334" text-anchor="middle" font-family="ui-sans-serif, sans-serif" font-size="12" font-weight="600" fill="#b8ab99">Faults · Native Tests (MIT)</text>
+</svg>
