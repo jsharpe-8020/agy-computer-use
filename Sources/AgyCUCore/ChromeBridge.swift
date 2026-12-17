@@ -189,7 +189,32 @@ public final class ChromeBridge {
         )
     }
 
-    public func focusTab(windowIndex: Int?, tabIndex: Int?, urlContains: String?) throws -> [String: Any] {
+    public static func focusTabScript(background: Bool) -> String {
+        if background {
+            return """
+            on run argv
+                set wIdx to (item 1 of argv) as integer
+                set tIdx to (item 2 of argv) as integer
+                tell application "Google Chrome"
+                    set active tab index of window wIdx to tIdx
+                end tell
+            end run
+            """
+        }
+        return """
+        on run argv
+            set wIdx to (item 1 of argv) as integer
+            set tIdx to (item 2 of argv) as integer
+            tell application "Google Chrome"
+                set active tab index of window wIdx to tIdx
+                set index of window wIdx to 1
+                activate
+            end tell
+        end run
+        """
+    }
+
+    public func focusTab(windowIndex: Int?, tabIndex: Int?, urlContains: String?, background: Bool = false) throws -> [String: Any] {
         let current = try tabs()
         let backend = current["backend"] as? String ?? "apple_events"
         guard let list = current["tabs"] as? [[String: Any]], !list.isEmpty else {
@@ -245,17 +270,7 @@ public final class ChromeBridge {
             throw CUError(.outOfScope, "Tab descriptor missing Chrome window_index/tab_index.")
         }
 
-        let script = """
-        on run argv
-            set wIdx to (item 1 of argv) as integer
-            set tIdx to (item 2 of argv) as integer
-            tell application "Google Chrome"
-                set active tab index of window wIdx to tIdx
-                set index of window wIdx to 1
-                activate
-            end tell
-        end run
-        """
+        let script = ChromeBridge.focusTabScript(background: background)
         let res = try runAppleScript(script, args: [String(wIdx), String(tIdx)], timeoutSec: 5.0)
         if res.exitCode != 0 {
             throw mapAppleScriptError(res.stderr)
@@ -264,6 +279,7 @@ public final class ChromeBridge {
             "ok": true,
             "action": "focus_tab",
             "backend": "apple_events",
+            "background": background,
             "window_index": wIdx,
             "tab_index": tIdx,
             "url": targetURL,

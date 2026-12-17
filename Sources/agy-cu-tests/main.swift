@@ -552,6 +552,41 @@ private func runChromeBridgeTests() {
     )
 }
 
+private func runCoexistTests() {
+    let bgScript = ChromeBridge.focusTabScript(background: true)
+    check(
+        bgScript.contains("set active tab index of window wIdx to tIdx") &&
+        !bgScript.contains("set index of window wIdx to 1") &&
+        !bgScript.contains("activate"),
+        "ChromeBridge focusTabScript(background: true) avoids raising Chrome or reordering window_index"
+    )
+
+    let fgScript = ChromeBridge.focusTabScript(background: false)
+    check(
+        fgScript.contains("set index of window wIdx to 1") &&
+        fgScript.contains("activate"),
+        "ChromeBridge focusTabScript(background: false) preserves foreground raise behavior"
+    )
+
+    var threwBgPaste = false
+    do {
+        try InputEngine.validateTypeMode("paste", background: true)
+    } catch let err as CUError {
+        threwBgPaste = (err.code == .invalidParams)
+    } catch {}
+    check(threwBgPaste, "Rejects mode='paste' in background: true to avoid clipboard/Cmd+V collisions")
+
+    var allowedBgKeys = true
+    do {
+        try InputEngine.validateTypeMode("auto", background: true)
+        try InputEngine.validateTypeMode("keys", background: true)
+        try InputEngine.validateTypeMode("paste", background: false)
+    } catch {
+        allowedBgKeys = false
+    }
+    check(allowedBgKeys, "Allows auto/keys in background: true and paste in foreground")
+}
+
 @main
 struct AgyCUTestsRunner {
     static func main() async {
@@ -565,6 +600,7 @@ struct AgyCUTestsRunner {
             runWatchdogTests()
             await runMCPProtocolTest()
             runChromeBridgeTests()
+            runCoexistTests()
         } catch {
             failedTests += 1
             print("UNEXPECTED ERROR: \(error)")

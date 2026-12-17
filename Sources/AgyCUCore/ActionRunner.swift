@@ -47,7 +47,8 @@ public final class ActionRunner {
         initialSnapshot: AXSnapshot,
         imageTransforms: [String: ImageTransform],
         epochProvider: () -> Int,
-        epochBumper: () -> Int
+        epochBumper: () -> Int,
+        background: Bool = false
     ) throws -> RunResult {
         let clock = ContinuousClock()
         let runStart = clock.now
@@ -323,10 +324,15 @@ public final class ActionRunner {
                         throw CUError(.secretFieldBlocked, "Refusing to type into secret field \(node.ref) (\(node.bestLabel)).")
                     }
                     let mode = (step.mode ?? "auto").lowercased()
+                    try InputEngine.validateTypeMode(mode, background: background)
                     let clearFirst = step.clearFirst ?? false
                     targetSummary = resolvedNode.map { "\($0.ref) (\($0.bestLabel))" } ?? "focused"
 
-                    if let node = resolvedNode, let el = resolvedEl {
+                    if background {
+                        if let el = resolvedEl {
+                            _ = ax.performFocus(el)
+                        }
+                    } else if let node = resolvedNode, let el = resolvedEl {
                         if !ax.performFocus(el) && node.frame.width >= 4 {
                             input.focusAppAndWindow(pid: pid, axWindow: axWindow)
                             try input.click(at: node.frame.center, button: .left, count: 1, modifiers: [], restoreCursor: true)
@@ -338,10 +344,17 @@ public final class ActionRunner {
                     }
 
                     if clearFirst {
-                        try input.pressKeyCombo("cmd+a")
-                        usleep(12_000)
-                        try input.pressKeyCombo("delete")
-                        usleep(12_000)
+                        if background {
+                            try input.sendKeyComboBackground(pid: pid, combo: "cmd+a")
+                            usleep(12_000)
+                            try input.sendKeyComboBackground(pid: pid, combo: "delete")
+                            usleep(12_000)
+                        } else {
+                            try input.pressKeyCombo("cmd+a")
+                            usleep(12_000)
+                            try input.pressKeyCombo("delete")
+                            usleep(12_000)
+                        }
                     }
 
                     switch mode {
@@ -351,8 +364,13 @@ public final class ActionRunner {
                         }
                         method = "ax_set_value"
                     case "keys":
-                        try input.typeUnicodeText(text)
-                        method = "cgevent_keys"
+                        if background {
+                            try input.typeUnicodeTextBackground(pid: pid, text)
+                            method = "post_to_pid_keys"
+                        } else {
+                            try input.typeUnicodeText(text)
+                            method = "cgevent_keys"
+                        }
                     case "paste":
                         try input.pasteTextPreservingClipboard(text)
                         method = "paste_clipboard_restored"
@@ -368,13 +386,18 @@ public final class ActionRunner {
                             }
                         }
                         if !usedSetValue {
-                            let needsPaste = text.count > 48 || text.contains("\n") || !text.unicodeScalars.allSatisfy({ $0.isASCII })
-                            if needsPaste {
-                                try input.pasteTextPreservingClipboard(text)
-                                method = "paste_clipboard_restored"
+                            if background {
+                                try input.typeUnicodeTextBackground(pid: pid, text)
+                                method = "post_to_pid_keys"
                             } else {
-                                try input.typeUnicodeText(text)
-                                method = "cgevent_keys"
+                                let needsPaste = text.count > 48 || text.contains("\n") || !text.unicodeScalars.allSatisfy({ $0.isASCII })
+                                if needsPaste {
+                                    try input.pasteTextPreservingClipboard(text)
+                                    method = "paste_clipboard_restored"
+                                } else {
+                                    try input.typeUnicodeText(text)
+                                    method = "cgevent_keys"
+                                }
                             }
                         }
                     default:

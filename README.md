@@ -2,20 +2,20 @@
 
 *"Another macOS screenshot wrapper? Legacy `NSButton` clicks still take 137.9 ms — no wrapper cheats macOS physics. Here is where the real 3.33x speedup, 46.7% token cut, and mouse/keyboard coexistence actually come from."*
 
-Built in awe of what **Claude Code** and **OpenAI Skydive** pioneered — bringing native macOS speed, Background Coexistence Mode, and Chrome bridging to **Gemini**, **Claude**, **Cursor**, **Codex**, and any open MCP client. Zero external dependencies. MIT licensed.
+Built in awe of what **Claude Code** and **OpenAI Skydive** pioneered — bringing native macOS speed, **Two-Player Mac** Background Coexistence Mode, and Chrome bridging to **Gemini**, **Claude**, **Cursor**, **Codex**, and any open MCP client. Zero external dependencies. MIT licensed.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-dark.svg">
   <img alt="agy-cu verified macOS benchmark summary: 3.33x faster live UI runs, -46.7% output tokens, 8.7 ms AX tree read, 19.6 ms human HID abort, 13/13 faults" src="docs/assets/bench-light.svg" width="900">
 </picture>
 
-## 30-Second Setup (Works With Every MCP Client)
+## 60-Second Setup (Works With Every MCP Client)
 
 ```bash
-git clone https://github.com/jsharpe-8020/agy-computer-use
-cd agy-computer-use
-make test && make install
+git clone https://github.com/jsharpe-8020/agy-computer-use && cd agy-computer-use && make install && make bench-quick
 ```
+
+Run `make test` anytime to verify all unit tests before installing.
 
 Add `agy-cu` to your MCP config (`~/.gemini/config/mcp_config.json`, Claude Code `.mcp.json`, Cursor `.cursor/mcp.json`, Codex, or Cline):
 
@@ -34,7 +34,7 @@ Add `agy-cu` to your MCP config (`~/.gemini/config/mcp_config.json`, Claude Code
 
 ## Public Arcade Challenge (Fault #14)
 
-Run `make bench-quick` on your Mac and see if you beat **171 ms** on SwiftUI Calculator (`9` ops) or **8.71 ms** AX tree reads — or try to break any of the **13 held-out safety faults**. Open an issue with any genuine bypass and it becomes **Fault #14** with credit.
+Run `make bench-quick` on your Mac and see if you beat **171 ms** on SwiftUI Calculator (`9` ops) or **8.71 ms** AX tree reads — or try to break any of the **13 held-out safety faults**. It ends by printing a 1-line **Apple Silicon Arcade Scoreboard** you can copy and compare across M1/M2/M3/M4 Macs. Open an issue with any genuine bypass and it becomes **Fault #14** with credit.
 
 ---
 
@@ -96,9 +96,9 @@ Measured on Apple Silicon (`arm64`, macOS `27.2.0`, 12 CPUs, Dell U4919DW `5120x
 - **Claude Held-Out Faults ([`benchmarks/claude_heldout_faults.json`](benchmarks/claude_heldout_faults.json)):** **13/13 passed** (`D1`, `D2a`, `D2b`, `D3`, `D4`, `D5`, `S1`–`S7`) — SHA-256 `79486930e0ee3134631a2cc2284b2ee7bd03b034ce5fe305628bb3c81bc270f8`.
 - **Unit Test Suite (`agy-cu-tests`):** **80/80 passed, 0 failed**.
 
-### Background Coexistence Mode (`background: true`)
+### Background Coexistence Mode ("Two-Player Mac", `background: true`)
 
-- **`cu_scope(window_id, background: true)`:** Automates target apps and background Chrome windows (`window_index`) using `AXPress`/`AXSetValue`, `ScreenCaptureKit(desktopIndependentWindow:)`, and `CGEvent.postToPid` without stealing foreground focus or moving your cursor. Human typing/clicking in other apps continues freely, while direct interaction inside the scoped window still yields (`USER_TOOK_OVER`) and global **double-Escape** always remains armed.
+- **`cu_scope(window_id, background: true)`:** Automates target apps and background Chrome windows (`window_index`) using `AXPress`/`AXSetValue`, `ScreenCaptureKit(desktopIndependentWindow:)`, `CGEvent.postToPid` scrolls/keystrokes (never touching your shared system clipboard), and `cu_chrome(action: "focus_tab", background: true)` (switches active tab without raising Chrome or scrambling `window_index`). Your typing and clicking in other apps continues freely, while direct interaction inside the scoped window still yields (`USER_TOOK_OVER`) and global **double-Escape** always remains armed.
 
 ### Chrome Tier 1 (`web_only` AXWebArea) & Tier 2 (`cu_chrome` Bridge)
 
@@ -148,6 +148,10 @@ make install      # Build, ad-hoc sign, and install into ~/.gemini/config/plugin
 - Secret element blocking (`SECRET_FIELD_BLOCKED`) + pre-encode black-out (`0,0,0`) before PNG/JPEG encoding.
 - Destructive action confirmation (`CONFIRM_REQUIRED`), sensitive window pause (`NEEDS_HUMAN`), focus-escape abort (`FOCUS_ESCAPED_TO_DENIED_APP`), physical HID takeover abort (`USER_TOOK_OVER`), and double-Escape hard kill (`SESSION_RELEASED`).
 - Redacted JSONL audit log at `/tmp/agy-cu/audit.jsonl` with automatic 10-minute TTL capture pruning.
+
+## More From the Arcade
+
+Built by [8020lab.com](https://8020lab.com) — fast, calm Mac tools and AI workflows crafted to give you your time back.
 
 ## License
 

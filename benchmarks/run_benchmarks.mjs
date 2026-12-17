@@ -1097,6 +1097,21 @@ async function main() {
     ];
     fs.writeFileSync(path.join(__dirname, "results.csv"), csvLines.join("\n") + "\n");
 
+    let chipBrand = "";
+    try {
+      chipBrand = execFileSync("sysctl", ["-n", "machdep.cpu.brand_string"], { encoding: "utf8" }).trim();
+    } catch {
+      chipBrand = os.cpus()[0]?.model || os.arch();
+    }
+    const axP50 = summary.os_floor?.ax_snapshot_ms?.p50;
+    const calcMs = summary.real_apps?.calculator_9op?.wall_ms;
+    const faultsPass = summary.held_out_faults?.passed;
+    const faultsTotal = summary.held_out_faults?.total;
+    console.error("\n=== AGY-CU ARCADE SCOREBOARD (copy & share) ===");
+    console.error(
+      `agy-cu bench · ${chipBrand} · AX ${axP50} ms · Calculator 9-op ${calcMs} ms · ${faultsPass}/${faultsTotal} traps · https://github.com/jsharpe-8020/agy-computer-use`
+    );
+
     console.log(JSON.stringify(summary, null, 2));
     if (heldOutFaults.some((c) => !c.passed) || !realApps.calculator_9op?.passed || !realApps.textedit_unicode_clipboard?.passed) {
       process.exitCode = 1;

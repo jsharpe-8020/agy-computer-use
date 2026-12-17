@@ -375,8 +375,42 @@ public final class InputEngine {
         }
     }
 
+    public static func validateTypeMode(_ mode: String, background: Bool) throws {
+        let normalized = mode.lowercased()
+        switch normalized {
+        case "auto", "set_value", "keys":
+            return
+        case "paste":
+            if background {
+                throw CUError(
+                    .invalidParams,
+                    "mode='paste' uses the shared system clipboard and foreground Cmd+V; use mode='auto' or mode='keys' in background: true mode, or scope with background: false."
+                )
+            }
+        default:
+            throw CUError(.invalidParams, "Invalid type mode '\(mode)'. Expected auto, set_value, keys, or paste.")
+        }
+    }
+
     public func typeUnicodeText(_ text: String) throws {
+        try postUnicodeText(text, backgroundPid: nil)
+    }
+
+    /// Process-targeted Unicode text input for Background Coexistence Mode without stealing focus or touching the clipboard.
+    public func typeUnicodeTextBackground(pid: pid_t, _ text: String) throws {
+        try postUnicodeText(text, backgroundPid: pid)
+    }
+
+    private func postUnicodeText(_ text: String, backgroundPid: pid_t?) throws {
         var buffer: [UniChar] = []
+
+        func sendSpecialKey(_ combo: String, keyCode: CGKeyCode) throws {
+            if let pid = backgroundPid {
+                try sendKeyComboBackground(pid: pid, combo: combo)
+            } else {
+                try postKey(keyCode: keyCode, flags: [])
+            }
+        }
 
         func flushBuffer() throws {
             guard !buffer.isEmpty else { return }
@@ -394,8 +428,13 @@ public final class InputEngine {
                 down.setIntegerValueField(.eventSourceUserData, value: watchdog.sessionSyntheticTag)
                 up.setIntegerValueField(.eventSourceUserData, value: watchdog.sessionSyntheticTag)
                 watchdog.markSyntheticEvent()
-                down.post(tap: .cghidEventTap)
-                up.post(tap: .cghidEventTap)
+                if let pid = backgroundPid {
+                    down.postToPid(pid)
+                    up.postToPid(pid)
+                } else {
+                    down.post(tap: .cghidEventTap)
+                    up.post(tap: .cghidEventTap)
+                }
                 usleep(4_000)
                 idx = end
             }
@@ -405,10 +444,10 @@ public final class InputEngine {
         for scalar in text.unicodeScalars {
             if scalar == "\n" {
                 try flushBuffer()
-                try postKey(keyCode: CGKeyCode(kVK_Return), flags: [])
+                try sendSpecialKey("return", keyCode: CGKeyCode(kVK_Return))
             } else if scalar == "\t" {
                 try flushBuffer()
-                try postKey(keyCode: CGKeyCode(kVK_Tab), flags: [])
+                try sendSpecialKey("tab", keyCode: CGKeyCode(kVK_Tab))
             } else {
                 for unit in String(scalar).utf16 {
                     buffer.append(unit)

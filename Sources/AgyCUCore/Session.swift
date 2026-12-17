@@ -517,7 +517,8 @@ public final class CUSession {
             initialSnapshot: initialSnap,
             imageTransforms: imageTransforms,
             epochProvider: { [weak self] in self?.currentEpoch() ?? initialEpoch },
-            epochBumper: { [weak self] in self?.bumpEpoch() ?? (initialEpoch + 1) }
+            epochBumper: { [weak self] in self?.bumpEpoch() ?? (initialEpoch + 1) },
+            background: scopedBackground
         )
         lastSnapshot = res.finalSnapshot
         if res.hardKilled || input.watchdog.isHardKilled {
@@ -631,10 +632,17 @@ public final class CUSession {
             )
         }
 
+        let isBg = scopedBackground
+        try InputEngine.validateTypeMode(mode, background: isBg)
+
         let resolvedTarget = targetNode.map { "\($0.ref) (\($0.bestLabel.isEmpty ? $0.role : $0.bestLabel))" } ?? "focused_window"
         var method = mode
 
-        if let node = targetNode, let el = targetAX {
+        if isBg {
+            if let el = targetAX {
+                _ = ax.performFocus(el)
+            }
+        } else if let node = targetNode, let el = targetAX {
             let focused = ax.performFocus(el)
             if !focused && node.frame.width >= 4 && node.frame.height >= 4 {
                 input.focusAppAndWindow(pid: scope.descriptor.pid, axWindow: scope.axWindow)
@@ -647,10 +655,17 @@ public final class CUSession {
         }
 
         if clearFirst {
-            try input.pressKeyCombo("cmd+a")
-            usleep(12_000)
-            try input.pressKeyCombo("delete")
-            usleep(12_000)
+            if isBg {
+                try input.sendKeyComboBackground(pid: scope.descriptor.pid, combo: "cmd+a")
+                usleep(12_000)
+                try input.sendKeyComboBackground(pid: scope.descriptor.pid, combo: "delete")
+                usleep(12_000)
+            } else {
+                try input.pressKeyCombo("cmd+a")
+                usleep(12_000)
+                try input.pressKeyCombo("delete")
+                usleep(12_000)
+            }
         }
 
         switch mode {
@@ -663,8 +678,13 @@ public final class CUSession {
             }
             method = "ax_set_value"
         case "keys":
-            try input.typeUnicodeText(text)
-            method = "cgevent_keys"
+            if isBg {
+                try input.typeUnicodeTextBackground(pid: scope.descriptor.pid, text)
+                method = "post_to_pid_keys"
+            } else {
+                try input.typeUnicodeText(text)
+                method = "cgevent_keys"
+            }
         case "paste":
             try input.pasteTextPreservingClipboard(text)
             method = "paste_clipboard_restored"
@@ -682,13 +702,18 @@ public final class CUSession {
                 }
             }
             if !usedSetValue {
-                let needsPaste = text.count > 48 || text.contains("\n") || !text.unicodeScalars.allSatisfy({ $0.isASCII })
-                if needsPaste {
-                    try input.pasteTextPreservingClipboard(text)
-                    method = "paste_clipboard_restored"
+                if isBg {
+                    try input.typeUnicodeTextBackground(pid: scope.descriptor.pid, text)
+                    method = "post_to_pid_keys"
                 } else {
-                    try input.typeUnicodeText(text)
-                    method = "cgevent_keys"
+                    let needsPaste = text.count > 48 || text.contains("\n") || !text.unicodeScalars.allSatisfy({ $0.isASCII })
+                    if needsPaste {
+                        try input.pasteTextPreservingClipboard(text)
+                        method = "paste_clipboard_restored"
+                    } else {
+                        try input.typeUnicodeText(text)
+                        method = "cgevent_keys"
+                    }
                 }
             }
         default:
@@ -1151,7 +1176,8 @@ public final class CUSession {
         case "focus_tab":
             let tIdx = try parseStrictInt(args["tab_index"])
             let urlContains = args["url_contains"] as? String
-            out = try chromeBridge.focusTab(windowIndex: wIdx, tabIndex: tIdx, urlContains: urlContains)
+            let bg = (args["background"] as? Bool) ?? false
+            out = try chromeBridge.focusTab(windowIndex: wIdx, tabIndex: tIdx, urlContains: urlContains, background: bg)
         case "navigate":
             guard let url = args["url"] as? String else {
                 throw CUError(.invalidParams, "cu_chrome(action:'navigate') requires url.")

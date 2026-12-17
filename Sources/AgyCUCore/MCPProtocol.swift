@@ -232,6 +232,7 @@ public final class MCPServer {
                         "window_index": ["type": "integer", "minimum": 1, "description": "1-based Chrome window index (works across focus_tab, navigate, dom_snapshot, extract_page, eval to avoid stealing focus)."],
                         "tab_index": ["type": "integer", "minimum": 1, "description": "1-based tab index within window (for focus_tab)."],
                         "url_contains": ["type": "string", "description": "Case-insensitive substring matching accessible tab URL or title (for focus_tab)."],
+                        "background": ["type": "boolean", "description": "When true on focus_tab, switches active tab without raising Chrome or reordering window_index."],
                         "url": ["type": "string", "description": "Explicit http:// or https:// URL (required for navigate)."],
                         "wait_ready": ["type": "boolean", "description": "When navigating, wait until location matches and document.readyState === 'complete' before returning."],
                         "timeout_ms": ["type": "integer", "minimum": 500, "maximum": 30000, "description": "Wait timeout in ms for wait_ready (default 8000)."],
