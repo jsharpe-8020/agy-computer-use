@@ -48,16 +48,21 @@ public enum ClipboardGuard {
         pasteboard.writeObjects(newItems)
     }
 
-    /// Execute `body` with temporary clipboard contents, always restoring original multi-type items via `defer`.
+    /// Execute `body` with temporary clipboard contents, restoring original multi-type items unless modified externally.
     public static func withTemporaryText<T>(
         _ text: String,
         pasteboard: NSPasteboard = .general,
         body: () throws -> T
     ) rethrows -> T {
         let snapshot = capture(pasteboard: pasteboard)
-        defer { restore(snapshot, pasteboard: pasteboard) }
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
+        let writtenChangeCount = pasteboard.changeCount
+        defer {
+            if pasteboard.changeCount == writtenChangeCount {
+                restore(snapshot, pasteboard: pasteboard)
+            }
+        }
         return try body()
     }
 }
@@ -219,7 +224,7 @@ public final class InputEngine {
 
         let clicks = max(1, min(3, count))
         for clickIndex in 1...clicks {
-            try watchdog.checkForUserTakeover(currentMouseGlobal: point)
+            try watchdog.checkForUserTakeover()
             guard let down = CGEvent(mouseEventSource: source, mouseType: downType, mouseCursorPosition: point.cgPoint, mouseButton: cgButton),
                   let up = CGEvent(mouseEventSource: source, mouseType: upType, mouseCursorPosition: point.cgPoint, mouseButton: cgButton) else {
                 throw CUError(.actionFailed, "Failed to allocate CGEvent mouse click.")
@@ -288,6 +293,17 @@ public final class InputEngine {
         down.setIntegerValueField(.eventSourceUserData, value: watchdog.sessionSyntheticTag)
         watchdog.markSyntheticEvent(cursor: start)
         down.post(tap: .cghidEventTap)
+        var mouseDownActive = true
+        defer {
+            if mouseDownActive {
+                let endLoc = EventTapWatchdog.liveCursorGlobal().cgPoint
+                if let upFallback = CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: endLoc, mouseButton: .left) {
+                    upFallback.setIntegerValueField(.eventSourceUserData, value: watchdog.sessionSyntheticTag)
+                    watchdog.markSyntheticEvent()
+                    upFallback.post(tap: .cghidEventTap)
+                }
+            }
+        }
         usleep(8_000)
 
         for i in 1...steps {
@@ -296,10 +312,7 @@ public final class InputEngine {
                 x: start.x + (end.x - start.x) * t,
                 y: start.y + (end.y - start.y) * t
             )
-            try watchdog.checkForUserTakeover(currentMouseGlobal: GlobalPoint(
-                x: start.x + (end.x - start.x) * Double(i - 1) / Double(steps),
-                y: start.y + (end.y - start.y) * Double(i - 1) / Double(steps)
-            ))
+            try watchdog.checkForUserTakeover()
             guard let dragEv = CGEvent(mouseEventSource: source, mouseType: .leftMouseDragged, mouseCursorPosition: cur.cgPoint, mouseButton: .left) else {
                 continue
             }
@@ -315,6 +328,7 @@ public final class InputEngine {
         up.setIntegerValueField(.eventSourceUserData, value: watchdog.sessionSyntheticTag)
         watchdog.markSyntheticEvent(cursor: end)
         up.post(tap: .cghidEventTap)
+        mouseDownActive = false
 
         if restoreCursor {
             usleep(5_000)
@@ -323,7 +337,7 @@ public final class InputEngine {
     }
 
     /// Zero-cursor background scroll delivered directly to the target PID without moving the human pointer or stealing focus.
-    public func scrollBackground(pid: pid_t, dx: Int32, dy: Int32) throws {
+    public func scrollBackground(pid: pid_t, dx: Int32, dy: Int32, at point: GlobalPoint? = nil) throws {
         try watchdog.checkForUserTakeover()
         guard let ev = CGEvent(
             scrollWheelEvent2Source: source,
@@ -334,6 +348,9 @@ public final class InputEngine {
             wheel3: 0
         ) else {
             throw CUError(.actionFailed, "Failed to allocate background CGEvent scroll event.")
+        }
+        if let point {
+            ev.location = point.cgPoint
         }
         ev.setIntegerValueField(.eventSourceUserData, value: watchdog.sessionSyntheticTag)
         watchdog.markSyntheticEvent()
@@ -401,6 +418,22 @@ public final class InputEngine {
         try postUnicodeText(text, backgroundPid: pid)
     }
 
+    /// Split UTF-16 buffer into chunks without ever separating a UTF-16 surrogate pair across chunk boundaries.
+    public static func utf16Chunks(for units: [UniChar], maxUnits: Int = 16) -> [[UniChar]] {
+        let bound = max(2, maxUnits)
+        var chunks: [[UniChar]] = []
+        var idx = 0
+        while idx < units.count {
+            var end = min(units.count, idx + bound)
+            if end < units.count && end > idx + 1 && UTF16.isLeadSurrogate(units[end - 1]) {
+                end -= 1
+            }
+            chunks.append(Array(units[idx..<end]))
+            idx = end
+        }
+        return chunks
+    }
+
     private func postUnicodeText(_ text: String, backgroundPid: pid_t?) throws {
         var buffer: [UniChar] = []
 
@@ -414,11 +447,8 @@ public final class InputEngine {
 
         func flushBuffer() throws {
             guard !buffer.isEmpty else { return }
-            var idx = 0
-            while idx < buffer.count {
+            for var slice in InputEngine.utf16Chunks(for: buffer, maxUnits: 16) {
                 try watchdog.checkForUserTakeover()
-                let end = min(buffer.count, idx + 16)
-                var slice = Array(buffer[idx..<end])
                 guard let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
                       let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) else {
                     throw CUError(.actionFailed, "Failed to allocate Unicode CGEvent.")
@@ -436,13 +466,13 @@ public final class InputEngine {
                     up.post(tap: .cghidEventTap)
                 }
                 usleep(4_000)
-                idx = end
             }
             buffer.removeAll(keepingCapacity: true)
         }
 
-        for scalar in text.unicodeScalars {
-            if scalar == "\n" {
+        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
+        for scalar in normalized.unicodeScalars {
+            if scalar == "\n" || scalar == "\r" {
                 try flushBuffer()
                 try sendSpecialKey("return", keyCode: CGKeyCode(kVK_Return))
             } else if scalar == "\t" {
@@ -461,7 +491,7 @@ public final class InputEngine {
         try watchdog.checkForUserTakeover()
         try ClipboardGuard.withTemporaryText(text) {
             try postKey(keyCode: CGKeyCode(kVK_ANSI_V), flags: .maskCommand)
-            usleep(40_000)
+            usleep(120_000)
         }
     }
 

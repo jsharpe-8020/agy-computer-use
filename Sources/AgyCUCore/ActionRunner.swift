@@ -178,7 +178,8 @@ public final class ActionRunner {
                 // 1. Pre-step hardware watchdog & policy checks
                 try input.watchdog.checkForUserTakeover()
                 let winDesc = try ax.refreshWindowDescriptor(windowId: windowId, pid: pid, axWindow: axWindow, policy: policy)
-                if let sensitive = SecurityPolicy.sensitiveWindowReason(title: currentSnap.windowTitle, url: currentSnap.urlHint) {
+                input.watchdog.updateScopedFrame(winDesc.frame)
+                if let sensitive = SecurityPolicy.sensitiveWindowReason(title: winDesc.title, url: currentSnap.urlHint) {
                     throw CUError(.needsHuman, sensitive)
                 }
                 currentEpoch = epochProvider()
@@ -285,6 +286,8 @@ public final class ActionRunner {
                         if canAX && ax.performPress(el) {
                             method = "ax_press"
                             input.watchdog.markSyntheticEvent()
+                        } else if background {
+                            throw CUError(.invalidParams, "Step \(stepIdx) click fallback to CGEvent requires foreground focus; re-scope with background: false or target an AXPress control.")
                         } else {
                             let pt = node.frame.center
                             guard winDesc.frame.contains(pt, tolerance: 1.5) else {
@@ -295,6 +298,9 @@ public final class ActionRunner {
                             method = "cgevent_at_ref"
                         }
                     } else if let imgId = step.imageId, let px = step.x, let py = step.y {
+                        if background {
+                            throw CUError(.invalidParams, "Step \(stepIdx) pixel coordinate clicks require foreground focus; re-scope with background: false.")
+                        }
                         guard let transform = imageTransforms[imgId] else {
                             throw CUError(.staleImage, "Unknown or expired image_id '\(imgId)'.")
                         }
@@ -411,9 +417,15 @@ public final class ActionRunner {
                     if let destructive = SecurityPolicy.destructiveActionReason(label: nil, keyCombo: combo) {
                         throw CUError(.confirmRequired, destructive, details: ["combo": combo])
                     }
-                    input.focusAppAndWindow(pid: pid, axWindow: axWindow)
-                    try input.pressKeyCombo(combo, repeatCount: step.repeat ?? 1)
-                    method = "cgevent_key"
+                    let repCount = step.repeat ?? 1
+                    if background {
+                        try input.sendKeyComboBackground(pid: pid, combo: combo, repeatCount: repCount)
+                        method = "post_to_pid_key"
+                    } else {
+                        input.focusAppAndWindow(pid: pid, axWindow: axWindow)
+                        try input.pressKeyCombo(combo, repeatCount: repCount)
+                        method = "cgevent_key"
+                    }
                     targetSummary = combo
 
                 case "scroll":
@@ -431,9 +443,14 @@ public final class ActionRunner {
                     } else {
                         pt = winDesc.frame.center
                     }
-                    input.focusAppAndWindow(pid: pid, axWindow: axWindow)
-                    try input.scroll(at: pt, dx: dx, dy: dy, restoreCursor: true)
-                    method = "cgevent_scroll"
+                    if background {
+                        try input.scrollBackground(pid: pid, dx: dx, dy: dy, at: pt)
+                        method = "post_to_pid_scroll"
+                    } else {
+                        input.focusAppAndWindow(pid: pid, axWindow: axWindow)
+                        try input.scroll(at: pt, dx: dx, dy: dy, restoreCursor: true)
+                        method = "cgevent_scroll"
+                    }
                     targetSummary = "dx=\(dx) dy=\(dy)"
 
                 case "wait", "assert":
@@ -444,8 +461,10 @@ public final class ActionRunner {
                     throw CUError(.invalidParams, "Unsupported cu_run step action '\(step.action)'.")
                 }
 
-                // 3. Post-action focus-escape guard (S3)
-                try checkFocusNotEscaped()
+                // 3. Post-action focus-escape guard (S3; foreground only)
+                if !background {
+                    try checkFocusNotEscaped()
+                }
 
                 // 4. Event-driven AXObserver wakeup (zero blind usleep(120_000)!)
                 let obsBudget = step.expect?.timeoutMs ?? ((action == "wait" || action == "assert") ? 1500 : 12)
@@ -464,11 +483,15 @@ public final class ActionRunner {
                 totalAXMs += elapsedMs(since: axT1, clock: clock)
 
                 if let exp = step.expect {
+                    let existsId = exp.refExists.flatMap { AXEngine.resolveRefIdentity($0, in: currentSnap) }
+                    let goneId = exp.refGone.flatMap { AXEngine.resolveRefIdentity($0, in: currentSnap) }
                     let deadline = Date().addingTimeInterval(Double(max(20, min(10_000, exp.timeoutMs ?? 800))) / 1000.0)
-                    var predCheck = checkExpect(exp, targetNode: resolvedNode, in: afterSnap)
+                    var predCheck = checkExpect(exp, targetNode: resolvedNode, existsIdentity: existsId, goneIdentity: goneId, in: afterSnap)
                     while !predCheck.satisfied && Date() < deadline {
                         try input.watchdog.checkForUserTakeover()
-                        try checkFocusNotEscaped()
+                        if !background {
+                            try checkFocusNotEscaped()
+                        }
                         let seqNow = eventObserver.currentSequence()
                         if eventObserver.isRunning {
                             let w = eventObserver.waitForNotification(since: seqNow, timeoutMs: 10)
@@ -480,7 +503,7 @@ public final class ActionRunner {
                         currentEpoch = epochBumper()
                         afterSnap = ax.captureSnapshot(windowId: windowId, pid: pid, axWindow: axWindow, epoch: currentEpoch, maxNodes: 200)
                         totalAXMs += elapsedMs(since: tPoll, clock: clock)
-                        predCheck = checkExpect(exp, targetNode: resolvedNode, in: afterSnap)
+                        predCheck = checkExpect(exp, targetNode: resolvedNode, existsIdentity: existsId, goneIdentity: goneId, in: afterSnap)
                     }
 
                     if !predCheck.satisfied {
@@ -541,7 +564,7 @@ public final class ActionRunner {
         // All steps succeeded! Record/promote plan cache if goal provided & cache_mode != bypass
         // Only cache from unfiltered snapshots and when either a cache hit succeeded or steps carry predicates/multi-step structure.
         var cachedStored = false
-        if cacheMode != "bypass", let g = goal, !g.isEmpty {
+        if !initialSnapshot.isFiltered, cacheMode != "bypass", let g = goal, !g.isEmpty {
             let hasPredicate = stepsToRun.contains { $0.expect != nil }
             if cacheHit || hasPredicate || stepsToRun.count >= 2 {
                 planCache.recordSuccess(bundleId: bundleId, stateHash: initialStateHash, goal: g, steps: stepsToRun)
@@ -654,11 +677,15 @@ public final class ActionRunner {
         }
     }
 
-    private func checkExpect(_ exp: StepExpectSpec, targetNode: AXNodeInfo?, in snap: AXSnapshot) -> (satisfied: Bool, reason: String?) {
+    private func checkExpect(
+        _ exp: StepExpectSpec,
+        targetNode: AXNodeInfo?,
+        existsIdentity: (element: AXUIElement?, fingerprint: String)?,
+        goneIdentity: (element: AXUIElement?, fingerprint: String)?,
+        in snap: AXSnapshot
+    ) -> (satisfied: Bool, reason: String?) {
         if let text = exp.text, !text.isEmpty {
-            let lower = text.lowercased()
-            let found = snap.nodes.contains { $0.compactLine.lowercased().contains(lower) || $0.valueText.lowercased().contains(lower) }
-            if !found {
+            if !AXEngine.snapshotContainsText(text, in: snap) {
                 return (false, "expect.text '\(text)' not found")
             }
         }
@@ -676,12 +703,12 @@ public final class ActionRunner {
             }
         }
         if let rExists = exp.refExists, !rExists.isEmpty {
-            if snap.elementsByRef[rExists] == nil {
+            if !AXEngine.snapshotContainsIdentity(existsIdentity, refFallback: rExists, in: snap) {
                 return (false, "expect.ref_exists '\(rExists)' missing")
             }
         }
         if let rGone = exp.refGone, !rGone.isEmpty {
-            if snap.elementsByRef[rGone] != nil {
+            if AXEngine.snapshotContainsIdentity(goneIdentity, refFallback: rGone, in: snap) {
                 return (false, "expect.ref_gone '\(rGone)' still present")
             }
         }

@@ -158,6 +158,7 @@ public final class AXSnapshot {
     public let truncated: Bool
     public let visitedCount: Int
     public let webRootFound: Bool
+    public let isFiltered: Bool
     public let stateHash: String
 
     public init(
@@ -174,7 +175,8 @@ public final class AXSnapshot {
         secretCount: Int,
         truncated: Bool,
         visitedCount: Int,
-        webRootFound: Bool = false
+        webRootFound: Bool = false,
+        isFiltered: Bool = false
     ) {
         self.epoch = epoch
         self.windowId = windowId
@@ -190,6 +192,7 @@ public final class AXSnapshot {
         self.truncated = truncated
         self.visitedCount = visitedCount
         self.webRootFound = webRootFound
+        self.isFiltered = isFiltered
         self.stateHash = AXSnapshot.computeStateHash(windowTitle: windowTitle, nodes: nodes)
     }
 
@@ -289,8 +292,9 @@ public final class AXEngine {
 
         var axMetaByWid: [CGWindowID: (title: String, frame: GlobalRect)] = [:]
         if isTrusted() {
-            for app in NSWorkspace.shared.runningApplications where app.activationPolicy != .prohibited {
-                let appEl = AXUIElementCreateApplication(app.processIdentifier)
+            let uniquePids = Set(cgByWid.values.map(\.ownerPid))
+            for pid in uniquePids {
+                let appEl = AXUIElementCreateApplication(pid)
                 if let wins = copyAttribute(appEl, kAXWindowsAttribute) as? [AXUIElement] {
                     for w in wins {
                         var wid: CGWindowID = 0
@@ -387,14 +391,18 @@ public final class AXEngine {
             throw CUError(.actionFailed, "Failed to read AX windows for \(desc.appName) (pid \(desc.pid)).")
         }
 
+        var hadAnyResolvedId = false
         for w in axWins {
             var wid: CGWindowID = 0
-            if agy_AXUIElementGetWindow(w, &wid) == .success, wid == desc.windowId {
-                return (desc, w)
+            if agy_AXUIElementGetWindow(w, &wid) == .success, wid != 0 {
+                hadAnyResolvedId = true
+                if wid == desc.windowId {
+                    return (desc, w)
+                }
             }
         }
 
-        if axWins.count == 1, let first = axWins.first {
+        if !hadAnyResolvedId, axWins.count == 1, let first = axWins.first {
             return (desc, first)
         }
 
@@ -552,7 +560,34 @@ public final class AXEngine {
         return false
     }
 
-    /// Capture a bounded semantic AX snapshot of the target window.
+    /// Locate an open `AXSheet` on a window directly without getting truncated by deep web DOM trees.
+    public func findOpenSheet(in axWindow: AXUIElement) -> (element: AXUIElement, frame: GlobalRect)? {
+        if let sheets = copyAttribute(axWindow, "AXSheets") as? [AXUIElement], let first = sheets.first {
+            return (first, copyFrame(first) ?? GlobalRect(x: 0, y: 0, width: 0, height: 0))
+        }
+        if let children = copyAttribute(axWindow, kAXChildrenAttribute) as? [AXUIElement] {
+            for child in children {
+                if (copyAttribute(child, kAXRoleAttribute) as? String) == kAXSheetRole {
+                    return (child, copyFrame(child) ?? GlobalRect(x: 0, y: 0, width: 0, height: 0))
+                }
+                if let grandchildren = copyAttribute(child, kAXChildrenAttribute) as? [AXUIElement] {
+                    for g in grandchildren.prefix(40) where (copyAttribute(g, kAXRoleAttribute) as? String) == kAXSheetRole {
+                        return (g, copyFrame(g) ?? GlobalRect(x: 0, y: 0, width: 0, height: 0))
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Read bool attribute safely on an AX application element (used to save/restore enhanced-UI flags).
+    public func boolAttribute(_ pid: pid_t, attr: String) -> Bool {
+        let appEl = AXUIElementCreateApplication(pid)
+        guard let obj = copyAttribute(appEl, attr) as? Bool else { return false }
+        return obj
+    }
+
+    /// Capture a bounded semantic AX snapshot of the target window (or optional `rootElement` such as an `AXSheet`).
     public func captureSnapshot(
         windowId: CGWindowID,
         pid: pid_t,
@@ -562,7 +597,8 @@ public final class AXEngine {
         maxNodes: Int = 150,
         verbose: Bool = false,
         enableEnhancedUI: Bool = false,
-        webOnly: Bool = false
+        webOnly: Bool = false,
+        rootElement: AXUIElement? = nil
     ) -> AXSnapshot {
         let appEl = AXUIElementCreateApplication(pid)
         if enableEnhancedUI || webOnly {
@@ -574,7 +610,8 @@ public final class AXEngine {
         let windowFrame = copyFrame(axWindow) ?? windowBoundsFromWindowServer(windowId) ?? GlobalRect(x: 0, y: 0, width: 0, height: 0)
 
         var focusedEl: AXUIElement?
-        if let f = copyAttribute(appEl, kAXFocusedUIElementAttribute) {
+        if let f = copyAttribute(appEl, kAXFocusedUIElementAttribute),
+           CFGetTypeID(f) == AXUIElementGetTypeID() {
             focusedEl = (f as! AXUIElement)
         }
 
@@ -588,7 +625,7 @@ public final class AXEngine {
         let queryLower = query?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let hasQuery = !(queryLower ?? "").isEmpty
 
-        let webRoot = webOnly ? findWebArea(in: axWindow) : nil
+        let webRoot = (rootElement == nil && webOnly) ? findWebArea(in: axWindow) : nil
         let webRootFound = webRoot != nil
         let maxVisited = webRootFound ? 6000 : (enableEnhancedUI || webOnly ? 5000 : 4000)
         let maxDepth = webRootFound ? 36 : (enableEnhancedUI || webOnly ? 28 : 18)
@@ -596,7 +633,12 @@ public final class AXEngine {
         var truncated = false
         var refCounter = 0
 
-        var stack: [(AXUIElement, Int, String)] = webRoot.map { [($0, 0, "web")] } ?? [(axWindow, 0, "0")]
+        var stack: [(AXUIElement, Int, String)]
+        if let customRoot = rootElement {
+            stack = [(customRoot, 1, "sheet")]
+        } else {
+            stack = webRoot.map { [($0, 0, "web")] } ?? [(axWindow, 0, "0")]
+        }
 
         while let (el, depth, pathTag) = stack.popLast() {
             visited += 1
@@ -657,7 +699,7 @@ public final class AXEngine {
             let onScreen = elFrame.width >= 2 && elFrame.height >= 2 &&
                 (windowFrame.width == 0 || elFrame.intersects(windowFrame))
 
-            let includeByKind = depth > 0 && onScreen && (verbose ? (isInteractive || isDisplay || hasLabel) : (isInteractive || isDisplay))
+            let includeByKind = depth > 0 && onScreen && (role == kAXSheetRole || (verbose ? (isInteractive || isDisplay || hasLabel) : (isInteractive || isDisplay)))
 
             var matchesQuery = true
             if hasQuery, let q = queryLower {
@@ -717,7 +759,8 @@ public final class AXEngine {
             secretCount: secretCount,
             truncated: truncated,
             visitedCount: visited,
-            webRootFound: webRootFound
+            webRootFound: webRootFound,
+            isFiltered: hasQuery
         )
     }
 
@@ -799,6 +842,40 @@ public final class AXEngine {
         return changes
     }
 
+    /// Check full untruncated element strings inside a snapshot (ignoring redacted secret values).
+    public static func snapshotContainsText(_ text: String, in snap: AXSnapshot) -> Bool {
+        let lower = text.lowercased()
+        return snap.nodes.contains { node in
+            if node.title.lowercased().contains(lower) { return true }
+            if node.descriptionText.lowercased().contains(lower) { return true }
+            if !node.isSecret && node.valueText.lowercased().contains(lower) { return true }
+            if node.compactLine.lowercased().contains(lower) { return true }
+            return false
+        }
+    }
+
+    /// Capture stable element identity (AXUIElement + semantic fingerprint) for `ref_exists`/`ref_gone` checks across snapshots.
+    public static func resolveRefIdentity(_ ref: String, in snap: AXSnapshot?) -> (element: AXUIElement?, fingerprint: String)? {
+        guard let snap else { return nil }
+        let el = snap.elementsByRef[ref]
+        if let node = snap.nodes.first(where: { $0.ref == ref }) {
+            return (el, node.fingerprint)
+        }
+        return nil
+    }
+
+    /// Check whether a previously bound element still exists in `snap` using CFEqual identity first, then fingerprint fallback.
+    public static func snapshotContainsIdentity(_ identity: (element: AXUIElement?, fingerprint: String)?, refFallback: String, in snap: AXSnapshot) -> Bool {
+        guard let id = identity else {
+            return snap.elementsByRef[refFallback] != nil
+        }
+        if let targetEl = id.element,
+           snap.elementsByRef.values.contains(where: { CFEqual($0, targetEl) }) {
+            return true
+        }
+        return snap.nodes.contains(where: { $0.fingerprint == id.fingerprint })
+    }
+
     // MARK: - Direct Semantic AX Actions
 
     public func performPress(_ el: AXUIElement) -> Bool {
@@ -830,9 +907,11 @@ public final class AXEngine {
         return err == .success ? value : nil
     }
 
-    private func copyFrame(_ el: AXUIElement) -> GlobalRect? {
+    public func copyFrame(_ el: AXUIElement) -> GlobalRect? {
         guard let posVal = copyAttribute(el, kAXPositionAttribute),
-              let sizeVal = copyAttribute(el, kAXSizeAttribute) else {
+              let sizeVal = copyAttribute(el, kAXSizeAttribute),
+              CFGetTypeID(posVal) == AXValueGetTypeID(),
+              CFGetTypeID(sizeVal) == AXValueGetTypeID() else {
             return nil
         }
         var pt = CGPoint.zero

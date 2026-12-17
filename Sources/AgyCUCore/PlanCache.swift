@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Semantic locator inside `cu_run` micro-programs (role + label + contains + pathHint).
@@ -252,7 +253,8 @@ public final class PlanCache: @unchecked Sendable {
         let dir = (path as NSString).deletingLastPathComponent
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         if let data = try? JSONEncoder().encode(entries) {
-            FileManager.default.createFile(atPath: path, contents: data, attributes: [.posixPermissions: 0o600])
+            try? data.write(to: URL(fileURLWithPath: path), options: [.atomic])
+            _ = Darwin.chmod(path, 0o600)
         }
     }
 }

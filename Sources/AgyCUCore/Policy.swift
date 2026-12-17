@@ -212,14 +212,25 @@ public final class SecurityPolicy: @unchecked Sendable {
         }
 
         if checkAncestry && pid > 0 {
-            let chain = SecurityPolicy.processAncestry(pid: pid, maxDepth: 6)
-            for (ancPid, ancPath) in chain.dropFirst() {
-                if let p = ancPath?.lowercased() {
-                    for token in SecurityPolicy.hardDeniedExecutableTokens {
-                        // Only block if a GUI terminal/password/host app directly spawned a helper GUI window
-                        // Exclude generic launchd (pid 1) which is already skipped by cur > 1.
-                        if p.contains(token) {
-                            return "Process \(pid) descends from denied ancestor pid \(ancPid) (\(ancPath ?? ""))."
+            // Allow legitimately signed non-denied GUI apps (e.g. Google Chrome launched from Terminal with debugging flags)
+            // while still blocking helpers/subprocesses running inside a denied `.app` bundle.
+            let targetExeLower = (executablePath ?? "").lowercased()
+            let targetBundleLower = (bundleId ?? "").lowercased()
+            let targetLivesOutsideDeniedAppBundle: Bool = {
+                guard !targetExeLower.isEmpty && !targetBundleLower.isEmpty else { return false }
+                let insideDeniedBundle = SecurityPolicy.hardDeniedExecutableTokens.contains { token in
+                    targetExeLower.contains(token)
+                }
+                return !insideDeniedBundle && targetExeLower.contains(".app/")
+            }()
+            if !targetLivesOutsideDeniedAppBundle {
+                let chain = SecurityPolicy.processAncestry(pid: pid, maxDepth: 6)
+                for (ancPid, ancPath) in chain.dropFirst() {
+                    if let p = ancPath?.lowercased() {
+                        for token in SecurityPolicy.hardDeniedExecutableTokens {
+                            if p.contains(token) {
+                                return "Process \(pid) descends from denied ancestor pid \(ancPid) (\(ancPath ?? ""))."
+                            }
                         }
                     }
                 }
@@ -310,6 +321,39 @@ public final class SecurityPolicy: @unchecked Sendable {
         return words.contains("pin") || words.contains("token") || words.contains("secret")
     }
 
+    /// Canonical list of sensitive Chrome URL/title substrings shared with AppleScript prechecks (single source of truth).
+    public static let chromeSensitiveSignals: [String] = [
+        "accounts.google",
+        "passwords.google",
+        "chrome://settings/passwords",
+        "chrome://password-manager",
+        "edge://wallet",
+        "about:logins",
+        "chrome-extension://nngceckbapebfimnlniiiahkandclblb",
+        "apple.com/passwords",
+        "1password",
+        "bitwarden",
+        "lastpass",
+        "dashlane",
+        "keychain",
+        "agy-cu/policy.json",
+        ".credentials.json",
+        ".aws/credentials",
+        "id_rsa",
+        "verify you are human",
+        "i am not a robot",
+        "recaptcha",
+        "hcaptcha",
+        "cloudflare turnstile",
+        "just a moment...",
+        "checking your browser before accessing",
+        "security challenge",
+        "bot challenge",
+        "online banking",
+        "/checkout",
+        "/payment"
+    ]
+
     /// Detect sensitive browser/app windows (password managers, anti-bot CAPTCHAs, policy/credential files).
     public static func sensitiveWindowReason(title: String?, url: String?) -> String? {
         let combined = [title, url]
@@ -339,11 +383,15 @@ public final class SecurityPolicy: @unchecked Sendable {
             "agy-cu/policy.json",
             ".credentials.json",
             ".aws/credentials",
-            "id_rsa",
-            ".env"
+            "id_rsa"
         ]
         for sig in policySignals where combined.contains(sig) {
             return "Window references protected credential/policy file ('\(sig)')."
+        }
+        // Match standalone `.env` / `.env.<mode>` tokens while avoiding false positives like `dev.envision.io` or `.env.example`.
+        if combined.range(of: #"(?<![a-z0-9])\.env(?!(?:ision|\.example|\.sample|\.template))[a-z0-9._-]*"#, options: .regularExpression) != nil &&
+           !combined.contains(".env.example") && !combined.contains(".env.sample") {
+            return "Window references protected credential/policy file ('.env')."
         }
 
         let captchaSignals = [
@@ -353,16 +401,29 @@ public final class SecurityPolicy: @unchecked Sendable {
             "hcaptcha",
             "cloudflare turnstile",
             "just a moment...",
-            "checking your browser before accessing"
+            "checking your browser before accessing",
+            "security challenge",
+            "bot challenge"
         ]
         for sig in captchaSignals where combined.contains(sig) {
             return "Window contains an anti-bot/CAPTCHA challenge ('\(sig)'). Human completion required."
         }
 
+        let sensitiveWebSignals = [
+            "online banking",
+            "/checkout",
+            "/payment"
+        ]
+        if let lowerUrl = url?.lowercased(), !lowerUrl.isEmpty {
+            for sig in sensitiveWebSignals where lowerUrl.contains(sig) {
+                return "Window targets sensitive financial/checkout URL ('\(sig)'). Human confirmation required."
+            }
+        }
+
         return nil
     }
 
-    /// Detect credential, key, cookie, or system files before typing a path into a native open dialog.
+    /// Detect credential, key, cookie, or system files before typing a path into a native open dialog or Chrome upload.
     public static func isSensitiveFilePath(_ rawPath: String) -> String? {
         let expanded = (rawPath as NSString).expandingTildeInPath
         let resolved = URL(fileURLWithPath: expanded).resolvingSymlinksInPath().path
@@ -371,16 +432,24 @@ public final class SecurityPolicy: @unchecked Sendable {
 
         let blockedPathFragments = [
             "/.ssh/", "/.aws/", "/.gnupg/", "/keychains/",
+            "/.kube/", "/.docker/config.json", "/.config/gh/hosts.yml",
+            "/.config/agy-cu/policy.json", "/agy-cu/policy.json",
             "/.env.", "/etc/shadow", "/etc/sudoers"
         ]
         for frag in blockedPathFragments where lower.contains(frag) {
             return "File path '\(resolved)' references a protected credential or system location ('\(frag)')."
         }
 
-        if base == ".env" || base.hasPrefix(".env.") ||
-           base == "cookies" || base == "login data" ||
-           base == "id_rsa" || base == "id_ed25519" ||
-           base.hasSuffix(".pem") || base.hasSuffix(".p12") || base.hasSuffix(".key") {
+        let blockedBasenames: Set<String> = [
+            ".env", ".netrc", ".npmrc", ".pypirc", ".pgpass",
+            "cookies", "cookies.binarycookies", "login data", "web data", "local state", "history",
+            "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+            "credentials.json", ".credentials.json", "application_default_credentials.json"
+        ]
+        let blockedSuffixes = [".pem", ".p12", ".p8", ".key", ".jks", ".keystore", ".kdbx", ".ovpn"]
+
+        if blockedBasenames.contains(base) || base.hasPrefix(".env.") ||
+           blockedSuffixes.contains(where: { base.hasSuffix($0) }) {
             return "File '\(base)' appears to contain credentials or private keys."
         }
         return nil

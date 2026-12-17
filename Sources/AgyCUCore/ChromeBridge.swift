@@ -38,6 +38,8 @@ public final class ChromeBridge {
         "xmlhttprequest",
         "sendbeacon",
         "new image",
+        "websocket",
+        "eventsource",
         "eval(",
         "function(",
         "import(",
@@ -46,7 +48,21 @@ public final class ChromeBridge {
         "reflect.",
         "globalthis[",
         "window[",
-        "document["
+        "document[",
+        "top[",
+        "self[",
+        "parent[",
+        "frames[",
+        "this[",
+        "constructor",
+        "prototype",
+        "getownpropertydescriptor",
+        "createelement('script')",
+        "createelement(\"script\")",
+        "createelement('img')",
+        "createelement(\"img\")",
+        "{cookie",
+        "cookie}"
     ]
 
     public init() {}
@@ -62,6 +78,13 @@ public final class ChromeBridge {
         let lower = trimmed.lowercased()
         for scheme in blockedURLSchemes where lower.hasPrefix(scheme) {
             return .failure(CUError(.deniedApp, "Blocked Chrome internal/restricted URL scheme: \(scheme)"))
+        }
+        if let parsed = URL(string: trimmed), let host = parsed.host?.lowercased(), let port = parsed.port,
+           port == 9222 && (host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]") {
+            return .failure(CUError(.deniedApp, "Blocked Chrome CDP remote-debugging endpoint URL."))
+        }
+        if lower.contains("127.0.0.1:9222") || lower.contains("localhost:9222") || lower.contains("[::1]:9222") {
+            return .failure(CUError(.deniedApp, "Blocked Chrome CDP remote-debugging endpoint URL."))
         }
         if let sensitive = SecurityPolicy.sensitiveWindowReason(title: "", url: trimmed) {
             return .failure(CUError(.needsHuman, sensitive))
@@ -89,8 +112,19 @@ public final class ChromeBridge {
             return .failure(CUError(.invalidParams, "JavaScript snippet exceeds 32,768 byte limit."))
         }
         let lower = trimmed.lowercased()
-        for token in forbiddenJSTokens where lower.contains(token) {
-            return .failure(CUError(.deniedApp, "Blocked restricted JavaScript token '\(token)' in cu_chrome eval."))
+        // Normalize whitespace and optional chaining (`document ?. cookie`, `window [`) before token matching.
+        let compact = lower
+            .replacingOccurrences(of: "?.", with: ".")
+            .components(separatedBy: .whitespacesAndNewlines)
+            .joined()
+        for token in forbiddenJSTokens {
+            let compactToken = token.replacingOccurrences(of: " ", with: "")
+            if lower.contains(token) || compact.contains(compactToken) {
+                return .failure(CUError(.deniedApp, "Blocked restricted JavaScript token '\(token)' in cu_chrome eval."))
+            }
+        }
+        if lower.range(of: #"(?:\{|,)\s*cookie\s*(?::|\}|,)"#, options: .regularExpression) != nil {
+            return .failure(CUError(.deniedApp, "Blocked restricted JavaScript destructuring of 'cookie' in cu_chrome eval."))
         }
 
         // Parse as a single strict arrow-expression in JavaScriptCore without executing it,
@@ -109,6 +143,26 @@ public final class ChromeBridge {
         return .success(())
     }
 
+    private static func validatePositiveIndices(windowIndex: Int?, tabIndex: Int?, tabId: Int?) throws {
+        if let w = windowIndex, w < 1 {
+            throw CUError(.invalidParams, "window_index must be >= 1 (got \(w)).")
+        }
+        if let t = tabIndex, t < 1 {
+            throw CUError(.invalidParams, "tab_index must be >= 1 (got \(t)).")
+        }
+        if let tid = tabId, tid < 1 {
+            throw CUError(.invalidParams, "tab_id must be >= 1 (got \(tid)).")
+        }
+    }
+
+    private static func chromeSensitiveAppleScriptList() -> String {
+        let items = SecurityPolicy.chromeSensitiveSignals.map { sig in
+            let esc = sig.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+            return "\"\(esc)\""
+        }
+        return "{\(items.joined(separator: ", "))}"
+    }
+
     // MARK: - Actions
 
     public func tabs() throws -> [String: Any] {
@@ -122,15 +176,17 @@ public final class ChromeBridge {
             set wCount to count of windows
             repeat with wIdx from 1 to wCount
                 set w to window wIdx
+                set wId to (id of w) as integer
                 set activeIdx to active tab index of w
                 set tCount to count of tabs of w
                 repeat with tIdx from 1 to tCount
                     set t to tab tIdx of w
+                    set tId to (id of t) as integer
                     set u to URL of t
                     set ttl to title of t
                     set isAct to "false"
                     if tIdx = activeIdx then set isAct to "true"
-                    set rec to (wIdx as text) & us & (tIdx as text) & us & isAct & us & u & us & ttl
+                    set rec to (wIdx as text) & us & (tIdx as text) & us & isAct & us & (wId as text) & us & (tId as text) & us & u & us & ttl
                     if outList is "" then
                         set outList to rec
                     else
@@ -148,16 +204,20 @@ public final class ChromeBridge {
             if !raw.isEmpty {
                 let records = raw.split(separator: Character(UnicodeScalar(30)), omittingEmptySubsequences: true)
                 for rec in records {
-                    let parts = rec.split(separator: Character(UnicodeScalar(31)), maxSplits: 4, omittingEmptySubsequences: false).map(String.init)
-                    guard parts.count >= 5,
+                    let parts = rec.split(separator: Character(UnicodeScalar(31)), maxSplits: 6, omittingEmptySubsequences: false).map(String.init)
+                    guard parts.count >= 7,
                           let wIdx = Int(parts[0]),
-                          let tIdx = Int(parts[1]) else { continue }
-                    let url = parts[3]
-                    let cleanTitle = parts[4].replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
+                          let tIdx = Int(parts[1]),
+                          let wId = Int(parts[3]),
+                          let tId = Int(parts[4]) else { continue }
+                    let url = parts[5]
+                    let cleanTitle = parts[6].replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
                     let isRestricted = ChromeBridge.isRestrictedOrSensitiveTab(title: cleanTitle, url: url)
                     tabItems.append([
                         "window_index": wIdx,
                         "tab_index": tIdx,
+                        "chrome_window_id": wId,
+                        "tab_id": tId,
                         "active": parts[2] == "true",
                         "url": isRestricted ? "<RESTRICTED>" : url,
                         "title": isRestricted ? "<REDACTED>" : cleanTitle,
@@ -196,8 +256,21 @@ public final class ChromeBridge {
             on run argv
                 set wIdx to (item 1 of argv) as integer
                 set tIdx to (item 2 of argv) as integer
+                set tId to (item 3 of argv) as integer
                 tell application "Google Chrome"
+                    if tId > 0 then
+                        repeat with w in windows
+                            repeat with k from 1 to (count of tabs of w)
+                                if (id of tab k of w) = tId then
+                                    set active tab index of w to k
+                                    return (index of w as text) & "," & (k as text)
+                                end if
+                            end repeat
+                        end repeat
+                        error "NO_CHROME_TAB"
+                    end if
                     set active tab index of window wIdx to tIdx
+                    return (wIdx as text) & "," & (tIdx as text)
                 end tell
             end run
             """
@@ -206,16 +279,38 @@ public final class ChromeBridge {
         on run argv
             set wIdx to (item 1 of argv) as integer
             set tIdx to (item 2 of argv) as integer
+            set tId to (item 3 of argv) as integer
             tell application "Google Chrome"
+                if tId > 0 then
+                    repeat with w in windows
+                        repeat with k from 1 to (count of tabs of w)
+                            if (id of tab k of w) = tId then
+                                set active tab index of w to k
+                                set index of w to 1
+                                activate
+                                return "1," & (k as text)
+                            end if
+                        end repeat
+                    end repeat
+                    error "NO_CHROME_TAB"
+                end if
                 set active tab index of window wIdx to tIdx
                 set index of window wIdx to 1
                 activate
+                return "1," & (tIdx as text)
             end tell
         end run
         """
     }
 
-    public func focusTab(windowIndex: Int?, tabIndex: Int?, urlContains: String?, background: Bool = false) throws -> [String: Any] {
+    public func focusTab(
+        windowIndex: Int?,
+        tabIndex: Int?,
+        tabId: Int? = nil,
+        urlContains: String?,
+        background: Bool = false
+    ) throws -> [String: Any] {
+        try ChromeBridge.validatePositiveIndices(windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId)
         let current = try tabs()
         let backend = current["backend"] as? String ?? "apple_events"
         guard let list = current["tabs"] as? [[String: Any]], !list.isEmpty else {
@@ -223,7 +318,9 @@ public final class ChromeBridge {
         }
 
         var matched: [String: Any]?
-        if let needle = urlContains?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !needle.isEmpty {
+        if let tid = tabId {
+            matched = list.first { ($0["tab_id"] as? Int) == tid }
+        } else if let needle = urlContains?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !needle.isEmpty {
             matched = list.first { item in
                 if (item["restricted"] as? Bool) == true { return false }
                 let u = (item["url"] as? String ?? "").lowercased()
@@ -237,7 +334,7 @@ public final class ChromeBridge {
         } else if let tIdx = tabIndex {
             matched = list.first { ($0["tab_index"] as? Int) == tIdx }
         } else {
-            throw CUError(.invalidParams, "focus_tab requires tab_index, (window_index + tab_index), or url_contains.")
+            throw CUError(.invalidParams, "focus_tab requires tab_id, tab_index, (window_index + tab_index), or url_contains.")
         }
 
         guard let target = matched else {
@@ -270,13 +367,14 @@ public final class ChromeBridge {
               let tIdx = target["tab_index"] as? Int else {
             throw CUError(.outOfScope, "Tab descriptor missing Chrome window_index/tab_index.")
         }
+        let resolvedTabId = (target["tab_id"] as? Int) ?? tabId ?? 0
 
         let script = ChromeBridge.focusTabScript(background: background)
-        let res = try runAppleScript(script, args: [String(wIdx), String(tIdx)], timeoutSec: 5.0)
+        let res = try runAppleScript(script, args: [String(wIdx), String(tIdx), String(resolvedTabId)], timeoutSec: 5.0)
         if res.exitCode != 0 {
             throw mapAppleScriptError(res.stderr)
         }
-        return [
+        var out: [String: Any] = [
             "ok": true,
             "action": "focus_tab",
             "backend": "apple_events",
@@ -286,6 +384,9 @@ public final class ChromeBridge {
             "url": targetURL,
             "title": target["title"] as? String ?? ""
         ]
+        if resolvedTabId > 0 { out["tab_id"] = resolvedTabId }
+        if let wid = target["chrome_window_id"] as? Int { out["chrome_window_id"] = wid }
+        return out
     }
 
     public static func newTabScript(background: Bool) -> String {
@@ -295,8 +396,10 @@ public final class ChromeBridge {
                 set targetUrl to item 1 of argv
                 set wIdx to (item 2 of argv) as integer
                 tell application "Google Chrome"
+                    set createdWin to false
                     if (count of windows) = 0 then
                         set targetWin to make new window
+                        set createdWin to true
                     else
                         set targetWin to front window
                         if wIdx > 0 then
@@ -305,13 +408,21 @@ public final class ChromeBridge {
                         end if
                     end if
                     set origTabIdx to active tab index of targetWin
-                    set newTab to make new tab at end of tabs of targetWin with properties {URL:targetUrl}
-                    set newIdx to count of tabs of targetWin
-                    set active tab index of targetWin to origTabIdx
+                    if createdWin then
+                        set newTab to active tab of targetWin
+                        set URL of newTab to targetUrl
+                        set newIdx to active tab index of targetWin
+                    else
+                        set newTab to make new tab at end of tabs of targetWin with properties {URL:targetUrl}
+                        set newIdx to count of tabs of targetWin
+                        set active tab index of targetWin to origTabIdx
+                    end if
                     set actualWinIdx to index of targetWin
+                    set winId to (id of targetWin) as integer
+                    set tabId to (id of newTab) as integer
                     set us to character id 31
                     delay 0.08
-                    return (actualWinIdx as text) & us & (newIdx as text) & us & (title of newTab) & us & (URL of newTab)
+                    return (actualWinIdx as text) & us & (newIdx as text) & us & (title of newTab) & us & (URL of newTab) & us & (winId as text) & us & (tabId as text)
                 end tell
             end run
             """#
@@ -321,8 +432,10 @@ public final class ChromeBridge {
             set targetUrl to item 1 of argv
             set wIdx to (item 2 of argv) as integer
             tell application "Google Chrome"
+                set createdWin to false
                 if (count of windows) = 0 then
                     set targetWin to make new window
+                    set createdWin to true
                 else
                     set targetWin to front window
                     if wIdx > 0 then
@@ -330,14 +443,22 @@ public final class ChromeBridge {
                         set targetWin to window wIdx
                     end if
                 end if
-                set newTab to make new tab at end of tabs of targetWin with properties {URL:targetUrl}
-                set newIdx to count of tabs of targetWin
-                set active tab index of targetWin to newIdx
+                if createdWin then
+                    set newTab to active tab of targetWin
+                    set URL of newTab to targetUrl
+                    set newIdx to active tab index of targetWin
+                else
+                    set newTab to make new tab at end of tabs of targetWin with properties {URL:targetUrl}
+                    set newIdx to count of tabs of targetWin
+                    set active tab index of targetWin to newIdx
+                end if
                 set index of targetWin to 1
                 activate
+                set winId to (id of targetWin) as integer
+                set tabId to (id of newTab) as integer
                 set us to character id 31
                 delay 0.08
-                return "1" & us & (newIdx as text) & us & (title of newTab) & us & (URL of newTab)
+                return "1" & us & (newIdx as text) & us & (title of newTab) & us & (URL of newTab) & us & (winId as text) & us & (tabId as text)
             end tell
         end run
         """#
@@ -350,31 +471,36 @@ public final class ChromeBridge {
         waitReady: Bool = false,
         timeoutMs: Int = 8000
     ) throws -> [String: Any] {
+        try ChromeBridge.validatePositiveIndices(windowIndex: windowIndex, tabIndex: nil, tabId: nil)
         if case .failure(let err) = ChromeBridge.validateNavigationURL(url) {
             throw err
         }
 
-        let wIdx = max(0, windowIndex ?? 0)
+        let wIdx = windowIndex ?? 0
         let res = try runAppleScript(ChromeBridge.newTabScript(background: background), args: [url, String(wIdx)], timeoutSec: 6.0)
         if res.exitCode != 0 {
             throw mapAppleScriptError(res.stderr)
         }
         let parts = res.stdout.trimmingCharacters(in: CharacterSet(charactersIn: "\r\n"))
-            .split(separator: Character(UnicodeScalar(31)), maxSplits: 3, omittingEmptySubsequences: false)
+            .split(separator: Character(UnicodeScalar(31)), maxSplits: 5, omittingEmptySubsequences: false)
             .map(String.init)
         let resolvedWIdx = (parts.count > 0 ? Int(parts[0]) : nil) ?? (windowIndex ?? 1)
         let newIdx = (parts.count > 1 ? Int(parts[1]) : nil) ?? 1
         var finalTitle = parts.count > 2 ? parts[2] : ""
         var finalURL = parts.count > 3 ? parts[3] : url
+        let resolvedWinId = parts.count > 4 ? Int(parts[4]) : nil
+        let resolvedTabId = parts.count > 5 ? Int(parts[5]) : nil
 
+        var readySatisfied = !waitReady
         if waitReady {
             let wantPath = URL(string: url)?.path ?? ""
             let deadline = Date().addingTimeInterval(Double(max(500, min(30_000, timeoutMs))) / 1000.0)
             while Date() < deadline {
                 if let chk = try? executeAtomicJS(
                     "JSON.stringify({ ready: document.readyState, path: location.pathname, url: location.href, title: document.title })",
-                    windowIndex: resolvedWIdx,
-                    tabIndex: newIdx
+                    windowIndex: resolvedTabId == nil ? resolvedWIdx : nil,
+                    tabIndex: resolvedTabId == nil ? newIdx : nil,
+                    tabId: resolvedTabId
                 ),
                    let data = chk.payload.data(using: .utf8),
                    let obj = JSONCodec.parseObject(data) {
@@ -383,6 +509,7 @@ public final class ChromeBridge {
                     finalTitle = (obj["title"] as? String) ?? chk.title
                     finalURL = (obj["url"] as? String) ?? chk.url
                     if rdy == "complete" && (wantPath.isEmpty || p == wantPath || finalURL == url) {
+                        readySatisfied = true
                         break
                     }
                 }
@@ -394,73 +521,110 @@ public final class ChromeBridge {
             try enforceTabSafety(title: finalTitle, url: finalURL)
         }
 
-        return [
+        var out: [String: Any] = [
             "ok": true,
             "action": "new_tab",
             "window_index": resolvedWIdx,
             "tab_index": newIdx,
             "background": background,
             "wait_ready": waitReady,
+            "timed_out": waitReady ? !readySatisfied : false,
             "title": finalTitle,
             "url": finalURL
         ]
+        if let resolvedWinId { out["chrome_window_id"] = resolvedWinId }
+        if let resolvedTabId { out["tab_id"] = resolvedTabId }
+        return out
     }
 
     public func navigate(
         url: String,
         windowIndex: Int? = nil,
         tabIndex: Int? = nil,
+        tabId: Int? = nil,
+        expectedUrlContains: String? = nil,
         waitReady: Bool = false,
         timeoutMs: Int = 8000
     ) throws -> [String: Any] {
+        try ChromeBridge.validatePositiveIndices(windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId)
         if case .failure(let err) = ChromeBridge.validateNavigationURL(url) {
             throw err
         }
 
-        let wIdx = max(0, windowIndex ?? 0)
-        let tIdx = max(0, tabIndex ?? 0)
+        let wIdx = windowIndex ?? 0
+        let tIdx = tabIndex ?? 0
+        let tId = tabId ?? 0
+        let expNeedle = expectedUrlContains?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let script = #"""
         on run argv
             set targetUrl to item 1 of argv
             set wIdx to (item 2 of argv) as integer
             set tIdx to (item 3 of argv) as integer
+            set tId to (item 4 of argv) as integer
+            set expNeedle to item 5 of argv
             tell application "Google Chrome"
                 if (count of windows) = 0 then error "NO_CHROME_WINDOW"
                 set targetWin to front window
-                if wIdx > 0 then
-                    if wIdx > (count of windows) then error "NO_CHROME_WINDOW"
-                    set targetWin to window wIdx
-                end if
                 set targetTab to active tab of targetWin
-                if tIdx > 0 then
-                    if tIdx > (count of tabs of targetWin) then error "NO_CHROME_TAB"
-                    set targetTab to tab tIdx of targetWin
+                if tId > 0 then
+                    set foundTab to false
+                    repeat with w in windows
+                        repeat with tItem in tabs of w
+                            if (id of tItem) = tId then
+                                set targetWin to w
+                                set targetTab to tItem
+                                set foundTab to true
+                                exit repeat
+                            end if
+                        end repeat
+                        if foundTab then exit repeat
+                    end repeat
+                    if not foundTab then error "NO_CHROME_TAB"
+                else
+                    if wIdx > 0 then
+                        if wIdx > (count of windows) then error "NO_CHROME_WINDOW"
+                        set targetWin to window wIdx
+                    end if
+                    set targetTab to active tab of targetWin
+                    if tIdx > 0 then
+                        if tIdx > (count of tabs of targetWin) then error "NO_CHROME_TAB"
+                        set targetTab to tab tIdx of targetWin
+                    end if
+                end if
+                set preUrl to URL of targetTab
+                if expNeedle is not "" then
+                    ignoring case
+                        if preUrl does not contain expNeedle then error "EXPECTED_URL_MISMATCH"
+                    end ignoring
                 end if
                 set us to character id 31
                 set URL of targetTab to targetUrl
                 delay 0.08
-                return (title of targetTab) & us & (URL of targetTab)
+                return (title of targetTab) & us & (URL of targetTab) & us & ((id of targetTab) as text)
             end tell
         end run
         """#
-        let res = try runAppleScript(script, args: [url, String(wIdx), String(tIdx)], timeoutSec: 6.0)
+        let res = try runAppleScript(script, args: [url, String(wIdx), String(tIdx), String(tId), expNeedle], timeoutSec: 6.0)
         if res.exitCode != 0 {
             throw mapAppleScriptError(res.stderr)
         }
         let parts = res.stdout.trimmingCharacters(in: CharacterSet(charactersIn: "\r\n"))
-            .split(separator: Character(UnicodeScalar(31)), maxSplits: 1, omittingEmptySubsequences: false)
+            .split(separator: Character(UnicodeScalar(31)), maxSplits: 2, omittingEmptySubsequences: false)
             .map(String.init)
         var finalTitle = parts.count > 0 ? parts[0] : ""
         var finalURL = parts.count > 1 ? parts[1] : url
+        let resolvedTabId = (parts.count > 2 ? Int(parts[2]) : nil) ?? tabId
 
+        var readySatisfied = !waitReady
         if waitReady {
             let wantPath = URL(string: url)?.path ?? ""
             let deadline = Date().addingTimeInterval(Double(max(500, min(30_000, timeoutMs))) / 1000.0)
             while Date() < deadline {
                 if let chk = try? executeAtomicJS(
                     "JSON.stringify({ ready: document.readyState, path: location.pathname, url: location.href, title: document.title })",
-                    windowIndex: windowIndex,
-                    tabIndex: tabIndex
+                    windowIndex: resolvedTabId == nil ? windowIndex : nil,
+                    tabIndex: resolvedTabId == nil ? tabIndex : nil,
+                    tabId: resolvedTabId
                 ),
                    let data = chk.payload.data(using: .utf8),
                    let obj = JSONCodec.parseObject(data) {
@@ -469,6 +633,7 @@ public final class ChromeBridge {
                     finalTitle = (obj["title"] as? String) ?? chk.title
                     finalURL = (obj["url"] as? String) ?? chk.url
                     if rdy == "complete" && (wantPath.isEmpty || p == wantPath || finalURL == url) {
+                        readySatisfied = true
                         break
                     }
                 }
@@ -481,18 +646,28 @@ public final class ChromeBridge {
             try enforceTabSafety(title: finalTitle, url: finalURL)
         }
 
-        return [
+        var out: [String: Any] = [
             "ok": true,
             "action": "navigate",
             "window_index": windowIndex as Any,
             "tab_index": tabIndex as Any,
             "wait_ready": waitReady,
+            "timed_out": waitReady ? !readySatisfied : false,
             "title": finalTitle,
             "url": finalURL
         ]
+        if let resolvedTabId { out["tab_id"] = resolvedTabId }
+        return out
     }
 
-    public func domSnapshot(maxElements: Int = 120, windowIndex: Int? = nil, tabIndex: Int? = nil) throws -> [String: Any] {
+    public func domSnapshot(
+        maxElements: Int = 120,
+        windowIndex: Int? = nil,
+        tabIndex: Int? = nil,
+        tabId: Int? = nil,
+        expectedUrlContains: String? = nil
+    ) throws -> [String: Any] {
+        try ChromeBridge.validatePositiveIndices(windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId)
         let clampedMax = min(max(10, maxElements), 300)
         let js = """
         (() => {
@@ -510,6 +685,9 @@ public final class ChromeBridge {
               if (!n || out.length >= maxScan) return;
               if (n.nodeType === 1 && n.matches && n.matches(sel)) out.push(n);
               if (n.shadowRoot) { shadowRootsVisited++; walk(n.shadowRoot); }
+              if (n.tagName === 'IFRAME') {
+                try { if (n.contentDocument && n.contentDocument.body) walk(n.contentDocument.body); } catch (_) {}
+              }
               const kids = n.children || [];
               for (let i = 0; i < kids.length && out.length < maxScan; i++) walk(kids[i]);
             };
@@ -521,19 +699,26 @@ public final class ChromeBridge {
           let redactedCount = 0;
           for (let i = 0; i < nodes.length && items.length < maxEl; i++) {
             const el = nodes[i];
-            const rect = el.getBoundingClientRect();
-            if (rect.width < 2 || rect.height < 2) continue;
-            const style = window.getComputedStyle(el);
-            if (style.visibility === 'hidden' || style.display === 'none' || style.opacity === '0') continue;
             const tag = el.tagName.toLowerCase();
             const type = (el.getAttribute('type') || '').toLowerCase();
+            const rect = el.getBoundingClientRect();
+            const isHiddenFile = (tag === 'input' && type === 'file');
+            if (!isHiddenFile && (rect.width < 2 || rect.height < 2)) continue;
+            const style = window.getComputedStyle(el);
+            if (!isHiddenFile && (style.visibility === 'hidden' || style.display === 'none' || style.opacity === '0')) continue;
             const role = el.getAttribute('role') || '';
             const aria = el.getAttribute('aria-label') || '';
             const name = el.getAttribute('name') || '';
             const id = el.id || '';
+            let assocLabel = '';
+            if (id) {
+              const doc = el.ownerDocument || document;
+              const lbl = doc.querySelector ? doc.querySelector('label[for="' + id.replace(/"/g, '\\\\"') + '"]') : null;
+              if (lbl) assocLabel = (lbl.innerText || lbl.textContent || '').trim();
+            }
             const placeholder = el.getAttribute('placeholder') || '';
             const autocomplete = (el.getAttribute('autocomplete') || '').toLowerCase();
-            const meta = [type, name, id, aria, placeholder, autocomplete].join(' ');
+            const meta = [type, name, id, aria, assocLabel, placeholder, autocomplete].join(' ');
             const isSecret = (tag === 'input' && type === 'password')
               || autocomplete === 'one-time-code'
               || autocomplete.includes('password')
@@ -547,8 +732,8 @@ public final class ChromeBridge {
               value = String(el.value).slice(0, 120);
             }
             const rawLabel = isSecret
-              ? (aria || placeholder || name || id || '')
-              : (aria || el.innerText || el.textContent || placeholder || name || id || '');
+              ? (aria || assocLabel || placeholder || name || id || '')
+              : (aria || assocLabel || el.innerText || el.textContent || placeholder || name || id || '');
             const label = rawLabel.replace(/\\s+/g, ' ').trim().slice(0, 120);
             items.push({
               index: items.length,
@@ -575,7 +760,7 @@ public final class ChromeBridge {
         })()
         """
 
-        let execResult = try executeAtomicJS(js, windowIndex: windowIndex, tabIndex: tabIndex)
+        let execResult = try executeAtomicJS(js, windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId, expectedUrlContains: expectedUrlContains)
         guard let data = execResult.payload.data(using: .utf8),
               var parsed = JSONCodec.parseObject(data) else {
             return [
@@ -594,9 +779,8 @@ public final class ChromeBridge {
         return parsed
     }
 
-    /// Safe built-in read-only article/page extractor returning structured title, headings, links, and text (including open Shadow DOM).
-    public func extractPage(windowIndex: Int? = nil, tabIndex: Int? = nil) throws -> [String: Any] {
-        let js = """
+    public static func extractPageScript() -> String {
+        """
         (() => {
           const href = (location.href || '').toLowerCase();
           if (!href.startsWith('http://') && !href.startsWith('https://')) {
@@ -610,21 +794,51 @@ public final class ChromeBridge {
               if (!n || out.length >= limit) return;
               if (n.nodeType === 1 && n.matches && n.matches(sel)) out.push(n);
               if (n.shadowRoot) walk(n.shadowRoot);
+              if (n.tagName === 'IFRAME') {
+                try { if (n.contentDocument && n.contentDocument.body) walk(n.contentDocument.body); } catch (_) {}
+              }
               const kids = n.children || [];
               for (let i = 0; i < kids.length && out.length < limit; i++) walk(kids[i]);
             };
             walk(node);
             return out;
           }
+          function collectVisibleTextFromRoot(sr) {
+            if (!sr) return '';
+            const ownerDoc = sr.ownerDocument || document;
+            if (!ownerDoc.createTreeWalker) return '';
+            const parts = [];
+            const tw = ownerDoc.createTreeWalker(sr, 4);
+            let cur;
+            while ((cur = tw.nextNode())) {
+              const p = cur.parentElement;
+              const pTag = p ? p.tagName : '';
+              if (pTag === 'STYLE' || pTag === 'SCRIPT' || pTag === 'NOSCRIPT' || pTag === 'TEMPLATE') continue;
+              const txt = (cur.nodeValue || '').trim();
+              if (txt) parts.push(txt);
+            }
+            return parts.join(' ').trim();
+          }
           function extractDeepText(node, limit) {
             const base = ((node && node.innerText) || '').replace(/\\n{3,}/g, '\\n\\n');
             const shadowParts = [];
+            const seenRoots = [];
             const walkShadow = (n) => {
               if (!n || shadowParts.join('\\n').length >= limit) return;
-              if (n.shadowRoot) {
-                const st = (n.shadowRoot.innerText || n.shadowRoot.textContent || '').trim();
+              if (n.shadowRoot && !seenRoots.includes(n.shadowRoot)) {
+                seenRoots.push(n.shadowRoot);
+                const st = collectVisibleTextFromRoot(n.shadowRoot);
                 if (st) shadowParts.push(st);
                 walkShadow(n.shadowRoot);
+              }
+              if (n.tagName === 'IFRAME') {
+                try {
+                  if (n.contentDocument && n.contentDocument.body) {
+                    const it = (n.contentDocument.body.innerText || '').trim();
+                    if (it) shadowParts.push(it);
+                    walkShadow(n.contentDocument.body);
+                  }
+                } catch (_) {}
               }
               const kids = n.children || [];
               for (let i = 0; i < kids.length; i++) walkShadow(kids[i]);
@@ -654,7 +868,18 @@ public final class ChromeBridge {
           });
         })()
         """
-        let execResult = try executeAtomicJS(js, windowIndex: windowIndex, tabIndex: tabIndex)
+    }
+
+    /// Safe built-in read-only article/page extractor returning structured title, headings, links, and text (including open Shadow DOM & same-origin iframes).
+    public func extractPage(
+        windowIndex: Int? = nil,
+        tabIndex: Int? = nil,
+        tabId: Int? = nil,
+        expectedUrlContains: String? = nil
+    ) throws -> [String: Any] {
+        try ChromeBridge.validatePositiveIndices(windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId)
+        let js = ChromeBridge.extractPageScript()
+        let execResult = try executeAtomicJS(js, windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId, expectedUrlContains: expectedUrlContains)
         guard let data = execResult.payload.data(using: .utf8),
               var parsed = JSONCodec.parseObject(data) else {
             return [
@@ -673,37 +898,47 @@ public final class ChromeBridge {
         return parsed
     }
 
-    public func evalJS(_ js: String, windowIndex: Int? = nil, tabIndex: Int? = nil) throws -> [String: Any] {
+    public static func evalWrapperJS(_ userJS: String) -> String {
+        let trimmed = userJS.trimmingCharacters(in: .whitespacesAndNewlines)
+        return """
+        (() => {
+          try {
+            const href = (typeof location !== 'undefined' && location.href ? location.href : '').toLowerCase();
+            if (!href.startsWith('http://') && !href.startsWith('https://')) {
+              return JSON.stringify({ ok: false, error: 'BLOCKED_SCHEME' });
+            }
+            const __r = (() => { return (
+        \(trimmed)
+            ); })();
+            if (__r && typeof __r.then === 'function') {
+              return JSON.stringify({ ok: false, error: 'ASYNC_PROMISE_UNSUPPORTED' });
+            }
+            return JSON.stringify({ ok: true, result: __r === undefined ? null : __r });
+          } catch (__e) {
+            return JSON.stringify({ ok: false, error: 'JS_EXCEPTION', message: __e ? (String(__e) + (__e.stack ? '\\n' + __e.stack : '')) : 'Unknown JS error' });
+          }
+        })()
+        """
+    }
+
+    public func evalJS(
+        _ js: String,
+        windowIndex: Int? = nil,
+        tabIndex: Int? = nil,
+        tabId: Int? = nil,
+        expectedUrlContains: String? = nil
+    ) throws -> [String: Any] {
+        try ChromeBridge.validatePositiveIndices(windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId)
         if case .failure(let err) = ChromeBridge.validateJavaScript(js) {
             throw err
         }
 
-        let trimmed = js.trimmingCharacters(in: .whitespacesAndNewlines)
-        let wrapped = """
-        (() => {
-          const href = (location.href || '').toLowerCase();
-          if (!href.startsWith('http://') && !href.startsWith('https://')) {
-            return JSON.stringify({ ok: false, error: 'BLOCKED_SCHEME' });
-          }
-          const __r = (() => { return (
-        \(trimmed)
-          ); })();
-          if (__r && typeof __r.then === 'function') {
-            return JSON.stringify({ ok: false, error: 'ASYNC_PROMISE_UNSUPPORTED' });
-          }
-          return JSON.stringify({ ok: true, result: __r === undefined ? null : __r });
-        })()
-        """
-        let execResult = try executeAtomicJS(wrapped, windowIndex: windowIndex, tabIndex: tabIndex)
+        let wrapped = ChromeBridge.evalWrapperJS(js)
+        let execResult = try executeAtomicJS(wrapped, windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId, expectedUrlContains: expectedUrlContains)
         guard let data = execResult.payload.data(using: .utf8),
               var parsed = JSONCodec.parseObject(data) else {
-            return [
-                "ok": true,
-                "action": "eval",
-                "url": execResult.url,
-                "title": execResult.title,
-                "result": execResult.payload
-            ]
+            let preview = execResult.payload.isEmpty ? "<empty>" : String(execResult.payload.prefix(200))
+            throw CUError(.actionFailed, "cu_chrome eval failed or returned non-JSON payload: \(preview)")
         }
         if let errTag = parsed["error"] as? String {
             if errTag == "BLOCKED_SCHEME" {
@@ -712,6 +947,11 @@ public final class ChromeBridge {
             if errTag == "ASYNC_PROMISE_UNSUPPORTED" {
                 throw CUError(.invalidParams, "cu_chrome eval received an async Promise; only synchronous expressions are supported.")
             }
+            if errTag == "JS_EXCEPTION" {
+                let msg = parsed["message"] as? String ?? "JavaScript exception"
+                throw CUError(.actionFailed, "cu_chrome eval threw JS exception: \(msg)")
+            }
+            throw CUError(.actionFailed, "cu_chrome eval error: \(errTag)")
         }
         parsed["action"] = "eval"
         parsed["url"] = execResult.url
@@ -754,46 +994,81 @@ public final class ChromeBridge {
     /// Reads the JS payload from a local UTF-8 file so multi-megabyte `upload_file` payloads
     /// execute in one single background Apple Event without hitting macOS `ARG_MAX` limits.
     public static func atomicJSFileScript() -> String {
-        #"""
+        let badList = chromeSensitiveAppleScriptList()
+        return """
         on run argv
             set jsPath to item 1 of argv
             set wIdx to (item 2 of argv) as integer
             set tIdx to (item 3 of argv) as integer
+            set tId to (item 4 of argv) as integer
+            set expNeedle to item 5 of argv
             set jsCode to read (POSIX file jsPath) as «class utf8»
             tell application "Google Chrome"
                 if (count of windows) = 0 then error "NO_CHROME_WINDOW"
                 set targetWin to front window
-                if wIdx > 0 then
-                    if wIdx > (count of windows) then error "NO_CHROME_WINDOW"
-                    set targetWin to window wIdx
-                end if
                 set t to active tab of targetWin
-                if tIdx > 0 then
-                    if tIdx > (count of tabs of targetWin) then error "NO_CHROME_TAB"
-                    set t to tab tIdx of targetWin
+                if tId > 0 then
+                    set foundTab to false
+                    repeat with w in windows
+                        repeat with tItem in tabs of w
+                            if (id of tItem) = tId then
+                                set targetWin to w
+                                set t to tItem
+                                set foundTab to true
+                                exit repeat
+                            end if
+                        end repeat
+                        if foundTab then exit repeat
+                    end repeat
+                    if not foundTab then error "NO_CHROME_TAB"
+                else
+                    if wIdx > 0 then
+                        if wIdx > (count of windows) then error "NO_CHROME_WINDOW"
+                        set targetWin to window wIdx
+                    end if
+                    set t to active tab of targetWin
+                    if tIdx > 0 then
+                        if tIdx > (count of tabs of targetWin) then error "NO_CHROME_TAB"
+                        set t to tab tIdx of targetWin
+                    end if
                 end if
                 set u to URL of t
                 set ttl to title of t
                 set us to character id 31
+                if expNeedle is not "" then
+                    ignoring case
+                        if u does not contain expNeedle then
+                            return "EXPECTED_URL_MISMATCH" & us & ttl & us & u & us & expNeedle
+                        end if
+                    end ignoring
+                end if
                 ignoring case
                     set isHttp to (u starts with "http://") or (u starts with "https://")
                     if not isHttp then
                         return "PRECHECK_BLOCKED" & us & ttl & us & u & us & "NON_HTTP_SCHEME"
                     end if
-                    repeat with badPat in {"accounts.google", "passwords.google", "1password", "bitwarden", "lastpass", "dashlane", "captcha", "verify you are human", "challenge", "bank", "checkout", "payment"}
+                    repeat with badPat in \(badList)
                         if (u contains badPat) or (ttl contains badPat) then
                             return "PRECHECK_SENSITIVE" & us & ttl & us & u & us & badPat
                         end if
                     end repeat
                 end ignoring
                 set jsOut to execute t javascript jsCode
+                if jsOut is missing value then set jsOut to ""
                 return "OK" & us & ttl & us & u & us & jsOut
             end tell
         end run
-        """#
+        """
     }
 
-    private func executeAtomicJSFromFile(_ js: String, windowIndex: Int? = nil, tabIndex: Int? = nil, timeoutSec: Double = 15.0) throws -> (title: String, url: String, payload: String) {
+    private func executeAtomicJSFromFile(
+        _ js: String,
+        windowIndex: Int? = nil,
+        tabIndex: Int? = nil,
+        tabId: Int? = nil,
+        expectedUrlContains: String? = nil,
+        timeoutSec: Double = 15.0
+    ) throws -> (title: String, url: String, payload: String) {
         let tmpURL = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("agy-cu-upload-\(UUID().uuidString).js")
         guard let jsData = js.data(using: .utf8),
@@ -806,7 +1081,13 @@ public final class ChromeBridge {
 
         let wIdx = max(0, windowIndex ?? 0)
         let tIdx = max(0, tabIndex ?? 0)
-        let res = try runAppleScript(ChromeBridge.atomicJSFileScript(), args: [tmpURL.path, String(wIdx), String(tIdx)], timeoutSec: timeoutSec)
+        let tId = max(0, tabId ?? 0)
+        let expNeedle = expectedUrlContains?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let res = try runAppleScript(
+            ChromeBridge.atomicJSFileScript(),
+            args: [tmpURL.path, String(wIdx), String(tIdx), String(tId), expNeedle],
+            timeoutSec: timeoutSec
+        )
         if res.exitCode != 0 {
             throw mapAppleScriptError(res.stderr)
         }
@@ -821,6 +1102,9 @@ public final class ChromeBridge {
         let url = parts[2]
         let payload = parts[3]
 
+        if status == "EXPECTED_URL_MISMATCH" {
+            throw CUError(.outOfScope, "Resolved Chrome tab URL '\(url)' did not match expected_url_contains '\(payload)'.")
+        }
         if status == "PRECHECK_BLOCKED" {
             throw CUError(.deniedApp, "Blocked restricted Chrome tab scheme before file upload.")
         }
@@ -832,15 +1116,18 @@ public final class ChromeBridge {
     }
 
     /// Populate a local `<input type="file">` (or drag-and-drop dropzone via `dropSelector`) inside a Chrome tab
-    /// (including open Shadow DOM) directly via `DataTransfer` + `File` without opening `NSOpenPanel` or stealing window focus.
+    /// (including open Shadow DOM & same-origin iframes) directly via `DataTransfer` + `File` without opening `NSOpenPanel` or stealing window focus.
     public func uploadFile(
         path rawPath: String,
         selector: String? = nil,
         triggerSelector: String? = nil,
         dropSelector: String? = nil,
         windowIndex: Int? = nil,
-        tabIndex: Int? = nil
+        tabIndex: Int? = nil,
+        tabId: Int? = nil,
+        expectedUrlContains: String? = nil
     ) throws -> [String: Any] {
+        try ChromeBridge.validatePositiveIndices(windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId)
         let trimmedPath = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedPath.isEmpty else {
             throw CUError(.invalidParams, "cu_chrome(action:'upload_file') requires non-empty path.")
@@ -853,11 +1140,15 @@ public final class ChromeBridge {
         }
 
         var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: expandedURL.path, isDirectory: &isDir), !isDir.boolValue else {
+        guard FileManager.default.fileExists(atPath: resolvedURL.path, isDirectory: &isDir), !isDir.boolValue else {
             throw CUError(.invalidParams, "Upload file does not exist (or is a directory) at '\(expandedURL.path)'.")
         }
 
         let attrs = try FileManager.default.attributesOfItem(atPath: resolvedURL.path)
+        let fileType = attrs[.type] as? FileAttributeType
+        guard fileType == .typeRegular else {
+            throw CUError(.invalidParams, "Upload path '\(expandedURL.path)' is not a regular file (refusing special/device/FIFO node).")
+        }
         let fileSize = (attrs[.size] as? NSNumber)?.intValue ?? 0
         guard fileSize <= ChromeBridge.maxUploadBytes else {
             throw CUError(.invalidParams, "File '\(expandedURL.lastPathComponent)' (\(fileSize) bytes) exceeds max upload size of \(ChromeBridge.maxUploadBytes) bytes.")
@@ -874,136 +1165,170 @@ public final class ChromeBridge {
 
         let js = """
         (() => {
-          const href = (location.href || '').toLowerCase();
-          if (!href.startsWith('http://') && !href.startsWith('https://')) {
-            return JSON.stringify({ ok: false, error: 'BLOCKED_SCHEME' });
-          }
-          const collectRoots = (root, out = []) => {
-            if (!root) return out;
-            out.push(root);
-            const all = root.querySelectorAll ? root.querySelectorAll('*') : [];
-            for (const el of all) {
-              if (el.shadowRoot) collectRoots(el.shadowRoot, out);
+          try {
+            const href = (location.href || '').toLowerCase();
+            if (!href.startsWith('http://') && !href.startsWith('https://')) {
+              return JSON.stringify({ ok: false, error: 'BLOCKED_SCHEME' });
             }
-            return out;
-          };
-          const queryAllDeep = (sel) => {
-            if (!sel) return [];
-            const roots = collectRoots(document, []);
-            const res = [];
-            for (const r of roots) {
-              if (r.querySelectorAll) {
-                for (const el of r.querySelectorAll(sel)) res.push(el);
+            const collectRoots = (root, out = []) => {
+              if (!root || out.includes(root)) return out;
+              out.push(root);
+              const all = root.querySelectorAll ? root.querySelectorAll('*') : [];
+              for (const el of all) {
+                if (el.shadowRoot) collectRoots(el.shadowRoot, out);
+                if (el.tagName === 'IFRAME') {
+                  try { if (el.contentDocument) collectRoots(el.contentDocument, out); } catch (_) {}
+                }
+              }
+              return out;
+            };
+            const queryAllDeep = (sel) => {
+              if (!sel) return [];
+              const roots = collectRoots(document, []);
+              const res = [];
+              for (const r of roots) {
+                if (r.querySelectorAll) {
+                  for (const el of r.querySelectorAll(sel)) res.push(el);
+                }
+              }
+              return res;
+            };
+
+            const selector = \(ChromeBridge.jsStringLiteral(trimmedSelector));
+            const triggerSelector = \(ChromeBridge.jsStringLiteral(trimmedTrigger));
+            const dropSelector = \(ChromeBridge.jsStringLiteral(trimmedDrop));
+            const fileName = \(ChromeBridge.jsStringLiteral(fileName));
+            const mimeType = \(ChromeBridge.jsStringLiteral(mimeType));
+            const fileExt = \(ChromeBridge.jsStringLiteral(fileExt));
+            const b64 = \(ChromeBridge.jsStringLiteral(b64));
+
+            const bin = atob(b64);
+            const bytes = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+            const file = new File([bytes], fileName, { type: mimeType, lastModified: Date.now() });
+            const dt = new DataTransfer();
+            dt.items.add(file);
+
+            if (dropSelector) {
+              const dropTarget = queryAllDeep(dropSelector)[0] || null;
+              if (!dropTarget) {
+                return JSON.stringify({ ok: false, error: 'NO_DROP_TARGET', count: 0 });
+              }
+              for (const evType of ['dragenter', 'dragover', 'drop']) {
+                dropTarget.dispatchEvent(new DragEvent(evType, {
+                  bubbles: true,
+                  cancelable: true,
+                  composed: true,
+                  dataTransfer: dt
+                }));
+              }
+              return JSON.stringify({
+                ok: true,
+                file_name: fileName,
+                mime_type: mimeType,
+                byte_count: bytes.length,
+                files_count: 1,
+                input_accept: '',
+                used_trigger: false,
+                used_drop: true
+              });
+            }
+
+            let captured = (window.__agyCapturedFileInput && window.__agyCapturedFileInput.tagName === 'INPUT' && window.__agyCapturedFileInput.type === 'file')
+              ? window.__agyCapturedFileInput
+              : null;
+            let usedTrigger = false;
+
+            if (triggerSelector) {
+              const origClick = HTMLInputElement.prototype.click;
+              HTMLInputElement.prototype.click = function() {
+                if (this && this.type === 'file') {
+                  captured = this;
+                  window.__agyCapturedFileInput = this;
+                  return;
+                }
+                return origClick.apply(this, arguments);
+              };
+              try {
+                const trigEl = queryAllDeep(triggerSelector)[0];
+                if (trigEl) {
+                  usedTrigger = true;
+                  trigEl.click();
+                }
+              } finally {
+                HTMLInputElement.prototype.click = origClick;
               }
             }
-            return res;
-          };
 
-          const selector = \(ChromeBridge.jsStringLiteral(trimmedSelector));
-          const triggerSelector = \(ChromeBridge.jsStringLiteral(trimmedTrigger));
-          const dropSelector = \(ChromeBridge.jsStringLiteral(trimmedDrop));
-          const fileName = \(ChromeBridge.jsStringLiteral(fileName));
-          const mimeType = \(ChromeBridge.jsStringLiteral(mimeType));
-          const fileExt = \(ChromeBridge.jsStringLiteral(fileExt));
-          const b64 = \(ChromeBridge.jsStringLiteral(b64));
-
-          const bin = atob(b64);
-          const bytes = new Uint8Array(bin.length);
-          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-          const file = new File([bytes], fileName, { type: mimeType, lastModified: Date.now() });
-          const dt = new DataTransfer();
-          dt.items.add(file);
-
-          if (dropSelector) {
-            const dropTarget = queryAllDeep(dropSelector)[0] || null;
-            if (!dropTarget) {
-              return JSON.stringify({ ok: false, error: 'NO_DROP_TARGET', count: 0 });
+            const allInputs = queryAllDeep('input[type="file"]');
+            let target = captured;
+            if (!target && selector) {
+              target = queryAllDeep(selector).find(el => el.tagName === 'INPUT' && el.type === 'file') || null;
             }
-            for (const evType of ['dragenter', 'dragover', 'drop']) {
-              dropTarget.dispatchEvent(new DragEvent(evType, {
-                bubbles: true,
-                cancelable: true,
-                composed: true,
-                dataTransfer: dt
-              }));
+            if (!target && allInputs.length > 0) {
+              const mimePrefix = mimeType.includes('/') ? mimeType.split('/')[0] + '/*' : '';
+              target = allInputs.find(el => {
+                const acc = (el.accept || '').toLowerCase();
+                if (!acc) return false;
+                return acc.includes(mimeType.toLowerCase())
+                  || (mimePrefix && acc.includes(mimePrefix))
+                  || (fileExt && acc.includes('.' + fileExt));
+              }) || allInputs[0];
             }
+
+            if (!target) {
+              return JSON.stringify({ ok: false, error: 'NO_FILE_INPUT', count: 0, used_trigger: usedTrigger });
+            }
+
+            let tempParent = null;
+            if (!target.isConnected && document.body) {
+              target.style.display = 'none';
+              document.body.appendChild(target);
+              tempParent = document.body;
+            }
+            try {
+              const nativeFilesSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'files')?.set;
+              if (nativeFilesSetter) {
+                nativeFilesSetter.call(target, dt.files);
+              } else {
+                target.files = dt.files;
+              }
+              if (target._valueTracker && typeof target._valueTracker.setValue === 'function') {
+                target._valueTracker.setValue('');
+              }
+              target.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+              target.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+            } finally {
+              if (tempParent && target.parentNode === tempParent) {
+                tempParent.removeChild(target);
+              }
+            }
+            window.__agyCapturedFileInput = null;
+
             return JSON.stringify({
               ok: true,
               file_name: fileName,
               mime_type: mimeType,
               byte_count: bytes.length,
-              files_count: 1,
-              input_accept: '',
-              used_trigger: false,
-              used_drop: true
+              files_count: target.files ? target.files.length : 0,
+              input_accept: target.accept || '',
+              used_trigger: usedTrigger,
+              used_drop: false
             });
+          } catch (err) {
+            return JSON.stringify({ ok: false, error: 'JS_EXCEPTION', message: String(err && err.stack ? err.stack : err) });
           }
-
-          let captured = (window.__agyCapturedFileInput && window.__agyCapturedFileInput.isConnected && window.__agyCapturedFileInput.tagName === 'INPUT' && window.__agyCapturedFileInput.type === 'file')
-            ? window.__agyCapturedFileInput
-            : null;
-          let usedTrigger = false;
-
-          if (triggerSelector) {
-            const origClick = HTMLInputElement.prototype.click;
-            HTMLInputElement.prototype.click = function() {
-              if (this && this.type === 'file') {
-                captured = this;
-                window.__agyCapturedFileInput = this;
-                return;
-              }
-              return origClick.apply(this, arguments);
-            };
-            try {
-              const trigEl = queryAllDeep(triggerSelector)[0];
-              if (trigEl) {
-                usedTrigger = true;
-                trigEl.click();
-              }
-            } finally {
-              HTMLInputElement.prototype.click = origClick;
-            }
-          }
-
-          const allInputs = queryAllDeep('input[type="file"]');
-          let target = captured;
-          if (!target && selector) {
-            target = queryAllDeep(selector).find(el => el.tagName === 'INPUT' && el.type === 'file') || null;
-          }
-          if (!target && allInputs.length > 0) {
-            const mimePrefix = mimeType.includes('/') ? mimeType.split('/')[0] + '/*' : '';
-            target = allInputs.find(el => {
-              const acc = (el.accept || '').toLowerCase();
-              if (!acc) return false;
-              return acc.includes(mimeType.toLowerCase())
-                || (mimePrefix && acc.includes(mimePrefix))
-                || (fileExt && acc.includes('.' + fileExt));
-            }) || allInputs[0];
-          }
-
-          if (!target) {
-            return JSON.stringify({ ok: false, error: 'NO_FILE_INPUT', count: 0, used_trigger: usedTrigger });
-          }
-
-          target.files = dt.files;
-          target.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-          target.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
-          window.__agyCapturedFileInput = null;
-
-          return JSON.stringify({
-            ok: true,
-            file_name: fileName,
-            mime_type: mimeType,
-            byte_count: bytes.length,
-            files_count: target.files ? target.files.length : 0,
-            input_accept: target.accept || '',
-            used_trigger: usedTrigger,
-            used_drop: false
-          });
         })()
         """
 
-        let execResult = try executeAtomicJSFromFile(js, windowIndex: windowIndex, tabIndex: tabIndex, timeoutSec: 15.0)
+        let execResult = try executeAtomicJSFromFile(
+            js,
+            windowIndex: windowIndex,
+            tabIndex: tabIndex,
+            tabId: tabId,
+            expectedUrlContains: expectedUrlContains,
+            timeoutSec: 15.0
+        )
         guard let data = execResult.payload.data(using: .utf8),
               var parsed = JSONCodec.parseObject(data) else {
             throw CUError(.actionFailed, "Unexpected upload_file response from Chrome.")
@@ -1017,6 +1342,10 @@ public final class ChromeBridge {
             }
             if errTag == "NO_DROP_TARGET" {
                 throw CUError(.actionFailed, "No element matched drop_selector '\(trimmedDrop)' in target Chrome tab.")
+            }
+            if errTag == "JS_EXCEPTION" {
+                let msg = parsed["message"] as? String ?? "JavaScript exception"
+                throw CUError(.actionFailed, "Chrome upload_file threw JS exception: \(msg)")
             }
             throw CUError(.actionFailed, "Chrome upload_file failed: \(errTag)")
         }
@@ -1044,10 +1373,11 @@ public final class ChromeBridge {
         }
     }
 
-    /// Detects any open macOS `AXSheet` (e.g. NSOpenPanel) on Chrome in <20 ms so `cu_chrome` fails fast instead of blocking Apple Events.
+    /// Detects any open macOS `AXSheet` (e.g. NSOpenPanel) on Chrome with short AX timeout so `cu_chrome` fails fast instead of blocking Apple Events.
     public static func detectOpenModalSheet(chromePid: pid_t) -> String? {
         guard chromePid > 0 else { return nil }
         let appEl = AXUIElementCreateApplication(chromePid)
+        AXUIElementSetMessagingTimeout(appEl, 0.25)
         var winsObj: AnyObject?
         guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &winsObj) == .success,
               let windows = winsObj as? [AXUIElement] else {
@@ -1073,6 +1403,12 @@ public final class ChromeBridge {
         }
 
         for win in windows {
+            AXUIElementSetMessagingTimeout(win, 0.25)
+            var sheetsObj: AnyObject?
+            if AXUIElementCopyAttributeValue(win, "AXSheets" as CFString, &sheetsObj) == .success,
+               let sheets = sheetsObj as? [AXUIElement], let firstSheet = sheets.first {
+                return titleOf(firstSheet) ?? "open"
+            }
             var childrenObj: AnyObject?
             guard AXUIElementCopyAttributeValue(win, kAXChildrenAttribute as CFString, &childrenObj) == .success,
                   let children = childrenObj as? [AXUIElement] else {
@@ -1095,50 +1431,90 @@ public final class ChromeBridge {
     }
 
     public static func atomicJSScript() -> String {
-        #"""
+        let badList = chromeSensitiveAppleScriptList()
+        return """
         on run argv
             set jsCode to item 1 of argv
             set wIdx to (item 2 of argv) as integer
             set tIdx to (item 3 of argv) as integer
+            set tId to (item 4 of argv) as integer
+            set expNeedle to item 5 of argv
             tell application "Google Chrome"
                 if (count of windows) = 0 then error "NO_CHROME_WINDOW"
                 set targetWin to front window
-                if wIdx > 0 then
-                    if wIdx > (count of windows) then error "NO_CHROME_WINDOW"
-                    set targetWin to window wIdx
-                end if
                 set t to active tab of targetWin
-                if tIdx > 0 then
-                    if tIdx > (count of tabs of targetWin) then error "NO_CHROME_TAB"
-                    set t to tab tIdx of targetWin
+                if tId > 0 then
+                    set foundTab to false
+                    repeat with w in windows
+                        repeat with tItem in tabs of w
+                            if (id of tItem) = tId then
+                                set targetWin to w
+                                set t to tItem
+                                set foundTab to true
+                                exit repeat
+                            end if
+                        end repeat
+                        if foundTab then exit repeat
+                    end repeat
+                    if not foundTab then error "NO_CHROME_TAB"
+                else
+                    if wIdx > 0 then
+                        if wIdx > (count of windows) then error "NO_CHROME_WINDOW"
+                        set targetWin to window wIdx
+                    end if
+                    set t to active tab of targetWin
+                    if tIdx > 0 then
+                        if tIdx > (count of tabs of targetWin) then error "NO_CHROME_TAB"
+                        set t to tab tIdx of targetWin
+                    end if
                 end if
                 set u to URL of t
                 set ttl to title of t
                 set us to character id 31
+                if expNeedle is not "" then
+                    ignoring case
+                        if u does not contain expNeedle then
+                            return "EXPECTED_URL_MISMATCH" & us & ttl & us & u & us & expNeedle
+                        end if
+                    end ignoring
+                end if
                 ignoring case
                     set isHttp to (u starts with "http://") or (u starts with "https://")
                     if not isHttp then
                         return "PRECHECK_BLOCKED" & us & ttl & us & u & us & "NON_HTTP_SCHEME"
                     end if
-                    repeat with badPat in {"accounts.google", "passwords.google", "1password", "bitwarden", "lastpass", "dashlane", "captcha", "verify you are human", "challenge", "bank", "checkout", "payment"}
+                    repeat with badPat in \(badList)
                         if (u contains badPat) or (ttl contains badPat) then
                             return "PRECHECK_SENSITIVE" & us & ttl & us & u & us & badPat
                         end if
                     end repeat
                 end ignoring
                 set jsOut to execute t javascript jsCode
+                if jsOut is missing value then set jsOut to ""
                 return "OK" & us & ttl & us & u & us & jsOut
             end tell
         end run
-        """#
+        """
     }
 
     /// Atomically checks target tab scheme & safety INSIDE the same Apple Event that executes JS,
     /// closing any two-process TOCTOU window between inspect and execute.
-    private func executeAtomicJS(_ js: String, windowIndex: Int? = nil, tabIndex: Int? = nil) throws -> (title: String, url: String, payload: String) {
+    private func executeAtomicJS(
+        _ js: String,
+        windowIndex: Int? = nil,
+        tabIndex: Int? = nil,
+        tabId: Int? = nil,
+        expectedUrlContains: String? = nil
+    ) throws -> (title: String, url: String, payload: String) {
         let wIdx = max(0, windowIndex ?? 0)
         let tIdx = max(0, tabIndex ?? 0)
-        let res = try runAppleScript(ChromeBridge.atomicJSScript(), args: [js, String(wIdx), String(tIdx)], timeoutSec: 6.0)
+        let tId = max(0, tabId ?? 0)
+        let expNeedle = expectedUrlContains?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let res = try runAppleScript(
+            ChromeBridge.atomicJSScript(),
+            args: [js, String(wIdx), String(tIdx), String(tId), expNeedle],
+            timeoutSec: 6.0
+        )
         if res.exitCode != 0 {
             throw mapAppleScriptError(res.stderr)
         }
@@ -1153,6 +1529,9 @@ public final class ChromeBridge {
         let url = parts[2]
         let payload = parts[3]
 
+        if status == "EXPECTED_URL_MISMATCH" {
+            throw CUError(.outOfScope, "Resolved Chrome tab URL '\(url)' did not match expected_url_contains '\(payload)'.")
+        }
         if status == "PRECHECK_BLOCKED" {
             throw CUError(.deniedApp, "Blocked restricted Chrome tab scheme before JS execution.")
         }
@@ -1165,6 +1544,9 @@ public final class ChromeBridge {
 
     private func mapAppleScriptError(_ stderr: String) -> CUError {
         let lower = stderr.lowercased()
+        if lower.contains("expected_url_mismatch") {
+            return CUError(.outOfScope, "Resolved Chrome tab URL did not match expected_url_contains.")
+        }
         if lower.contains("turned off") || lower.contains("allow javascript from apple events") {
             return CUError(
                 .needsPermission,
@@ -1178,7 +1560,7 @@ public final class ChromeBridge {
             )
         }
         if lower.contains("no_chrome_tab") {
-            return CUError(.outOfScope, "Chrome tab_index is out of range for target window.")
+            return CUError(.outOfScope, "Chrome tab_index or tab_id did not match an open tab.")
         }
         if lower.contains("no_chrome_window") {
             return CUError(.outOfScope, "No open Google Chrome windows found.")
@@ -1194,6 +1576,7 @@ public final class ChromeBridge {
         config.timeoutIntervalForRequest = timeoutSec
         config.timeoutIntervalForResource = timeoutSec
         let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
 
         let sem = DispatchSemaphore(value: 0)
         var result: [[String: Any]]?
@@ -1232,6 +1615,7 @@ public final class ChromeBridge {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = timeoutSec
         let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
         let sem = DispatchSemaphore(value: 0)
         var ok = false
         session.dataTask(with: url) { _, response, _ in
@@ -1255,6 +1639,10 @@ public final class ChromeBridge {
         proc.standardInput = stdinPipe
         proc.standardOutput = stdoutPipe
         proc.standardError = stderrPipe
+        defer {
+            try? stdoutPipe.fileHandleForReading.close()
+            try? stderrPipe.fileHandleForReading.close()
+        }
 
         let doneSem = DispatchSemaphore(value: 0)
         proc.terminationHandler = { _ in doneSem.signal() }

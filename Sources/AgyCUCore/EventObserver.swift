@@ -86,7 +86,13 @@ private final class ObserverWorker: @unchecked Sendable {
             self.readySem.signal()
 
             if !cancelled {
-                CFRunLoopRun()
+                while true {
+                    self.condition.lock()
+                    let shouldStop = self.cancelRequested
+                    self.condition.unlock()
+                    if shouldStop { break }
+                    _ = CFRunLoopRunInMode(.defaultMode, 0.15, true)
+                }
             }
 
             CFRunLoopRemoveSource(rl, source, .defaultMode)

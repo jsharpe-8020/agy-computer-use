@@ -1,7 +1,9 @@
-import AgyCUCore
+@preconcurrency import AgyCUCore
 import AppKit
 import CoreGraphics
+import Darwin
 import Foundation
+import JavaScriptCore
 
 private var totalTests = 0
 private var failedTests = 0
@@ -406,7 +408,7 @@ private func runMCPProtocolTest() async {
 
     let initLine = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}"
     let initResp = await server.handleJSONLine(initLine) ?? ""
-    check(initResp.contains("\"protocolVersion\":\"2024-11-05\"") && initResp.contains("agy-cu") && initResp.contains("2.2.0"), "MCP initialize responds cleanly with v2.2.0")
+    check(initResp.contains("\"protocolVersion\":\"2024-11-05\"") && initResp.contains("agy-cu") && initResp.contains("2.3.0"), "MCP initialize responds cleanly with v2.3.0")
 
     let listLine = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}"
     let listResp = await server.handleJSONLine(listLine) ?? ""
@@ -419,7 +421,7 @@ private func runMCPProtocolTest() async {
         let scopeSchema = (tools.first(where: { ($0["name"] as? String) == "cu_scope" })?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]
         let chromeProps = ((tools.first(where: { ($0["name"] as? String) == "cu_chrome" })?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]) ?? [:]
         let chromeActionEnum = (chromeProps["action"] as? [String: Any])?["enum"] as? [String] ?? []
-        check(scopeSchema?["background"] != nil && chromeActionEnum.contains("extract_page") && chromeActionEnum.contains("new_tab") && chromeActionEnum.contains("upload_file") && chromeProps["drop_selector"] != nil, "MCP schemas include background coexist, extract_page, new_tab, upload_file, and drop_selector")
+        check(scopeSchema?["background"] != nil && chromeActionEnum.contains("extract_page") && chromeActionEnum.contains("new_tab") && chromeActionEnum.contains("upload_file") && chromeProps["drop_selector"] != nil && chromeProps["tab_id"] != nil && chromeProps["expected_url_contains"] != nil, "MCP schemas include background coexist, extract_page, new_tab, upload_file, drop_selector, tab_id, and expected_url_contains")
     } else {
         check(false, "MCP tools/list returns valid JSON tool array")
     }
@@ -690,6 +692,365 @@ private func runV22UploadAndLockTests() {
     l2.release()
 }
 
+private func runV23AuditFixTests() async {
+    let fm = FileManager.default
+    let tmpDir = NSTemporaryDirectory() + "agy-cu-v23-tests-\(UUID().uuidString)"
+    try? fm.createDirectory(atPath: tmpDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(atPath: tmpDir) }
+
+    // 1. ForegroundLock symlink rejection & FD_CLOEXEC / O_NOFOLLOW + CUSession enforcement
+    let realTarget = (tmpDir as NSString).appendingPathComponent("real.lock")
+    _ = fm.createFile(atPath: realTarget, contents: Data())
+    let symlinkLock = (tmpDir as NSString).appendingPathComponent("symlink.lock")
+    _ = Darwin.symlink(realTarget, symlinkLock)
+    let badSymlinkLock = ForegroundLock(path: symlinkLock)
+    var symlinkRejected = false
+    do {
+        _ = try badSymlinkLock.acquire()
+    } catch {
+        symlinkRejected = true
+    }
+    check(symlinkRejected && !badSymlinkLock.isHeld, "ForegroundLock rejects symlink lock path (O_NOFOLLOW)")
+
+    let symlinkDir = (tmpDir as NSString).appendingPathComponent("symlink-dir")
+    _ = Darwin.symlink(tmpDir, symlinkDir)
+    let nestedUnderSymlinkDir = (symlinkDir as NSString).appendingPathComponent("fg.lock")
+    var symlinkDirRejected = false
+    do {
+        _ = try ForegroundLock(path: nestedUnderSymlinkDir).acquire()
+    } catch {
+        symlinkDirRejected = true
+    }
+    check(symlinkDirRejected, "ForegroundLock rejects symlinked parent directory")
+
+    let sharedLockPath = (tmpDir as NSString).appendingPathComponent("shared-fg.lock")
+    let ownerLock = ForegroundLock(path: sharedLockPath)
+    let ownerAcquired = (try? ownerLock.acquire()) ?? false
+    let session2 = CUSession(foregroundLockPath: sharedLockPath, startEventTap: false)
+    let respAppsOpen = await session2.callTool(name: "cu_apps", args: ["action": "open", "bundle_id": "com.apple.TextEdit"])
+    let respChromeFg = await session2.callTool(name: "cu_chrome", args: ["action": "focus_tab", "window_index": 1, "tab_index": 1, "background": false])
+    var scopeLockedBlocked = true
+    if let allowedWin = session2.ax.listWindows(policy: session2.policy).first(where: { $0.allowed }) {
+        let respScopeFg = await session2.callTool(name: "cu_scope", args: ["window_id": Int(allowedWin.windowId), "background": false])
+        scopeLockedBlocked = respScopeFg.isError && ((respScopeFg.payload["error_code"] as? String) == "ACTION_FAILED")
+        // Verify background scope succeeds even while another owner holds ForegroundLock, while pixel click refuses to steal focus
+        let respScopeBg = await session2.callTool(name: "cu_scope", args: ["window_id": Int(allowedWin.windowId), "background": true])
+        let respClickBgPixel = await session2.callTool(name: "cu_click", args: ["image_id": "fake_img", "x": 10, "y": 10])
+        check(
+            !respScopeBg.isError && respClickBgPixel.isError && ((respClickBgPixel.payload["error_code"] as? String) == "INVALID_PARAMS"),
+            "CUSession permits cu_scope(background: true) while ForegroundLock is held, and blocks foreground pixel clicks"
+        )
+    }
+    let appsOpenErr = respAppsOpen.payload["error_code"] as? String
+    let fgChromeErr = respChromeFg.payload["error_code"] as? String
+    check(ownerAcquired && respAppsOpen.isError && appsOpenErr == "ACTION_FAILED" && scopeLockedBlocked, "CUSession blocks cu_apps(open) and cu_scope(background: false) when ForegroundLock is held by another owner")
+    check(respChromeFg.isError && fgChromeErr == "ACTION_FAILED", "CUSession enforces ForegroundLock on foreground cu_chrome(focus_tab, background: false)")
+    let respBadWinIdx = await session2.callTool(name: "cu_chrome", args: ["action": "dom_snapshot", "window_index": 0])
+    let respBadTabIdx = await session2.callTool(name: "cu_chrome", args: ["action": "dom_snapshot", "tab_index": 0])
+    let respBadTabId = await session2.callTool(name: "cu_chrome", args: ["action": "dom_snapshot", "tab_id": 0])
+    check((respBadWinIdx.payload["error_code"] as? String) == "INVALID_PARAMS" && (respBadTabIdx.payload["error_code"] as? String) == "INVALID_PARAMS" && (respBadTabId.payload["error_code"] as? String) == "INVALID_PARAMS", "cu_chrome rejects window_index=0, tab_index=0, and tab_id=0 with INVALID_PARAMS")
+    ownerLock.release()
+
+    // Verify background cu_chrome('tabs') does not fail due to ForegroundLock (uses zero focus/cursor)
+    let lockHoldForBgTest = ForegroundLock(path: sharedLockPath)
+    _ = try? lockHoldForBgTest.acquire()
+    let respTabsWhileLocked = await session2.callTool(name: "cu_chrome", args: ["action": "tabs"])
+    let tabsBlockedByLock = (respTabsWhileLocked.payload["message"] as? String ?? "").contains("foreground lock")
+    check(!tabsBlockedByLock, "Background cu_chrome(tabs) does not contend on ForegroundLock")
+    lockHoldForBgTest.release()
+
+    // 2. ChromeBridge validation & wrappers
+    check({
+        if case .failure(let e1) = ChromeBridge.validateTargetURL("http://127.0.0.1:9222/json/list"),
+           case .failure(let e2) = ChromeBridge.validateTargetURL("http://localhost:9222"),
+           case .failure(let e3) = ChromeBridge.validateTargetURL("http://[::1]:9222/json") {
+            return e1.code == .deniedApp && e2.code == .deniedApp && e3.code == .deniedApp
+        }
+        return false
+    }(), "ChromeBridge blocks 127.0.0.1:9222, localhost:9222, and [::1]:9222 CDP endpoints")
+
+    let bypassSnippets = [
+        "document ?. cookie",
+        "self['fetch']('https://evil.example')",
+        "new WebSocket('wss://evil.example')",
+        "const {cookie} = document; cookie",
+        "document.createElement('script')",
+        "({}).constructor.constructor('return 1')()",
+        "Object.getOwnPropertyDescriptor(Document.prototype, 'cookie')"
+    ]
+    let allBlocked = bypassSnippets.allSatisfy { snippet in
+        if case .failure(let err) = ChromeBridge.validateJavaScript(snippet) {
+            return err.code == .deniedApp
+        }
+        return false
+    }
+    check(allBlocked, "ChromeBridge.validateJavaScript blocks optional-chaining, self[], WebSocket, destructured cookie, createElement('script'), constructor, and prototype tricks")
+
+    let cb = ChromeBridge()
+    var dirRejected = false
+    do {
+        _ = try cb.uploadFile(path: tmpDir, selector: nil, triggerSelector: nil, dropSelector: nil)
+    } catch let err as CUError {
+        dirRejected = (err.code == .invalidParams)
+    } catch {}
+    let fifoPath = (tmpDir as NSString).appendingPathComponent("pipe.fifo")
+    _ = Darwin.mkfifo(fifoPath, 0o600)
+    var fifoRejected = false
+    do {
+        _ = try cb.uploadFile(path: fifoPath, selector: nil, triggerSelector: nil, dropSelector: nil)
+    } catch let err as CUError {
+        fifoRejected = (err.code == .invalidParams)
+    } catch {}
+    check(dirRejected && fifoRejected, "ChromeBridge.uploadFile rejects directories and FIFOs before touching Chrome")
+
+    let atomicScript = ChromeBridge.atomicJSScript()
+    let focusScript = ChromeBridge.focusTabScript(background: true)
+    check(atomicScript.contains("id of tItem") && focusScript.contains("id of tab k of w"), "ChromeBridge scripts support persistent AppleScript tab_id lookup")
+
+    if let ctx = JSContext() {
+        _ = ctx.evaluateScript("var location = { href: 'https://example.com/app' };")
+        let wrappedErrRaw = ctx.evaluateScript(ChromeBridge.evalWrapperJS("(() => { throw new Error('boom'); })()"))?.toString() ?? ""
+        check(wrappedErrRaw.contains("\"ok\":false") && wrappedErrRaw.contains("JS_EXCEPTION") && wrappedErrRaw.contains("boom"), "ChromeBridge.evalWrapperJS catches JS exceptions cleanly into JS_EXCEPTION payload")
+    } else {
+        check(false, "JSContext initialized for evalWrapperJS test")
+    }
+
+    // 3. SecurityPolicy precision & sensitive paths
+    check(SecurityPolicy.sensitiveWindowReason(title: "World Bank Annual Report", url: "https://www.worldbank.org") == nil, "SecurityPolicy allows worldbank.org (no false-positive 'bank' substring)")
+    check(SecurityPolicy.sensitiveWindowReason(title: "Env Dashboard", url: "https://dev.envision.io") == nil, "SecurityPolicy allows dev.envision.io (no false-positive '.env' substring)")
+    check(SecurityPolicy.sensitiveWindowReason(title: "README for .env.example", url: nil) == nil, "SecurityPolicy allows .env.example documentation")
+    check(SecurityPolicy.sensitiveWindowReason(title: "Please complete reCAPTCHA", url: nil) != nil, "SecurityPolicy blocks reCAPTCHA security challenges")
+    check(SecurityPolicy.sensitiveWindowReason(title: "Order", url: "https://shop.example.com/checkout") != nil, "SecurityPolicy blocks /checkout URLs")
+    check(SecurityPolicy.sensitiveWindowReason(title: "editing .env", url: nil) != nil, "SecurityPolicy blocks editing .env files")
+    check(SecurityPolicy.sensitiveWindowReason(title: "~/.config/agy-cu/policy.json", url: nil) != nil, "SecurityPolicy blocks agy-cu/policy.json windows")
+    check(
+        SecurityPolicy.isSensitiveFilePath("~/.netrc") != nil &&
+        SecurityPolicy.isSensitiveFilePath("~/.kube/config") != nil &&
+        SecurityPolicy.isSensitiveFilePath("~/.config/agy-cu/policy.json") != nil &&
+        SecurityPolicy.isSensitiveFilePath("~/.docker/config.json") != nil &&
+        SecurityPolicy.isSensitiveFilePath("/Users/test/Library/Cookies/Cookies.binarycookies") != nil,
+        "SecurityPolicy.isSensitiveFilePath blocks .netrc, .kube/config, policy.json, .docker/config.json, and Cookies.binarycookies"
+    )
+
+    // 4. InputEngine UTF-16 chunking & ClipboardGuard modification safety
+    let emojiSample = "a😀b😀c"
+    let units = Array(emojiSample.utf16)
+    let chunks = InputEngine.utf16Chunks(for: units, maxUnits: 3)
+    let noSplitSurrogates = chunks.allSatisfy { slice in
+        guard let first = slice.first, let last = slice.last else { return true }
+        return !UTF16.isTrailSurrogate(first) && !UTF16.isLeadSurrogate(last)
+    }
+    let reconstructed = chunks.flatMap { $0 }.withUnsafeBufferPointer { buf in
+        String(utf16CodeUnits: buf.baseAddress!, count: buf.count)
+    }
+    check(noSplitSurrogates && reconstructed == emojiSample, "InputEngine.utf16Chunks never splits UTF-16 surrogate pairs across chunks")
+
+    let testPb = NSPasteboard(name: NSPasteboard.Name("agy-cu-test-\(UUID().uuidString)"))
+    testPb.clearContents()
+    testPb.setString("initial-secret-holder", forType: .string)
+    _ = ClipboardGuard.withTemporaryText("injected-text", pasteboard: testPb) {
+        testPb.clearContents()
+        testPb.setString("user-copied-newer-text", forType: .string)
+        return true
+    }
+    check(testPb.string(forType: .string) == "user-copied-newer-text", "ClipboardGuard skips restoring stale clipboard content when pasteboard was modified during execution")
+
+    // 5. CaptureEngine.encodeImage termination on high-entropy image
+    let w = 1800, h = 1200
+    var bytes = [UInt8](repeating: 0, count: w * h * 4)
+    for i in stride(from: 0, to: bytes.count, by: 4) {
+        bytes[i] = UInt8.random(in: 0...255)
+        bytes[i + 1] = UInt8.random(in: 0...255)
+        bytes[i + 2] = UInt8.random(in: 0...255)
+        bytes[i + 3] = 255
+    }
+    if let provider = CGDataProvider(data: Data(bytes) as CFData),
+       let noiseImg = CGImage(
+           width: w,
+           height: h,
+           bitsPerComponent: 8,
+           bitsPerPixel: 32,
+           bytesPerRow: w * 4,
+           space: CGColorSpaceCreateDeviceRGB(),
+           bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+           provider: provider,
+           decode: nil,
+           shouldInterpolate: false,
+           intent: .defaultIntent
+       ) {
+        let ce = CaptureEngine()
+        let encoded = try? ce.encodeImage(noiseImg, asPNG: false, quality: 0.78)
+        check((encoded?.0.count ?? 0) > 1000 && encoded?.1 == "image/jpeg", "CaptureEngine.encodeImage terminates cleanly on high-entropy image and returns valid JPEG data")
+    } else {
+        check(false, "Created high-entropy CGImage for encodeImage test")
+    }
+
+    // 6. EventTapWatchdog reentrant depth, start/stop loop, occlusion-aware coexist, updateScopedFrame
+    let wd = EventTapWatchdog()
+    wd.beginExecutionWindow()
+    wd.beginExecutionWindow()
+    let execDuringNested = wd.isExecuting
+    wd.endExecutionWindow()
+    let execAfterOne = wd.isExecuting
+    wd.endExecutionWindow()
+    let execAfterBoth = wd.isExecuting
+    check(execDuringNested && execAfterOne && !execAfterBoth, "EventTapWatchdog executionDepth keeps isExecuting balanced across nested execution windows")
+
+    for _ in 0..<5 {
+        _ = wd.startTap()
+        wd.stopTap()
+    }
+    check(true, "EventTapWatchdog rapid startTap/stopTap loop exits without deadlock or CFRunLoop race")
+
+    let frame1 = CoordinateSpace.globalRect(x: 100, y: 100, width: 300, height: 300)
+    wd.arm(coexist: true, scopedWindowId: 100, scopedPid: 999, scopedFrame: frame1)
+    wd.beginExecutionWindow()
+    wd.injectSyntheticTestCallback(
+        isTagged: false,
+        isEscapeKeyDown: false,
+        isMouseClick: true,
+        mouseGlobal: CoordinateSpace.globalPoint(x: 200, y: 200),
+        frontmostPidOverride: 111,
+        topmostWindowIdOverride: 200
+    )
+    var occludedNoTakeover = false
+    do {
+        try wd.checkForUserTakeover(currentMouseGlobal: CoordinateSpace.globalPoint(x: 200, y: 200))
+        occludedNoTakeover = true
+    } catch {}
+    wd.injectSyntheticTestCallback(
+        isTagged: false,
+        isEscapeKeyDown: false,
+        isMouseClick: true,
+        mouseGlobal: CoordinateSpace.globalPoint(x: 200, y: 200),
+        frontmostPidOverride: 111,
+        topmostWindowIdOverride: 100
+    )
+    var unoccludedTookOver = false
+    do {
+        try wd.checkForUserTakeover(currentMouseGlobal: CoordinateSpace.globalPoint(x: 200, y: 200))
+    } catch let err as CUError {
+        unoccludedTookOver = (err.code == .userTookOver)
+    } catch {}
+    wd.endExecutionWindow()
+    check(occludedNoTakeover && unoccludedTookOver, "EventTapWatchdog coexistMode ignores clicks inside occluded scoped area and aborts when scoped window is topmost")
+
+    let movedFrame = CoordinateSpace.globalRect(x: 900, y: 900, width: 200, height: 200)
+    wd.arm(coexist: true, scopedWindowId: 100, scopedPid: 999, scopedFrame: frame1)
+    wd.beginExecutionWindow()
+    wd.updateScopedFrame(movedFrame)
+    wd.injectSyntheticTestCallback(
+        isTagged: false,
+        isEscapeKeyDown: false,
+        isMouseClick: true,
+        mouseGlobal: CoordinateSpace.globalPoint(x: 950, y: 950),
+        frontmostPidOverride: 111,
+        topmostWindowIdOverride: 100
+    )
+    var updatedFrameTookOver = false
+    do {
+        try wd.checkForUserTakeover(currentMouseGlobal: CoordinateSpace.globalPoint(x: 950, y: 950))
+    } catch let err as CUError {
+        updatedFrameTookOver = (err.code == .userTookOver)
+    } catch {}
+    wd.endExecutionWindow()
+    check(updatedFrameTookOver, "EventTapWatchdog.updateScopedFrame updates coexist hit-testing bounds")
+    wd.reset()
+
+    // 7. AXEngine untruncated search, ref identity across shift, and AXSnapshot.isFiltered
+    let longVal = String(repeating: "A", count: 60) + "UNTRUNCATED_TARGET_MARKER"
+    let n1 = AXNodeInfo(
+        ref: "e2",
+        fingerprint: "fp_save_btn",
+        pathTag: "0/1/2",
+        role: "AXTextField",
+        subrole: nil,
+        title: "Editor",
+        descriptionText: "",
+        valueText: longVal,
+        enabled: true,
+        focused: false,
+        isSecret: false,
+        frame: CoordinateSpace.globalRect(x: 10, y: 10, width: 100, height: 30),
+        actions: []
+    )
+    let snapBefore = AXSnapshot(
+        epoch: 1,
+        windowId: 1,
+        pid: 1,
+        windowFrame: CoordinateSpace.globalRect(x: 0, y: 0, width: 500, height: 400),
+        windowTitle: "Doc",
+        urlHint: nil,
+        nodes: [n1],
+        elementsByRef: [:],
+        focusRef: nil,
+        secretRects: [],
+        secretCount: 0,
+        truncated: false,
+        visitedCount: 1,
+        webRootFound: false,
+        isFiltered: true
+    )
+    let n1Shifted = AXNodeInfo(
+        ref: "e5",
+        fingerprint: "fp_save_btn",
+        pathTag: "0/1/2",
+        role: "AXTextField",
+        subrole: nil,
+        title: "Editor",
+        descriptionText: "",
+        valueText: longVal,
+        enabled: true,
+        focused: false,
+        isSecret: false,
+        frame: CoordinateSpace.globalRect(x: 10, y: 10, width: 100, height: 30),
+        actions: []
+    )
+    let snapAfter = AXSnapshot(
+        epoch: 2,
+        windowId: 1,
+        pid: 1,
+        windowFrame: CoordinateSpace.globalRect(x: 0, y: 0, width: 500, height: 400),
+        windowTitle: "Doc",
+        urlHint: nil,
+        nodes: [n1Shifted],
+        elementsByRef: [:],
+        focusRef: nil,
+        secretRects: [],
+        secretCount: 0,
+        truncated: false,
+        visitedCount: 1
+    )
+    let boundId = AXEngine.resolveRefIdentity("e2", in: snapBefore)
+    check(AXEngine.snapshotContainsText("UNTRUNCATED_TARGET_MARKER", in: snapBefore) && snapBefore.isFiltered && !snapAfter.isFiltered, "AXEngine.snapshotContainsText searches beyond 48 chars and AXSnapshot tracks isFiltered")
+    check(AXEngine.snapshotContainsIdentity(boundId, refFallback: "e2", in: snapAfter), "AXEngine.snapshotContainsIdentity tracks ref across ref renumbering (e2 -> e5)")
+
+    // 8. AuditLogger concurrent writes + plugin.json v2.3.0
+    let auditPath = (tmpDir as NSString).appendingPathComponent("audit/test-audit.jsonl")
+    let logger = AuditLogger(logPath: auditPath)
+    DispatchQueue.concurrentPerform(iterations: 16) { idx in
+        logger.record(tool: "cu_test", windowId: 1, bundleId: "com.example.test", ok: true, targetSummary: "item_\(idx)")
+    }
+    let auditLines = ((try? String(contentsOfFile: auditPath, encoding: .utf8)) ?? "")
+        .split(separator: "\n")
+        .filter { !$0.isEmpty }
+    let allValidJsonl = auditLines.count == 16 && auditLines.allSatisfy {
+        guard let d = String($0).data(using: .utf8) else { return false }
+        return JSONCodec.parseObject(d) != nil
+    }
+    let perms = (try? fm.attributesOfItem(atPath: auditPath)[.posixPermissions] as? NSNumber)?.intValue
+    let modeOk = (perms == 0o600)
+    check(allValidJsonl && modeOk, "AuditLogger safely writes 16 concurrent JSONL records with 0o600 permissions")
+
+    let cwdPlugin = URL(fileURLWithPath: fm.currentDirectoryPath).appendingPathComponent("plugin/plugin.json")
+    let pluginVer: String? = {
+        guard let data = try? Data(contentsOf: cwdPlugin),
+              let obj = JSONCodec.parseObject(data) else { return nil }
+        return obj["version"] as? String
+    }()
+    check(pluginVer == "2.3.0", "plugin/plugin.json declares version 2.3.0")
+}
+
 @main
 struct AgyCUTestsRunner {
     static func main() async {
@@ -705,6 +1066,7 @@ struct AgyCUTestsRunner {
             runChromeBridgeTests()
             runCoexistTests()
             runV22UploadAndLockTests()
+            await runV23AuditFixTests()
         } catch {
             failedTests += 1
             print("UNEXPECTED ERROR: \(error)")

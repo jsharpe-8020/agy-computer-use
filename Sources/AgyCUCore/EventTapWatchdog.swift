@@ -90,7 +90,13 @@ private final class TapWorker: @unchecked Sendable {
             self.readySem.signal()
 
             if !cancelled {
-                CFRunLoopRun()
+                while true {
+                    self.lock.lock()
+                    let shouldStop = self.cancelRequested
+                    self.lock.unlock()
+                    if shouldStop { break }
+                    _ = CFRunLoopRunInMode(.defaultMode, 0.15, true)
+                }
             }
 
             CGEvent.tapEnable(tap: machPort, enable: false)
@@ -161,9 +167,11 @@ public final class EventTapWatchdog: @unchecked Sendable {
     private let lock = NSLock()
     private var armed = false
     private var coexistMode = false
+    private var scopedWindowId: CGWindowID?
     private var scopedWindowFrame: GlobalRect?
     private var scopedWindowPid: pid_t?
-    private var executing = false
+    private var cachedFrontmostPid: pid_t = -1
+    private var executionDepth: Int = 0
     private var userTookOver = false
     private var hardKilled = false
     private var abortReason: String?
@@ -174,6 +182,10 @@ public final class EventTapWatchdog: @unchecked Sendable {
 
     private var generation: UInt64 = 0
     private var worker: TapWorker?
+    private var workspaceObserver: NSObjectProtocol?
+
+    /// Optional hook returning the topmost layer-0 CGWindowID at a global point (used to ignore occluded clicks in coexist mode).
+    public var topmostWindowAtPointProvider: ((GlobalPoint) -> CGWindowID?)?
 
     public var tapActive: Bool {
         lock.lock()
@@ -182,16 +194,40 @@ public final class EventTapWatchdog: @unchecked Sendable {
         return w?.isActive ?? false
     }
 
+    public var isExecuting: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return executionDepth > 0
+    }
+
     public init() {
         var rnd: UInt64 = 0
         repeat {
             rnd = UInt64.random(in: 1...UInt64.max)
         } while rnd == 0
         self.sessionSyntheticTag = Int64(bitPattern: rnd)
+        self.cachedFrontmostPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+        self.workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            self?.updateFrontmostPid(app.processIdentifier)
+        }
     }
 
     deinit {
+        if let obs = workspaceObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
         stopTap()
+    }
+
+    public func updateFrontmostPid(_ pid: pid_t) {
+        lock.lock()
+        cachedFrontmostPid = pid
+        lock.unlock()
     }
 
     /// Start the background listen-only CGEventTap thread (degrades cleanly to HID idle polling if unavailable).
@@ -233,13 +269,21 @@ public final class EventTapWatchdog: @unchecked Sendable {
         old?.stop()
     }
 
-    public func arm(coexist: Bool = false, scopedPid: pid_t? = nil, scopedFrame: GlobalRect? = nil) {
+    public func arm(
+        coexist: Bool = false,
+        scopedWindowId: CGWindowID? = nil,
+        scopedPid: pid_t? = nil,
+        scopedFrame: GlobalRect? = nil
+    ) {
+        let curFront = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
         lock.lock()
         armed = true
         coexistMode = coexist
+        self.scopedWindowId = scopedWindowId
         scopedWindowPid = scopedPid
         scopedWindowFrame = scopedFrame
-        executing = false
+        cachedFrontmostPid = curFront
+        executionDepth = 0
         userTookOver = false
         hardKilled = false
         abortReason = nil
@@ -260,9 +304,10 @@ public final class EventTapWatchdog: @unchecked Sendable {
         lock.lock()
         armed = false
         coexistMode = false
+        scopedWindowId = nil
         scopedWindowPid = nil
         scopedWindowFrame = nil
-        executing = false
+        executionDepth = 0
         userTookOver = false
         hardKilled = false
         abortReason = nil
@@ -285,15 +330,19 @@ public final class EventTapWatchdog: @unchecked Sendable {
     public func beginExecutionWindow() {
         let cur = EventTapWatchdog.liveCursorGlobal()
         lock.lock()
-        executing = true
-        expectedCursorGlobal = cur
+        executionDepth += 1
+        if expectedCursorGlobal == nil {
+            expectedCursorGlobal = cur
+        }
         lock.unlock()
     }
 
     public func endExecutionWindow() {
         lock.lock()
-        executing = false
-        expectedCursorGlobal = nil
+        executionDepth = max(0, executionDepth - 1)
+        if executionDepth == 0 {
+            expectedCursorGlobal = nil
+        }
         lock.unlock()
     }
 
@@ -327,7 +376,8 @@ public final class EventTapWatchdog: @unchecked Sendable {
         isScrollOrDrag: Bool = false,
         isKeyDown: Bool = false,
         mouseGlobal: GlobalPoint? = nil,
-        frontmostPidOverride: pid_t? = nil
+        frontmostPidOverride: pid_t? = nil,
+        topmostWindowIdOverride: CGWindowID? = nil
     ) {
         let now = ContinuousClock.now
         processIncomingEvent(
@@ -338,6 +388,7 @@ public final class EventTapWatchdog: @unchecked Sendable {
             isMouseMoved: mouseGlobal != nil && !isMouseClick && !isEscapeKeyDown && !isScrollOrDrag && !isKeyDown,
             locationGlobal: mouseGlobal,
             frontmostPidOverride: frontmostPidOverride,
+            topmostWindowIdOverride: topmostWindowIdOverride,
             now: now
         )
     }
@@ -378,6 +429,26 @@ public final class EventTapWatchdog: @unchecked Sendable {
         )
     }
 
+    private static func defaultTopmostWindowAtPoint(_ pt: GlobalPoint) -> CGWindowID? {
+        let opts: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        guard let list = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        let cgPt = pt.cgPoint
+        for entry in list {
+            let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            guard layer == 0 else { continue }
+            guard let boundsDict = entry[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+                  rect.contains(cgPt),
+                  let wid = (entry[kCGWindowNumber as String] as? NSNumber)?.uint32Value else {
+                continue
+            }
+            return CGWindowID(wid)
+        }
+        return nil
+    }
+
     private func processIncomingEvent(
         isTagged: Bool,
         isEscapeKeyDown: Bool,
@@ -386,9 +457,38 @@ public final class EventTapWatchdog: @unchecked Sendable {
         isMouseMoved: Bool,
         locationGlobal: GlobalPoint?,
         frontmostPidOverride: pid_t?,
+        topmostWindowIdOverride: CGWindowID? = nil,
         now: ContinuousClock.Instant
     ) {
         guard !isTagged else { return }
+
+        lock.lock()
+        let isArmed = armed
+        let isCoexist = coexistMode
+        let depth = executionDepth
+        let sWinId = scopedWindowId
+        let sFrame = scopedWindowFrame
+        let sPid = scopedWindowPid
+        let cachedFront = cachedFrontmostPid
+        let customTopProvider = topmostWindowAtPointProvider
+        lock.unlock()
+
+        guard isArmed else { return }
+
+        // Resolve occlusion OUTSIDE self.lock only if a coexist pointer event hits inside scopedWindowFrame.
+        var pointerHitsUnoccludedScopedWindow = false
+        if isCoexist && !isEscapeKeyDown && depth > 0 && isPointerAction,
+           let loc = locationGlobal, let frame = sFrame,
+           loc.x >= frame.x && loc.x <= frame.maxX && loc.y >= frame.y && loc.y <= frame.maxY {
+            if let sWinId {
+                let topWid = topmostWindowIdOverride
+                    ?? customTopProvider?(loc)
+                    ?? EventTapWatchdog.defaultTopmostWindowAtPoint(loc)
+                pointerHitsUnoccludedScopedWindow = (topWid == nil || topWid == sWinId)
+            } else {
+                pointerHitsUnoccludedScopedWindow = true
+            }
+        }
 
         lock.lock()
         defer { lock.unlock() }
@@ -411,21 +511,20 @@ public final class EventTapWatchdog: @unchecked Sendable {
         }
 
         // During active execution, enforce human-takeover invariants.
-        guard executing else { return }
+        guard executionDepth > 0 else { return }
 
         if coexistMode {
-            // Coexistence mode: human is free to type and click in OTHER windows!
-            // Abort only if human clicks/scrolls inside the scoped window or types while scoped PID is active.
-            if isPointerAction, let loc = locationGlobal, let frame = scopedWindowFrame {
-                if loc.x >= frame.x && loc.x <= frame.maxX && loc.y >= frame.y && loc.y <= frame.maxY {
+            // Coexistence mode: human is free to type and click in OTHER windows (including foreground windows overlapping the scoped frame).
+            if isPointerAction {
+                if pointerHitsUnoccludedScopedWindow {
                     userTookOver = true
                     if abortDetectedAt == nil { abortDetectedAt = now }
                     abortReason = "Human clicked or scrolled inside scoped background window."
                 }
                 return
             }
-            if isKeyboardAction, let sPid = scopedWindowPid {
-                let activePid = frontmostPidOverride ?? AXEngine.liveFrontmostApp()?.processIdentifier ?? -1
+            if isKeyboardAction, let sPid {
+                let activePid = frontmostPidOverride ?? cachedFront
                 if activePid == sPid {
                     userTookOver = true
                     if abortDetectedAt == nil { abortDetectedAt = now }

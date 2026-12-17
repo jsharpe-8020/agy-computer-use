@@ -10,7 +10,10 @@ private func posixFlock(_ fd: Int32, _ operation: Int32) -> Int32
 /// Cross-process non-blocking file lock preventing multiple concurrent `agy-cu` instances
 /// from stealing foreground window focus or wrestling over the physical mouse/keyboard.
 public final class ForegroundLock {
-    public static let defaultLockPath = "/tmp/agy-cu-foreground.lock"
+    public static var defaultLockPath: String {
+        let dir = (NSHomeDirectory() as NSString).appendingPathComponent(".cache/agy-cu")
+        return (dir as NSString).appendingPathComponent("foreground.lock")
+    }
 
     public let path: String
     private var fd: Int32 = -1
@@ -37,9 +40,30 @@ public final class ForegroundLock {
         if fd >= 0 {
             return true
         }
-        let openFd = Darwin.open(path, O_CREAT | O_RDWR, 0o600)
+        let parentDir = (path as NSString).deletingLastPathComponent
+        if !parentDir.isEmpty {
+            var parentStat = stat()
+            if Darwin.lstat(parentDir, &parentStat) == 0 && (parentStat.st_mode & S_IFMT) == S_IFLNK {
+                throw CUError(.actionFailed, "Refusing symlinked lock directory '\(parentDir)'.")
+            }
+            try? FileManager.default.createDirectory(
+                atPath: parentDir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            _ = Darwin.chmod(parentDir, 0o700)
+        }
+        let openFd = Darwin.open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard openFd >= 0 else {
-            throw CUError(.actionFailed, "Failed to open foreground lock '\(path)' (errno=\(errno)).")
+            let err = errno
+            throw CUError(.actionFailed, "Failed to open foreground lock '\(path)' (errno=\(err)).")
+        }
+        var st = stat()
+        guard Darwin.fstat(openFd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_uid == Darwin.getuid() else {
+            Darwin.close(openFd)
+            throw CUError(.actionFailed, "Foreground lock '\(path)' failed regular-file/ownership verification.")
         }
         if posixFlock(openFd, LOCK_EX | LOCK_NB) != 0 {
             let lockErr = errno
@@ -88,7 +112,7 @@ public final class CUSession {
     public let planCache: PlanCache
     private let runner: ActionRunner
     private let chromeBridge = ChromeBridge()
-    private let foregroundLock = ForegroundLock()
+    private let foregroundLock: ForegroundLock
 
     private var scopedWindowId: CGWindowID?
     private var scopedPid: pid_t?
@@ -104,7 +128,8 @@ public final class CUSession {
     private var sessionCapturePaths: [String] = []
     private var watchdogTripped: Bool = false
     private var sessionReleasedByHardKill: Bool = false
-    private var enhancedUIPid: pid_t?
+    private var enhancedUIPids: Set<pid_t> = []
+    private var manualAccessibilityAlreadyEnabledPids: Set<pid_t> = []
 
     public init(
         policy: SecurityPolicy = SecurityPolicy(),
@@ -114,6 +139,7 @@ public final class CUSession {
         audit: AuditLogger = AuditLogger(),
         eventObserver: EventObserver = EventObserver(),
         planCache: PlanCache = PlanCache(filePath: PlanCache.defaultCachePath),
+        foregroundLockPath: String = ForegroundLock.defaultLockPath,
         startEventTap: Bool = true
     ) {
         self.policy = policy
@@ -123,6 +149,7 @@ public final class CUSession {
         self.audit = audit
         self.eventObserver = eventObserver
         self.planCache = planCache
+        self.foregroundLock = ForegroundLock(path: foregroundLockPath)
         self.runner = ActionRunner(
             ax: ax,
             input: input,
@@ -137,7 +164,13 @@ public final class CUSession {
     }
 
     deinit {
-        foregroundLock.release()
+        shutdownCleanup()
+    }
+
+    /// Deterministically releases locks, restores AXEnhancedUserInterface, deletes captures, and stops background threads.
+    public func shutdownCleanup() {
+        StoragePaths.deleteFiles(sessionCapturePaths)
+        clearScope()
         eventObserver.stop()
         input.watchdog.stopTap()
     }
@@ -298,7 +331,10 @@ public final class CUSession {
             var appURL: URL?
             if let bid = bundleId, !bid.isEmpty {
                 appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid)
-            } else if let name = appName, !name.isEmpty {
+            } else if let name = appName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+                if name.contains("/") || name.contains("..") || name.contains("\0") {
+                    throw CUError(.invalidParams, "Invalid app_name '\(name)': path separators and traversal segments are forbidden.")
+                }
                 let candidates = [
                     "/System/Applications/\(name).app",
                     "/System/Applications/Utilities/\(name).app",
@@ -331,6 +367,7 @@ public final class CUSession {
                 throw err
             }
 
+            try foregroundLock.acquire()
             let cfg = NSWorkspace.OpenConfiguration()
             cfg.activates = true
             let launched = try await NSWorkspace.shared.openApplication(at: resolvedURL, configuration: cfg)
@@ -373,9 +410,11 @@ public final class CUSession {
         let resolved = try ax.resolveWindow(windowId: wid, bundleId: bid, policy: policy)
         let desc = resolved.descriptor
 
-        if focus {
+        if focus || !background {
             try foregroundLock.acquire()
-            input.focusAppAndWindow(pid: desc.pid, axWindow: resolved.axWindow)
+            if focus {
+                input.focusAppAndWindow(pid: desc.pid, axWindow: resolved.axWindow)
+            }
         } else {
             foregroundLock.release()
         }
@@ -391,26 +430,26 @@ public final class CUSession {
         sessionReleasedByHardKill = false
         input.watchdog.arm(
             coexist: background,
+            scopedWindowId: desc.windowId,
             scopedPid: desc.pid,
             scopedFrame: desc.frame
         )
 
         _ = eventObserver.start(pid: desc.pid, axWindow: resolved.axWindow) { [weak self] in
-            // Bump epoch on live window move/resize so stale pixel images reject immediately (D3)
-            _ = self?.bumpEpoch()
+            guard let self else { return }
+            _ = self.bumpEpoch()
+            if let wid = self.scopedWindowId, let pid = self.scopedPid, let axWin = self.scopedAXWindow {
+                let updated = self.ax.copyFrame(axWin)
+                self.input.watchdog.updateScopedFrame(updated)
+                _ = wid; _ = pid
+            }
         }
 
         let isBrowser = AXEngine.isBrowserOrElectron(desc.bundleId)
         var webHydrated = false
         if isBrowser {
-            let appEl = AXUIElementCreateApplication(desc.pid)
-            var alreadyEnabledRef: CFTypeRef?
-            let hadEnhanced = (AXUIElementCopyAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, &alreadyEnabledRef) == .success)
-                && ((alreadyEnabledRef as? Bool) == true)
+            trackAndEnableEnhancedUI(pid: desc.pid)
             webHydrated = ax.hydrateWebArea(pid: desc.pid, axWindow: resolved.axWindow, timeoutMs: 350)
-            if !hadEnhanced {
-                enhancedUIPid = desc.pid
-            }
         }
 
         let refreshed = (try? ax.refreshWindowDescriptor(windowId: desc.windowId, pid: desc.pid, axWindow: resolved.axWindow, policy: policy)) ?? desc
@@ -451,7 +490,7 @@ public final class CUSession {
         if let widNum = (args["window_id"] as? NSNumber)?.uint32Value {
             let wid = CGWindowID(widNum)
             if scopedWindowId != wid {
-                _ = try handleScope(["window_id": widNum, "focus": false])
+                _ = try handleScope(["window_id": widNum, "focus": false, "background": true])
             }
         }
         let scope = try requireActiveScope()
@@ -469,6 +508,9 @@ public final class CUSession {
         let enableEnhancedUI = (args["enable_enhanced_ui"] as? Bool) ?? false
         let webOnly = (args["web_only"] as? Bool) ?? false
 
+        if (enableEnhancedUI || webOnly) && AXEngine.isBrowserOrElectron(scope.descriptor.bundleId) {
+            trackAndEnableEnhancedUI(pid: scope.descriptor.pid)
+        }
         if webOnly && AXEngine.isBrowserOrElectron(scope.descriptor.bundleId) {
             _ = ax.hydrateWebArea(pid: scope.descriptor.pid, axWindow: scope.axWindow, timeoutMs: 350)
         }
@@ -647,6 +689,7 @@ public final class CUSession {
                 method = "ax_press"
                 input.watchdog.markSyntheticEvent()
             } else {
+                try requireForegroundAccess(for: "cu_click CGEvent fallback")
                 let pt = node.frame.center
                 try validatePointInWindow(pt, windowFrame: scope.descriptor.frame)
                 input.focusAppAndWindow(pid: scope.descriptor.pid, axWindow: scope.axWindow)
@@ -654,6 +697,7 @@ public final class CUSession {
                 method = "cgevent_at_ref"
             }
         } else {
+            try requireForegroundAccess(for: "cu_click pixel coordinates")
             let pt = try resolvePixelTarget(args: args, prefix: "", scope: scope)
             try validatePointInWindow(pt, windowFrame: scope.descriptor.frame)
             resolvedTarget = "point(\(Int(pt.x.rounded())),\(Int(pt.y.rounded())))"
@@ -714,6 +758,9 @@ public final class CUSession {
 
         let isBg = scopedBackground
         try InputEngine.validateTypeMode(mode, background: isBg)
+        if !isBg {
+            try foregroundLock.acquire()
+        }
 
         let resolvedTarget = targetNode.map { "\($0.ref) (\($0.bestLabel.isEmpty ? $0.role : $0.bestLabel))" } ?? "focused_window"
         var method = mode
@@ -840,6 +887,7 @@ public final class CUSession {
             try input.sendKeyComboBackground(pid: scope.descriptor.pid, combo: combo, repeatCount: repeatCount)
             method = "post_to_pid_key"
         } else {
+            try foregroundLock.acquire()
             input.focusAppAndWindow(pid: scope.descriptor.pid, axWindow: scope.axWindow)
             try input.pressKeyCombo(combo, repeatCount: repeatCount)
             method = "cgevent_key"
@@ -892,9 +940,10 @@ public final class CUSession {
         try validatePointInWindow(point, windowFrame: scope.descriptor.frame)
         let method: String
         if scopedBackground {
-            try input.scrollBackground(pid: scope.descriptor.pid, dx: dx, dy: dy)
+            try input.scrollBackground(pid: scope.descriptor.pid, dx: dx, dy: dy, at: point)
             method = "post_to_pid_scroll"
         } else {
+            try foregroundLock.acquire()
             input.focusAppAndWindow(pid: scope.descriptor.pid, axWindow: scope.axWindow)
             try input.scroll(at: point, dx: dx, dy: dy, restoreCursor: true)
             method = "cgevent_scroll"
@@ -943,8 +992,9 @@ public final class CUSession {
         try validatePointInWindow(fromPt, windowFrame: scope.descriptor.frame)
         try validatePointInWindow(toPt, windowFrame: scope.descriptor.frame)
 
+        try requireForegroundAccess(for: "cu_drag")
         input.focusAppAndWindow(pid: scope.descriptor.pid, axWindow: scope.axWindow)
-        try input.drag(from: fromPt, to: toPt, durationMs: durationMs, restoreCursor: false)
+        try input.drag(from: fromPt, to: toPt, durationMs: durationMs, restoreCursor: true)
 
         let obsWait = waitViaObserver(since: obsSeq, timeoutMs: 15)
         return try finalizeMutation(
@@ -973,6 +1023,10 @@ public final class CUSession {
             throw CUError(.invalidParams, "cu_wait requires at least one predicate: text, ref_exists, ref_gone, window_title_contains, or idle_ms.")
         }
 
+        let initialWaitSnap = lastSnapshot
+        let refExistsIdentity = refExists.flatMap { AXEngine.resolveRefIdentity($0, in: initialWaitSnap) }
+        let refGoneIdentity = refGone.flatMap { AXEngine.resolveRefIdentity($0, in: initialWaitSnap) }
+
         let start = Date()
         let deadline = start.addingTimeInterval(Double(timeoutMs) / 1000.0)
         var lastIdleDiffSnap: AXSnapshot?
@@ -995,22 +1049,25 @@ public final class CUSession {
             var matchedDetail: String?
 
             if let t = textMatch, !t.isEmpty {
-                let lower = t.lowercased()
-                if let hit = snap.nodes.first(where: { $0.compactLine.lowercased().contains(lower) }) {
-                    matchedDetail = hit.compactLine
+                if AXEngine.snapshotContainsText(t, in: snap) {
+                    matchedDetail = snap.nodes.first(where: {
+                        $0.title.localizedCaseInsensitiveContains(t) ||
+                        $0.descriptionText.localizedCaseInsensitiveContains(t) ||
+                        (!$0.isSecret && $0.valueText.localizedCaseInsensitiveContains(t))
+                    })?.compactLine ?? t
                 } else {
                     satisfied = false
                 }
             }
 
-            if satisfied, let r = refExists {
-                if snap.elementsByRef[r] == nil {
+            if satisfied, let r = refExists, !r.isEmpty {
+                if !AXEngine.snapshotContainsIdentity(refExistsIdentity, refFallback: r, in: snap) {
                     satisfied = false
                 }
             }
 
-            if satisfied, let r = refGone {
-                if snap.elementsByRef[r] != nil {
+            if satisfied, let r = refGone, !r.isEmpty {
+                if AXEngine.snapshotContainsIdentity(refGoneIdentity, refFallback: r, in: snap) {
                     satisfied = false
                 }
             }
@@ -1109,6 +1166,28 @@ public final class CUSession {
         return val
     }
 
+    private func trackAndEnableEnhancedUI(pid: pid_t) {
+        let appEl = AXUIElementCreateApplication(pid)
+        if !ax.boolAttribute(pid, attr: "AXEnhancedUserInterface") {
+            enhancedUIPids.insert(pid)
+        }
+        if ax.boolAttribute(pid, attr: "AXManualAccessibility") {
+            manualAccessibilityAlreadyEnabledPids.insert(pid)
+        }
+        AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+    }
+
+    private func requireForegroundAccess(for actionName: String) throws {
+        if scopedBackground {
+            throw CUError(
+                .invalidParams,
+                "\(actionName) requires foreground focus and is blocked in background: true mode. Re-scope with background: false, or use AX/cu_chrome background actions."
+            )
+        }
+        try foregroundLock.acquire()
+    }
+
     private func clearScope(markHardKilled: Bool = false) {
         foregroundLock.release()
         eventObserver.stop()
@@ -1123,12 +1202,15 @@ public final class CUSession {
         sessionCapturePaths.removeAll()
         watchdogTripped = false
         sessionReleasedByHardKill = markHardKilled
-        if let pid = enhancedUIPid {
+        for pid in enhancedUIPids {
             let appEl = AXUIElementCreateApplication(pid)
             AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanFalse)
-            AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanFalse)
-            enhancedUIPid = nil
+            if !manualAccessibilityAlreadyEnabledPids.contains(pid) {
+                AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanFalse)
+            }
         }
+        enhancedUIPids.removeAll()
+        manualAccessibilityAlreadyEnabledPids.removeAll()
         input.watchdog.reset()
     }
 
@@ -1144,6 +1226,10 @@ public final class CUSession {
             throw CUError(.outOfScope, "No window is currently scoped. Call cu_apps(action:'list') then cu_scope first.")
         }
         let desc = try ax.refreshWindowDescriptor(windowId: wid, pid: pid, axWindow: axWin, policy: policy)
+        input.watchdog.updateScopedFrame(desc.frame)
+        if let sensitive = SecurityPolicy.sensitiveWindowReason(title: desc.title, url: lastSnapshot?.urlHint) {
+            throw CUError(.needsHuman, sensitive, details: ["window_id": Int(desc.windowId)])
+        }
         return (desc, axWin)
     }
 
@@ -1218,6 +1304,25 @@ public final class CUSession {
         return num.intValue
     }
 
+    private func resolveChromeProcess() -> (pid: pid_t, appName: String)? {
+        if let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome").first(where: { !$0.isTerminated }) {
+            return (app.processIdentifier, app.localizedName ?? "Google Chrome")
+        }
+        if let list = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] {
+            for entry in list {
+                let owner = (entry[kCGWindowOwnerName as String] as? String) ?? ""
+                guard owner == "Google Chrome",
+                      let pidNum = entry[kCGWindowOwnerPID as String] as? NSNumber else { continue }
+                let pid = pid_t(pidNum.int32Value)
+                let app = NSRunningApplication(processIdentifier: pid)
+                if app == nil || (app?.bundleIdentifier == "com.google.Chrome" && app?.isTerminated == false) {
+                    return (pid, app?.localizedName ?? "Google Chrome")
+                }
+            }
+        }
+        return nil
+    }
+
     private func handleChrome(_ args: [String: Any]) throws -> ToolResponse {
         try input.watchdog.checkForUserTakeover()
 
@@ -1225,56 +1330,80 @@ public final class CUSession {
             throw CUError(.outOfScope, "Session is scoped to '\(activeBundle)'. Release or scope Chrome before calling cu_chrome.")
         }
 
-        guard let runningChrome = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome").first else {
+        let action = ((args["action"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let wIdx = try parseStrictInt(args["window_index"])
+        let tIdx = try parseStrictInt(args["tab_index"])
+        let tabId = try parseStrictInt(args["tab_id"])
+        let expectedUrlContains = args["expected_url_contains"] as? String
+        if let wIdx, wIdx < 1 {
+            throw CUError(.invalidParams, "cu_chrome window_index must be >= 1 (got \(wIdx)).")
+        }
+        if let tIdx, tIdx < 1 {
+            throw CUError(.invalidParams, "cu_chrome tab_index must be >= 1 (got \(tIdx)).")
+        }
+        if let tabId, tabId < 1 {
+            throw CUError(.invalidParams, "cu_chrome tab_id must be >= 1 (got \(tabId)).")
+        }
+
+        let bg = (args["background"] as? Bool) ?? (action == "new_tab" ? true : false)
+        let isForegroundChrome = (action == "focus_tab" || action == "new_tab") && !bg
+        if isForegroundChrome {
+            try requireForegroundAccess(for: "cu_chrome(\(action), background: false)")
+        }
+
+        let chromeProc = resolveChromeProcess()
+        var modalSheetTitle: String? = nil
+        if let proc = chromeProc {
+            let exePath = SecurityPolicy.executablePath(for: proc.pid)
+            if case .failure(let err) = policy.authorizeApp(
+                pid: proc.pid,
+                bundleId: "com.google.Chrome",
+                appName: proc.appName,
+                executablePath: exePath,
+                checkAncestry: true
+            ) {
+                throw err
+            }
+            modalSheetTitle = ChromeBridge.detectOpenModalSheet(chromePid: proc.pid)
+            if action != "tabs", let sheetTitle = modalSheetTitle {
+                throw CUError(
+                    .modalSheetOpen,
+                    "Google Chrome has an open macOS modal sheet ('\(sheetTitle)') which blocks Apple Events. Call cu_file_pick(path) or dismiss the sheet via cu_observe(web_only: false) first.",
+                    details: ["sheet_title": sheetTitle]
+                )
+            }
+        } else if action == "tabs" {
+            // Allow read-only CDP discovery even if NSRunningApplication did not register Chrome cleanly.
+            let cdpOut = try chromeBridge.tabs()
+            audit.record(tool: "cu_chrome", windowId: scopedWindowId, bundleId: "com.google.Chrome", ok: true, method: action, targetSummary: action)
+            return ToolResponse(payload: cdpOut)
+        } else {
             throw CUError(.outOfScope, "Google Chrome is not running. Start Chrome (or launch via cu_apps) before using cu_chrome.")
         }
-        let chromePid = runningChrome.processIdentifier
-        let exePath = SecurityPolicy.executablePath(for: chromePid)
 
-        if case .failure(let err) = policy.authorizeApp(
-            pid: chromePid,
-            bundleId: "com.google.Chrome",
-            appName: runningChrome.localizedName ?? "Google Chrome",
-            executablePath: exePath,
-            checkAncestry: true
-        ) {
-            throw err
-        }
-
-        let action = ((args["action"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if let sheetTitle = ChromeBridge.detectOpenModalSheet(chromePid: chromePid) {
-            throw CUError(
-                .modalSheetOpen,
-                "Google Chrome has an open macOS modal sheet ('\(sheetTitle)') which blocks Apple Events. Call cu_file_pick(path) or dismiss the sheet via cu_observe(web_only: false) first.",
-                details: ["sheet_title": sheetTitle]
-            )
-        }
-
-        let isMutating = (action != "tabs" && action != "extract_page" && action != "dom_snapshot")
-        if isMutating {
+        if isForegroundChrome {
             input.watchdog.beginExecutionWindow()
         }
         defer {
-            if isMutating {
+            if isForegroundChrome {
                 input.watchdog.endExecutionWindow()
             }
         }
 
-        let wIdx = try parseStrictInt(args["window_index"])
-        let tIdx = try parseStrictInt(args["tab_index"])
-        let out: [String: Any]
+        var out: [String: Any]
         switch action {
         case "tabs":
             out = try chromeBridge.tabs()
+            if let sheetTitle = modalSheetTitle {
+                out["modal_sheet_open"] = sheetTitle
+            }
         case "focus_tab":
             let urlContains = args["url_contains"] as? String
-            let bg = (args["background"] as? Bool) ?? false
-            out = try chromeBridge.focusTab(windowIndex: wIdx, tabIndex: tIdx, urlContains: urlContains, background: bg)
+            out = try chromeBridge.focusTab(windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, urlContains: urlContains, background: bg)
         case "new_tab":
             guard let url = args["url"] as? String else {
                 throw CUError(.invalidParams, "cu_chrome(action:'new_tab') requires url.")
             }
-            let bg = (args["background"] as? Bool) ?? true
             let waitReady = (args["wait_ready"] as? Bool) ?? false
             let timeoutMs = try parseStrictInt(args["timeout_ms"]) ?? 8000
             out = try chromeBridge.newTab(url: url, windowIndex: wIdx, background: bg, waitReady: waitReady, timeoutMs: timeoutMs)
@@ -1284,17 +1413,17 @@ public final class CUSession {
             }
             let waitReady = (args["wait_ready"] as? Bool) ?? false
             let timeoutMs = try parseStrictInt(args["timeout_ms"]) ?? 8000
-            out = try chromeBridge.navigate(url: url, windowIndex: wIdx, tabIndex: tIdx, waitReady: waitReady, timeoutMs: timeoutMs)
+            out = try chromeBridge.navigate(url: url, windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains, waitReady: waitReady, timeoutMs: timeoutMs)
         case "dom_snapshot":
             let maxEls = try parseStrictInt(args["max_elements"]) ?? 120
-            out = try chromeBridge.domSnapshot(maxElements: maxEls, windowIndex: wIdx, tabIndex: tIdx)
+            out = try chromeBridge.domSnapshot(maxElements: maxEls, windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains)
         case "extract_page":
-            out = try chromeBridge.extractPage(windowIndex: wIdx, tabIndex: tIdx)
+            out = try chromeBridge.extractPage(windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains)
         case "eval":
             guard let js = args["js"] as? String else {
                 throw CUError(.invalidParams, "cu_chrome(action:'eval') requires js.")
             }
-            out = try chromeBridge.evalJS(js, windowIndex: wIdx, tabIndex: tIdx)
+            out = try chromeBridge.evalJS(js, windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains)
         case "upload_file":
             guard let path = args["path"] as? String else {
                 throw CUError(.invalidParams, "cu_chrome(action:'upload_file') requires path.")
@@ -1308,13 +1437,15 @@ public final class CUSession {
                 triggerSelector: triggerSelector,
                 dropSelector: dropSelector,
                 windowIndex: wIdx,
-                tabIndex: tIdx
+                tabIndex: tIdx,
+                tabId: tabId,
+                expectedUrlContains: expectedUrlContains
             )
         default:
             throw CUError(.invalidParams, "Unsupported cu_chrome action '\(action)'. Expected tabs|focus_tab|new_tab|navigate|dom_snapshot|extract_page|eval|upload_file.")
         }
 
-        if isMutating {
+        if isForegroundChrome {
             try input.watchdog.checkForUserTakeover()
         }
 
@@ -1334,6 +1465,7 @@ public final class CUSession {
         let t0 = clock.now
         let scope = try requireActiveScope()
         try input.watchdog.checkForUserTakeover()
+        try requireForegroundAccess(for: "cu_file_pick")
 
         guard let rawPath = (args["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !rawPath.isEmpty else {
@@ -1353,108 +1485,113 @@ public final class CUSession {
         input.watchdog.beginExecutionWindow()
         defer { input.watchdog.endExecutionWindow() }
 
+        guard let (sheetEl, rawSheetFrame) = ax.findOpenSheet(in: scope.axWindow) else {
+            throw CUError(.outOfScope, "No open macOS file picker sheet (AXSheet) found in scoped window. Click the upload/file button first.")
+        }
+
         let beforeSnap = ax.captureSnapshot(
             windowId: scope.descriptor.windowId,
             pid: scope.descriptor.pid,
             axWindow: scope.axWindow,
             epoch: bumpEpoch(),
             maxNodes: 250,
-            webOnly: false
+            webOnly: false,
+            rootElement: sheetEl
         )
         lastSnapshot = beforeSnap
+        let sheetFrame = (rawSheetFrame.width > 0 && rawSheetFrame.height > 0) ? rawSheetFrame : scope.descriptor.frame
 
-        guard let sheetNode = beforeSnap.nodes.first(where: { $0.role == "AXSheet" }),
-              let sheetEl = beforeSnap.elementsByRef[sheetNode.ref] else {
-            throw CUError(.outOfScope, "No open macOS file picker sheet (AXSheet) found in scoped window. Click the upload/file button first.")
-        }
-
-        // Focus host window and click inside the sheet so NSOpenPanel (never Chrome's Find bar) owns cmd+shift+g.
+        // Focus host window and click inside the sheet's file list (avoiding toolbar Back/Forward buttons) so NSOpenPanel owns cmd+shift+g.
         input.focusAppAndWindow(pid: scope.descriptor.pid, axWindow: scope.axWindow)
         _ = ax.performRaise(sheetEl)
-        let focusPt = CoordinateSpace.globalPoint(
-            x: sheetNode.frame.x + min(40.0, max(12.0, sheetNode.frame.width * 0.1)),
-            y: sheetNode.frame.y + min(24.0, max(12.0, sheetNode.frame.height * 0.08))
+        let listNode = beforeSnap.nodes.first { $0.role == "AXOutline" || $0.role == "AXBrowser" || $0.role == "AXScrollArea" }
+        let focusPt = listNode?.frame.center ?? CoordinateSpace.globalPoint(
+            x: sheetFrame.x + sheetFrame.width * 0.5,
+            y: sheetFrame.y + sheetFrame.height * 0.45
         )
         if scope.descriptor.frame.contains(focusPt, tolerance: 1.5) {
             try input.click(at: focusPt, button: .left, count: 1, modifiers: [], restoreCursor: true)
         }
         usleep(120_000)
 
-        try input.pressKeyCombo("cmd+shift+g")
-        usleep(250_000)
-
-        // Locate the Go-to-Folder combo/text field inside the open sheet bounds.
-        let goDeadline = Date().addingTimeInterval(2.5)
         var goFieldEl: AXUIElement?
         var goSnap: AXSnapshot?
-        while Date() < goDeadline {
-            let snap = ax.captureSnapshot(
-                windowId: scope.descriptor.windowId,
-                pid: scope.descriptor.pid,
-                axWindow: scope.axWindow,
-                epoch: bumpEpoch(),
-                maxNodes: 300,
-                webOnly: false
-            )
-            goSnap = snap
-            let sheetFrame = sheetNode.frame
-            let candidates = snap.nodes.filter { node in
-                let inSheet = sheetFrame.contains(node.frame.center, tolerance: 24.0)
-                guard inSheet && !node.isSecret else { return false }
-                let isInput = (node.role == "AXComboBox" || node.role == "AXTextField")
-                let desc = "\(node.title) \(node.descriptionText) \(node.valueText)".lowercased()
-                let isSearch = desc.contains("search")
-                return isInput && !isSearch
+        for attempt in 0..<2 {
+            if attempt == 1 {
+                // Escape any search field that might have stolen focus before retrying Go-to-Folder.
+                try? input.pressKeyCombo("escape")
+                usleep(120_000)
             }
-            if let hit = candidates.first(where: { $0.focused && ($0.role == "AXComboBox" || $0.frame.y < sheetFrame.y + 180) })
-                ?? candidates.first(where: { $0.role == "AXComboBox" })
-                ?? candidates.first(where: { $0.focused }) {
-                goFieldEl = snap.elementsByRef[hit.ref]
-                break
+            try input.pressKeyCombo("cmd+shift+g")
+            usleep(250_000)
+
+            let goDeadline = Date().addingTimeInterval(2.0)
+            while Date() < goDeadline {
+                guard let (curSheetEl, _) = ax.findOpenSheet(in: scope.axWindow) else { break }
+                let snap = ax.captureSnapshot(
+                    windowId: scope.descriptor.windowId,
+                    pid: scope.descriptor.pid,
+                    axWindow: scope.axWindow,
+                    epoch: bumpEpoch(),
+                    maxNodes: 300,
+                    webOnly: false,
+                    rootElement: curSheetEl
+                )
+                goSnap = snap
+                let candidates = snap.nodes.filter { node in
+                    let inSheet = sheetFrame.contains(node.frame.center, tolerance: 32.0)
+                    guard inSheet && !node.isSecret else { return false }
+                    let isInput = (node.role == "AXComboBox" || node.role == "AXTextField")
+                    let desc = "\(node.title) \(node.descriptionText) \(node.valueText)".lowercased()
+                    return isInput && !desc.contains("search")
+                }
+                if let hit = candidates.first(where: { $0.focused && ($0.role == "AXComboBox" || $0.frame.y < sheetFrame.y + 180) })
+                    ?? candidates.first(where: { $0.role == "AXComboBox" })
+                    ?? candidates.first(where: { $0.focused })
+                    ?? candidates.first {
+                    goFieldEl = snap.elementsByRef[hit.ref]
+                    break
+                }
+                usleep(120_000)
             }
-            usleep(120_000)
+            if goFieldEl != nil { break }
         }
 
-        if let fieldEl = goFieldEl {
-            _ = ax.performFocus(fieldEl)
-            if !ax.performSetValue(fieldEl, text: expandedPath) {
-                try input.pressKeyCombo("cmd+a")
-                usleep(20_000)
-                try input.typeUnicodeText(expandedPath)
-            }
-        } else {
-            // Fallback: Go-to-Folder popover already focuses its text field on macOS even when collapsed in AX.
-            try input.pressKeyCombo("cmd+a")
-            usleep(20_000)
-            try input.typeUnicodeText(expandedPath)
+        guard let fieldEl = goFieldEl else {
+            throw CUError(.actionFailed, "Opened NSOpenPanel sheet, but cmd+shift+g Go-to-Folder input field did not appear; refusing to type path blindly.")
         }
 
+        _ = ax.performFocus(fieldEl)
+        try input.pressKeyCombo("cmd+a")
+        usleep(20_000)
+        try input.typeUnicodeText(expandedPath)
         usleep(220_000)
         try input.pressKeyCombo("return")
         usleep(250_000)
 
-        // Wait for an enabled Open / Choose / Upload button inside the sheet (in case Go-to-Folder highlighted the file rather than auto-submitting).
         var clickedOpen = false
         var sheetClosed = false
         let openDeadline = Date().addingTimeInterval(Double(timeoutMs) / 1000.0)
         while Date() < openDeadline {
+            guard let (curSheetEl, curSheetFrame) = ax.findOpenSheet(in: scope.axWindow) else {
+                sheetClosed = true
+                break
+            }
+            let activeFrame = (curSheetFrame.width > 0 && curSheetFrame.height > 0) ? curSheetFrame : sheetFrame
             let snap = ax.captureSnapshot(
                 windowId: scope.descriptor.windowId,
                 pid: scope.descriptor.pid,
                 axWindow: scope.axWindow,
                 epoch: bumpEpoch(),
                 maxNodes: 300,
-                webOnly: false
+                webOnly: false,
+                rootElement: curSheetEl
             )
             lastSnapshot = snap
-            guard let curSheet = snap.nodes.first(where: { $0.role == "AXSheet" }) else {
-                sheetClosed = true
-                break
-            }
             if confirmOpen && !clickedOpen {
                 let btn = snap.nodes.first { node in
                     guard node.role == "AXButton" && node.enabled else { return false }
-                    guard curSheet.frame.contains(node.frame.center, tolerance: 8.0) else { return false }
+                    guard activeFrame.contains(node.frame.center, tolerance: 8.0) else { return false }
                     let lbl = node.bestLabel.lowercased()
                     return lbl == "open" || lbl == "choose" || lbl == "upload" || lbl == "select"
                 }
@@ -1473,16 +1610,7 @@ public final class CUSession {
         if confirmOpen && !sheetClosed {
             let closeDeadline = Date().addingTimeInterval(2.5)
             while Date() < closeDeadline {
-                let snap = ax.captureSnapshot(
-                    windowId: scope.descriptor.windowId,
-                    pid: scope.descriptor.pid,
-                    axWindow: scope.axWindow,
-                    epoch: bumpEpoch(),
-                    maxNodes: 80,
-                    webOnly: false
-                )
-                lastSnapshot = snap
-                if !snap.nodes.contains(where: { $0.role == "AXSheet" }) {
+                if ax.findOpenSheet(in: scope.axWindow) == nil {
                     sheetClosed = true
                     break
                 }

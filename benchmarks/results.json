@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-12-17T17:22:13.178Z",
+  "timestamp": "2026-12-17T20:27:08.668Z",
   "machine": {
     "arch": "arm64",
     "release": "27.2.0",
@@ -26,294 +26,97 @@
     ]
   },
   "config": {
-    "quick": false,
-    "arm_trials": 30,
-    "os_micro_trials": 200,
-    "hid_abort_trials": 50,
-    "live_model_trials": 6,
+    "quick": true,
+    "arm_trials": 5,
+    "os_micro_trials": 30,
+    "hid_abort_trials": 15,
+    "live_model_trials": 0,
     "heldout_spec_sha256": "79486930e0ee3134631a2cc2284b2ee7bd03b034ce5fe305628bb3c81bc270f8"
   },
   "os_floor": {
     "ax_snapshot_ms": {
-      "n": 200,
-      "p50": 8.713,
-      "p95": 9.222,
-      "p99": 10.134,
-      "mean": 8.254
+      "n": 30,
+      "p50": 9.984,
+      "p95": 11.225,
+      "p99": 11.43,
+      "mean": 9.575
     },
     "ax_click_total_ms": {
-      "n": 200,
-      "p50": 137.917,
-      "p95": 140.955,
-      "p99": 143.188,
-      "mean": 136.761
+      "n": 30,
+      "p50": 140.75,
+      "p95": 149.109,
+      "p99": 150.167,
+      "mean": 137.259
     },
     "ax_observer_wakeup_ms": {
-      "n": 2,
+      "n": 1,
       "p50": 0.001,
       "p95": 0.001,
       "p99": 0.001,
       "mean": 0.001
     },
-    "ax_observer_fired_rate": 0.01,
+    "ax_observer_fired_rate": 0.033,
     "sck_window_capture_ms": {
-      "n": 15,
-      "p50": 32.341,
-      "p95": 98.09,
-      "p99": 98.09,
-      "mean": 37.033
+      "n": 5,
+      "p50": 33.166,
+      "p95": 103.662,
+      "p99": 103.662,
+      "mean": 47.756
     },
     "hid_abort_callback_to_return_ms": {
-      "n": 50,
-      "p50": 19.639,
-      "p95": 125.721,
-      "p99": 130.388,
-      "mean": 25.91
+      "n": 15,
+      "p50": 20.44,
+      "p95": 138.768,
+      "p99": 138.768,
+      "mean": 43.577
     }
   },
   "arms": {
     "v1_stripped_single_step": {
-      "pass_rate": "30/30",
+      "pass_rate": "5/5",
       "roundtrips": 6,
       "wall_ms": {
-        "n": 30,
-        "p50": 749.989,
-        "p95": 757.083,
-        "p99": 758.095,
-        "mean": 742.409
+        "n": 5,
+        "p50": 763.307,
+        "p95": 766.606,
+        "p99": 766.606,
+        "mean": 732.706
       },
-      "payload_bytes_p50": 1962
+      "payload_bytes_p50": 1983
     },
     "v2_cu_run_cold": {
-      "pass_rate": "30/30",
+      "pass_rate": "5/5",
       "roundtrips": 1,
       "wall_ms": {
-        "n": 30,
-        "p50": 750.455,
-        "p95": 757.333,
-        "p99": 758.574,
-        "mean": 747.04
+        "n": 5,
+        "p50": 797.789,
+        "p95": 802.393,
+        "p99": 802.393,
+        "mean": 793.371
       },
-      "payload_bytes_p50": 1691
+      "payload_bytes_p50": 1730
     },
     "v2_plan_cache_warm": {
-      "pass_rate": "30/30",
+      "pass_rate": "5/5",
       "roundtrips": 0,
       "warmup_trials": 1,
       "wall_ms": {
-        "n": 30,
-        "p50": 749.929,
-        "p95": 760.172,
-        "p99": 768.645,
-        "mean": 744.537
+        "n": 5,
+        "p50": 780.497,
+        "p95": 795.786,
+        "p99": 795.786,
+        "mean": 782.426
       },
-      "payload_bytes_p50": 1706
+      "payload_bytes_p50": 1720
     }
   },
   "live_model_unscripted": {
-    "v1_live_model": {
-      "trials": 6,
-      "success_rate": "5/6",
-      "roundtrips_mean": 4,
-      "wall_ms": {
-        "n": 6,
-        "p50": 16039.47,
-        "p95": 18491.565,
-        "p99": 18491.565,
-        "mean": 16376.128
-      },
-      "model_ms": {
-        "n": 6,
-        "p50": 7132,
-        "p95": 9022,
-        "p99": 9022,
-        "mean": 7326.5
-      },
-      "os_ms": {
-        "n": 6,
-        "p50": 553.296,
-        "p95": 560.106,
-        "p99": 560.106,
-        "mean": 555.079
-      },
-      "tokens_out_mean": 685
-    },
-    "v2_live_model": {
-      "trials": 6,
-      "success_rate": "6/6",
-      "roundtrips_mean": 1.5,
-      "wall_ms": {
-        "n": 6,
-        "p50": 4810.677,
-        "p95": 8545.649,
-        "p99": 8545.649,
-        "mean": 6276.917
-      },
-      "model_ms": {
-        "n": 6,
-        "p50": 2279,
-        "p95": 3995,
-        "p99": 3995,
-        "mean": 2658.667
-      },
-      "os_ms": {
-        "n": 6,
-        "p50": 514.116,
-        "p95": 528.576,
-        "p99": 528.576,
-        "mean": 516.047
-      },
-      "tokens_out_mean": 365
-    },
-    "raw": {
-      "v1_live_model": [
-        {
-          "trial": 0,
-          "diverge": false,
-          "success": true,
-          "roundtrips": 4,
-          "wallMs": 18491.56475,
-          "modelMs": 9022,
-          "osMs": 549.4689999999999,
-          "tokensIn": 8,
-          "tokensOut": 720
-        },
-        {
-          "trial": 1,
-          "diverge": true,
-          "success": false,
-          "roundtrips": 4,
-          "wallMs": 14633.070333,
-          "modelMs": 6009,
-          "osMs": 560.106,
-          "tokensIn": 8,
-          "tokensOut": 504
-        },
-        {
-          "trial": 2,
-          "diverge": false,
-          "success": true,
-          "roundtrips": 4,
-          "wallMs": 15786.089042,
-          "modelMs": 7313,
-          "osMs": 553.296,
-          "tokensIn": 8,
-          "tokensOut": 705
-        },
-        {
-          "trial": 3,
-          "diverge": true,
-          "success": true,
-          "roundtrips": 4,
-          "wallMs": 16153.316458,
-          "modelMs": 7392,
-          "osMs": 556.99,
-          "tokensIn": 8,
-          "tokensOut": 858
-        },
-        {
-          "trial": 4,
-          "diverge": false,
-          "success": true,
-          "roundtrips": 4,
-          "wallMs": 17153.254917,
-          "modelMs": 7091,
-          "osMs": 552.5980000000001,
-          "tokensIn": 8,
-          "tokensOut": 589
-        },
-        {
-          "trial": 5,
-          "diverge": true,
-          "success": true,
-          "roundtrips": 4,
-          "wallMs": 16039.469917,
-          "modelMs": 7132,
-          "osMs": 558.013,
-          "tokensIn": 8,
-          "tokensOut": 731
-        }
-      ],
-      "v2_live_model": [
-        {
-          "trial": 0,
-          "diverge": false,
-          "success": true,
-          "roundtrips": 1,
-          "replans": 0,
-          "wallMs": 4810.6775,
-          "modelMs": 2279,
-          "osMs": 514.116,
-          "tokensIn": 2,
-          "tokensOut": 372
-        },
-        {
-          "trial": 1,
-          "diverge": true,
-          "success": true,
-          "roundtrips": 2,
-          "replans": 1,
-          "wallMs": 8088.392542,
-          "modelMs": 3540,
-          "osMs": 521.3009999999999,
-          "tokensIn": 4,
-          "tokensOut": 446
-        },
-        {
-          "trial": 2,
-          "diverge": false,
-          "success": true,
-          "roundtrips": 1,
-          "replans": 0,
-          "wallMs": 4524.156375,
-          "modelMs": 1586,
-          "osMs": 504.561,
-          "tokensIn": 2,
-          "tokensOut": 194
-        },
-        {
-          "trial": 3,
-          "diverge": true,
-          "success": true,
-          "roundtrips": 2,
-          "replans": 1,
-          "wallMs": 8545.64875,
-          "modelMs": 3995,
-          "osMs": 528.576,
-          "tokensIn": 4,
-          "tokensOut": 602
-        },
-        {
-          "trial": 4,
-          "diverge": false,
-          "success": true,
-          "roundtrips": 1,
-          "replans": 0,
-          "wallMs": 4015.894625,
-          "modelMs": 1528,
-          "osMs": 506.206,
-          "tokensIn": 2,
-          "tokensOut": 194
-        },
-        {
-          "trial": 5,
-          "diverge": true,
-          "success": true,
-          "roundtrips": 2,
-          "replans": 1,
-          "wallMs": 7676.735125,
-          "modelMs": 3024,
-          "osMs": 521.519,
-          "tokensIn": 4,
-          "tokensOut": 382
-        }
-      ]
-    }
+    "skipped": true
   },
   "real_apps": {
     "calculator_9op": {
       "passed": true,
-      "wall_ms": 171,
+      "wall_ms": 184.5,
       "display_line": "e4 StaticText \"Edit field\" val=\"45\" [2324,808,38,36]"
     },
     "textedit_unicode_clipboard": {

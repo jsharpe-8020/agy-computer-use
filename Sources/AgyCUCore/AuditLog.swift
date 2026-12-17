@@ -1,4 +1,5 @@
 import CoreGraphics
+import Darwin
 import Foundation
 
 /// Filesystem paths and secure permissions for `agy-cu` runtime artifacts.
@@ -90,15 +91,24 @@ public final class AuditLogger {
 
         lock.lock()
         defer { lock.unlock() }
-        let fm = FileManager.default
-        if !fm.fileExists(atPath: logPath) {
-            fm.createFile(atPath: logPath, contents: data, attributes: [.posixPermissions: 0o600])
-            return
+        let parentDir = (logPath as NSString).deletingLastPathComponent
+        if !parentDir.isEmpty {
+            try? FileManager.default.createDirectory(
+                atPath: parentDir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
         }
-        if let handle = FileHandle(forWritingAtPath: logPath) {
-            defer { try? handle.close() }
-            _ = try? handle.seekToEnd()
-            try? handle.write(contentsOf: data)
+        let fd = Darwin.open(logPath, O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { return }
+        defer { _ = Darwin.close(fd) }
+        data.withUnsafeBytes { buf in
+            var written = 0
+            while written < buf.count {
+                let n = Darwin.write(fd, buf.baseAddress!.advanced(by: written), buf.count - written)
+                if n <= 0 { break }
+                written += n
+            }
         }
     }
 }

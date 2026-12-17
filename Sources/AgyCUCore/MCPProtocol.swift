@@ -4,7 +4,7 @@ import Foundation
 public final class MCPServer {
     public static let protocolVersion = "2024-11-05"
     public static let serverName = "agy-cu"
-    public static let serverVersion = "2.2.0"
+    public static let serverVersion = "2.3.0"
 
     private let session: CUSession
 
@@ -231,6 +231,8 @@ public final class MCPServer {
                         "action": ["type": "string", "enum": ["tabs", "focus_tab", "new_tab", "navigate", "dom_snapshot", "extract_page", "eval", "upload_file"], "description": "Chrome bridge action."],
                         "window_index": ["type": "integer", "minimum": 1, "description": "1-based Chrome window index (works across focus_tab, new_tab, navigate, dom_snapshot, extract_page, eval, upload_file to avoid stealing focus)."],
                         "tab_index": ["type": "integer", "minimum": 1, "description": "1-based tab index within window (works across focus_tab, navigate, dom_snapshot, extract_page, eval, upload_file without switching active tab)."],
+                        "tab_id": ["type": "integer", "minimum": 1, "description": "Persistent Chrome tab_id from tabs/new_tab (immune to window z-order shifts or tab insertions)."],
+                        "expected_url_contains": ["type": "string", "description": "Optional fail-closed guard asserting the resolved tab URL contains this substring before acting."],
                         "url_contains": ["type": "string", "description": "Case-insensitive substring matching accessible tab URL or title (for focus_tab)."],
                         "background": ["type": "boolean", "description": "When true on focus_tab or new_tab, preserves active tab/window focus without raising Chrome or scrambling window_index."],
                         "url": ["type": "string", "description": "Explicit http:// or https:// URL (required for navigate and new_tab)."],

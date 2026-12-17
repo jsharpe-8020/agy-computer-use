@@ -12,9 +12,11 @@ cd "$REPO_DIR"
 swift build -c release
 
 mkdir -p "$BIN_DIR" "$SKILL_DIR"
-cp "$REPO_DIR/.build/release/agy-cu" "$BIN_DIR/agy-cu"
-chmod +x "$BIN_DIR/agy-cu"
-codesign --force --sign - "$BIN_DIR/agy-cu"
+TMP_BIN="$BIN_DIR/agy-cu.tmp.$$"
+cp "$REPO_DIR/.build/release/agy-cu" "$TMP_BIN"
+chmod +x "$TMP_BIN"
+codesign --force --sign - -i com.8020lab.agy-cu "$TMP_BIN"
+mv -f "$TMP_BIN" "$BIN_DIR/agy-cu"
 
 if [[ -f "$REPO_DIR/plugin/plugin.json" ]]; then
     cp "$REPO_DIR/plugin/plugin.json" "$PLUGIN_DIR/plugin.json"

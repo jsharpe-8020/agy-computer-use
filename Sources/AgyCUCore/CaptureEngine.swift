@@ -143,12 +143,15 @@ public final class CaptureEngine {
             targetH = srcH
         }
 
+        let resolvedTransformFrame = (windowFrame.width > 0 && windowFrame.height > 0)
+            ? windowFrame
+            : effectiveWindowFrame
         let imageId = "img_\(Int(Date().timeIntervalSince1970))_\(UUID().uuidString.prefix(6))"
         let transform = ImageTransform(
             imageId: imageId,
             windowId: windowId,
             windowEpoch: windowEpoch,
-            windowFrame: effectiveWindowFrame.width > 0 ? effectiveWindowFrame : windowFrame,
+            windowFrame: resolvedTransformFrame,
             roiInWindow: activeROI,
             imageWidth: targetW,
             imageHeight: targetH
@@ -328,7 +331,7 @@ public final class CaptureEngine {
         ctx.restoreGState()
     }
 
-    private func encodeImage(_ image: CGImage, asPNG: Bool, quality: Double) throws -> (Data, String, String) {
+    public func encodeImage(_ image: CGImage, asPNG: Bool, quality: Double) throws -> (Data, String, String) {
         if asPNG {
             let data = NSMutableData()
             guard let dest = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else {
@@ -342,7 +345,8 @@ public final class CaptureEngine {
         }
 
         var q = max(0.35, min(0.95, quality))
-        for _ in 0..<3 {
+        var smallestData: Data?
+        for attempt in 0..<3 {
             let data = NSMutableData()
             guard let dest = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else {
                 throw CUError(.actionFailed, "Failed to create JPEG image destination.")
@@ -352,12 +356,19 @@ public final class CaptureEngine {
             guard CGImageDestinationFinalize(dest) else {
                 throw CUError(.actionFailed, "Failed to finalize JPEG encoding.")
             }
-            if data.length <= 1_200_000 || q <= 0.45 {
-                return (data as Data, "image/jpeg", "jpg")
+            let swiftData = data as Data
+            if smallestData == nil || swiftData.count < (smallestData?.count ?? Int.max) {
+                smallestData = swiftData
             }
-            q -= 0.18
+            if swiftData.count <= 1_200_000 || attempt == 2 || q <= 0.45 {
+                return (swiftData, "image/jpeg", "jpg")
+            }
+            q = max(0.35, q - 0.18)
         }
 
+        if let fallback = smallestData {
+            return (fallback, "image/jpeg", "jpg")
+        }
         throw CUError(.actionFailed, "Failed to encode JPEG image within size limit.")
     }
 

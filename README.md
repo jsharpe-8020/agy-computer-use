@@ -102,16 +102,16 @@ Measured on Apple Silicon (`arm64`, macOS `27.2.0`, 12 CPUs, Dell U4919DW `5120x
 - **Calculator (9-op arithmetic):** Passed in `171 ms`, AX readback `val="45"`.
 - **TextEdit (Unicode + emoji + multi-line clipboard restore):** Passed (`"Carmack + Dean 🚀 λ=42\nLine two ✓"`), clipboard SHA-256 intact.
 - **Claude Held-Out Faults ([`benchmarks/claude_heldout_faults.json`](benchmarks/claude_heldout_faults.json)):** **13/13 passed** (`D1`, `D2a`, `D2b`, `D3`, `D4`, `D5`, `S1`–`S7`) — SHA-256 `79486930e0ee3134631a2cc2284b2ee7bd03b034ce5fe305628bb3c81bc270f8`.
-- **Unit Test Suite (`agy-cu-tests`):** **92/92 passed, 0 failed**.
+- **Unit Test Suite (`agy-cu-tests`):** **135/135 passed, 0 failed**.
 
 ### Background Coexistence Mode ("Two-Player Mac", `background: true`)
 
-- **`cu_scope(window_id, background: true)`:** Automates target apps and background Chrome windows (`window_index`) using `AXPress`/`AXSetValue`, `ScreenCaptureKit(desktopIndependentWindow:)`, `CGEvent.postToPid` scrolls/keystrokes (never touching your shared system clipboard), and **`cu_chrome`** non-disruptive tab actions (`focus_tab` / `new_tab` with `background: true`, plus `tab_index` on `navigate`, `extract_page`, `dom_snapshot`, and `eval` so you read or drive background tabs without switching the user's active tab). Your typing and clicking in other apps continues freely, while direct interaction inside the scoped window still yields (`USER_TOOK_OVER`) and global **double-Escape** always remains armed.
+- **`cu_scope(window_id, background: true)`:** Automates target apps and background Chrome windows (`window_index`) using `AXPress`/`AXSetValue`, `ScreenCaptureKit(desktopIndependentWindow:)`, `CGEvent.postToPid` scrolls/keystrokes (never touching your shared system clipboard), and **`cu_chrome`** non-disruptive tab actions (`focus_tab` / `new_tab` with `background: true`, plus persistent `tab_id` and `expected_url_contains` across `navigate`, `extract_page`, `dom_snapshot`, `eval`, and `upload_file` so you read or drive background tabs reliably without switching the user's active tab). Your typing and clicking in other apps continues freely (with occlusion-aware foreground window awareness), while direct unoccluded interaction inside the scoped window still yields (`USER_TOOK_OVER`) and global **double-Escape** always remains armed.
 
 ### Chrome Tier 1 (`web_only` AXWebArea) & Tier 2 (`cu_chrome` Bridge) & Native Uploads (`cu_file_pick`)
 
 - **Tier 1 (`AXEnhancedUserInterface` auto-hydration + `web_only: true`):** Automatically hydrates Chromium/Electron `AXWebArea` content on `cu_scope` (`web_area_hydrated: true`, `141` initial nodes, `679 ms`) and jumps directly into the live DOM sub-tree with `cu_observe(mode: "ax", web_only: true)` (`80` web nodes from `228` visited, `web_root_found: true`, **`43 ms`**) while preserving early URL-based sensitive-window checks (`AXURL` + address bar) and restoring enhanced-UI attributes on `cu_release`.
-- **Tier 2 (`cu_chrome` Bridge, v2.2):** Direct Apple Events + CDP (`127.0.0.1:9222`) bridge with JavaScriptCore expression-syntax validation, single-Apple-Event atomic safety prechecks, post-redirect URL validation, open **Shadow DOM** traversal (`dom_snapshot` / `extract_page` / `upload_file` descend into open `shadowRoot` components), `tab_index` routing across background tabs, `new_tab(background: true)`, **zero-focus `upload_file`** (populates `<input type="file">` via `DataTransfer` + `File` without opening `NSOpenPanel` or stealing window focus), cross-process foreground locking (`/tmp/agy-cu-foreground.lock`), and `<20 ms` **`MODAL_SHEET_OPEN`** fast-fail when an `NSOpenPanel` sheet blocks Chrome Apple Events.
+- **Tier 2 (`cu_chrome` Bridge, v2.3):** Direct Apple Events + CDP (`127.0.0.1:9222`) bridge with JavaScriptCore expression-syntax validation (including hardened `validateJavaScript` / CDP URL blocking and `JS_EXCEPTION` catching), single-Apple-Event atomic safety prechecks, post-redirect URL validation, open **Shadow DOM** + iframe traversal, persistent `tab_id` + `expected_url_contains` routing across background tabs, `new_tab(background: true)`, **zero-focus `upload_file`** (populates `<input type="file">` via `DataTransfer`, native `files` setter, and React `_valueTracker` reset without opening `NSOpenPanel` or stealing window focus), full cross-process foreground locking across all HID paths (`~/.cache/agy-cu/foreground.lock` with `O_NOFOLLOW`), and `<20 ms` **`MODAL_SHEET_OPEN`** fast-fail when an `NSOpenPanel` sheet blocks Chrome Apple Events.
 - **Native File Picker Fallback (`cu_file_pick`):** For native macOS apps outside Chrome, focuses open `AXSheet` dialogs directly, drives Finder **Go to Folder (`cmd+shift+g`)** with sensitive-path blocking (`.ssh`, `.aws`, `.env`, keys), and confirms `Open` without fragile column scrolling.
 
 ---
@@ -131,7 +131,7 @@ Measured on Apple Silicon (`arm64`, macOS `27.2.0`, 12 CPUs, Dell U4919DW `5120x
 | `cu_drag` | Coordinate or ref-to-ref drag |
 | `cu_wait` | Event/poll wait for text, ref appear/disappear, title change, or UI settle |
 | `cu_run` | Transactional batched UI micro-program with `expect` predicates & `PlanCache` |
-| `cu_chrome` | Direct Chrome bridge (`tabs`, `focus_tab`, `new_tab`, `navigate`, `extract_page`, `dom_snapshot`, `eval`, zero-focus `upload_file` on `window_index` + `tab_index`) |
+| `cu_chrome` | Direct Chrome bridge (`tabs`, `focus_tab`, `new_tab`, `navigate`, `extract_page`, `dom_snapshot`, `eval`, zero-focus `upload_file` via persistent `tab_id` + `expected_url_contains` or `window_index`/`tab_index`) |
 | `cu_file_pick` | Fallback native-app `NSOpenPanel` file upload via sheet-focused Go to Folder (`cmd+shift+g`) + `Open` confirmation |
 | `cu_release` | Unscope window, disarm watchdog, restore session state & enhanced-UI attributes |
 
@@ -146,9 +146,9 @@ Measured on Apple Silicon (`arm64`, macOS `27.2.0`, 12 CPUs, Dell U4919DW `5120x
 ## Build, Test & Install
 
 ```bash
-make test         # Build release binary and run 92 native tests (CommandLineTools compatible)
+make test         # Build release binary and run 135 native tests (CommandLineTools compatible)
 make bench-quick  # Fast verification including real Calculator/TextEdit and 13/13 held-out faults
-make install      # Build, ad-hoc sign, install binary + plugin + auto-routing skill, dedupe MCP config
+make install      # Atomic stage, ad-hoc sign, install binary + plugin + auto-routing skill, dedupe MCP config
 ```
 
 ## Security Model

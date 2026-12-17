@@ -1,4 +1,5 @@
 import AgyCUCore
+import Darwin
 import Foundation
 
 private func writeStderr(_ message: String) {
@@ -19,6 +20,22 @@ struct AgyCUEntrypoint {
     static func main() async {
         let args = CommandLine.arguments
         let session = CUSession()
+        defer { session.shutdownCleanup() }
+
+        signal(SIGTERM, SIG_IGN)
+        signal(SIGINT, SIG_IGN)
+        let sigTermSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global(qos: .utility))
+        sigTermSrc.setEventHandler {
+            session.shutdownCleanup()
+            exit(0)
+        }
+        sigTermSrc.resume()
+        let sigIntSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global(qos: .utility))
+        sigIntSrc.setEventHandler {
+            session.shutdownCleanup()
+            exit(0)
+        }
+        sigIntSrc.resume()
 
         if args.count >= 2 && args[1] == "--cli" {
             let sub = args.count >= 3 ? args[2] : "status"
