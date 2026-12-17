@@ -719,6 +719,280 @@ public final class ChromeBridge {
         return parsed
     }
 
+    public static let maxUploadBytes = 25 * 1024 * 1024
+
+    public static func inferMimeType(forPath path: String) -> String {
+        let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
+        switch ext {
+        case "mp4", "m4v": return "video/mp4"
+        case "mov": return "video/quicktime"
+        case "webm": return "video/webm"
+        case "png": return "image/png"
+        case "jpg", "jpeg": return "image/jpeg"
+        case "gif": return "image/gif"
+        case "webp": return "image/webp"
+        case "svg": return "image/svg+xml"
+        case "pdf": return "application/pdf"
+        case "txt": return "text/plain"
+        case "md": return "text/markdown"
+        case "csv": return "text/csv"
+        case "json": return "application/json"
+        case "zip": return "application/zip"
+        default: return "application/octet-stream"
+        }
+    }
+
+    private static func jsStringLiteral(_ value: String) -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: [value], options: []),
+              let str = String(data: data, encoding: .utf8),
+              str.count >= 2 else {
+            return "\"\""
+        }
+        return String(str.dropFirst().dropLast())
+    }
+
+    /// Reads the JS payload from a local UTF-8 file so multi-megabyte `upload_file` payloads
+    /// execute in one single background Apple Event without hitting macOS `ARG_MAX` limits.
+    public static func atomicJSFileScript() -> String {
+        #"""
+        on run argv
+            set jsPath to item 1 of argv
+            set wIdx to (item 2 of argv) as integer
+            set tIdx to (item 3 of argv) as integer
+            set jsCode to read (POSIX file jsPath) as «class utf8»
+            tell application "Google Chrome"
+                if (count of windows) = 0 then error "NO_CHROME_WINDOW"
+                set targetWin to front window
+                if wIdx > 0 then
+                    if wIdx > (count of windows) then error "NO_CHROME_WINDOW"
+                    set targetWin to window wIdx
+                end if
+                set t to active tab of targetWin
+                if tIdx > 0 then
+                    if tIdx > (count of tabs of targetWin) then error "NO_CHROME_TAB"
+                    set t to tab tIdx of targetWin
+                end if
+                set u to URL of t
+                set ttl to title of t
+                set us to character id 31
+                ignoring case
+                    set isHttp to (u starts with "http://") or (u starts with "https://")
+                    if not isHttp then
+                        return "PRECHECK_BLOCKED" & us & ttl & us & u & us & "NON_HTTP_SCHEME"
+                    end if
+                    repeat with badPat in {"accounts.google", "passwords.google", "1password", "bitwarden", "lastpass", "dashlane", "captcha", "verify you are human", "challenge", "bank", "checkout", "payment"}
+                        if (u contains badPat) or (ttl contains badPat) then
+                            return "PRECHECK_SENSITIVE" & us & ttl & us & u & us & badPat
+                        end if
+                    end repeat
+                end ignoring
+                set jsOut to execute t javascript jsCode
+                return "OK" & us & ttl & us & u & us & jsOut
+            end tell
+        end run
+        """#
+    }
+
+    private func executeAtomicJSFromFile(_ js: String, windowIndex: Int? = nil, tabIndex: Int? = nil, timeoutSec: Double = 15.0) throws -> (title: String, url: String, payload: String) {
+        let tmpURL = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("agy-cu-upload-\(UUID().uuidString).js")
+        guard let jsData = js.data(using: .utf8),
+              FileManager.default.createFile(atPath: tmpURL.path, contents: jsData, attributes: [.posixPermissions: 0o600]) else {
+            throw CUError(.actionFailed, "Failed to create temporary JS file for Chrome upload.")
+        }
+        defer {
+            try? FileManager.default.removeItem(at: tmpURL)
+        }
+
+        let wIdx = max(0, windowIndex ?? 0)
+        let tIdx = max(0, tabIndex ?? 0)
+        let res = try runAppleScript(ChromeBridge.atomicJSFileScript(), args: [tmpURL.path, String(wIdx), String(tIdx)], timeoutSec: timeoutSec)
+        if res.exitCode != 0 {
+            throw mapAppleScriptError(res.stderr)
+        }
+        let parts = res.stdout.trimmingCharacters(in: CharacterSet(charactersIn: "\r\n"))
+            .split(separator: Character(UnicodeScalar(31)), maxSplits: 3, omittingEmptySubsequences: false)
+            .map(String.init)
+        guard parts.count >= 4 else {
+            throw CUError(.actionFailed, "Unexpected response format from Chrome Apple Event.")
+        }
+        let status = parts[0]
+        let title = parts[1]
+        let url = parts[2]
+        let payload = parts[3]
+
+        if status == "PRECHECK_BLOCKED" {
+            throw CUError(.deniedApp, "Blocked restricted Chrome tab scheme before file upload.")
+        }
+        if status == "PRECHECK_SENSITIVE" {
+            throw CUError(.needsHuman, "Target Chrome tab '\(title)' looks sensitive (\(payload)); paused for human review.")
+        }
+        try enforceTabSafety(title: title, url: url)
+        return (title, url, payload)
+    }
+
+    /// Populate a local `<input type="file">` inside a Chrome tab (including open Shadow DOM) directly via
+    /// `DataTransfer` + `File` without opening `NSOpenPanel` or stealing window focus.
+    public func uploadFile(
+        path rawPath: String,
+        selector: String? = nil,
+        triggerSelector: String? = nil,
+        windowIndex: Int? = nil,
+        tabIndex: Int? = nil
+    ) throws -> [String: Any] {
+        let trimmedPath = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPath.isEmpty else {
+            throw CUError(.invalidParams, "cu_chrome(action:'upload_file') requires non-empty path.")
+        }
+
+        let expandedURL = URL(fileURLWithPath: (trimmedPath as NSString).expandingTildeInPath).standardizedFileURL
+        let resolvedURL = expandedURL.resolvingSymlinksInPath()
+        if let sensitive = SecurityPolicy.isSensitiveFilePath(expandedURL.path) ?? SecurityPolicy.isSensitiveFilePath(resolvedURL.path) {
+            throw CUError(.needsHuman, sensitive, details: ["path": expandedURL.path])
+        }
+
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: expandedURL.path, isDirectory: &isDir), !isDir.boolValue else {
+            throw CUError(.invalidParams, "Upload file does not exist (or is a directory) at '\(expandedURL.path)'.")
+        }
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: resolvedURL.path)
+        let fileSize = (attrs[.size] as? NSNumber)?.intValue ?? 0
+        guard fileSize <= ChromeBridge.maxUploadBytes else {
+            throw CUError(.invalidParams, "File '\(expandedURL.lastPathComponent)' (\(fileSize) bytes) exceeds max upload size of \(ChromeBridge.maxUploadBytes) bytes.")
+        }
+
+        let fileData = try Data(contentsOf: resolvedURL)
+        let b64 = fileData.base64EncodedString()
+        let fileName = expandedURL.lastPathComponent
+        let mimeType = ChromeBridge.inferMimeType(forPath: expandedURL.path)
+        let fileExt = expandedURL.pathExtension.lowercased()
+        let trimmedSelector = selector?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedTrigger = triggerSelector?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        let js = """
+        (() => {
+          const href = (location.href || '').toLowerCase();
+          if (!href.startsWith('http://') && !href.startsWith('https://')) {
+            return JSON.stringify({ ok: false, error: 'BLOCKED_SCHEME' });
+          }
+          const collectRoots = (root, out = []) => {
+            if (!root) return out;
+            out.push(root);
+            const all = root.querySelectorAll ? root.querySelectorAll('*') : [];
+            for (const el of all) {
+              if (el.shadowRoot) collectRoots(el.shadowRoot, out);
+            }
+            return out;
+          };
+          const queryAllDeep = (sel) => {
+            if (!sel) return [];
+            const roots = collectRoots(document, []);
+            const res = [];
+            for (const r of roots) {
+              if (r.querySelectorAll) {
+                for (const el of r.querySelectorAll(sel)) res.push(el);
+              }
+            }
+            return res;
+          };
+
+          const selector = \(ChromeBridge.jsStringLiteral(trimmedSelector));
+          const triggerSelector = \(ChromeBridge.jsStringLiteral(trimmedTrigger));
+          const fileName = \(ChromeBridge.jsStringLiteral(fileName));
+          const mimeType = \(ChromeBridge.jsStringLiteral(mimeType));
+          const fileExt = \(ChromeBridge.jsStringLiteral(fileExt));
+          const b64 = \(ChromeBridge.jsStringLiteral(b64));
+
+          let captured = (window.__agyCapturedFileInput && window.__agyCapturedFileInput.isConnected && window.__agyCapturedFileInput.tagName === 'INPUT' && window.__agyCapturedFileInput.type === 'file')
+            ? window.__agyCapturedFileInput
+            : null;
+          let usedTrigger = false;
+
+          if (triggerSelector) {
+            const origClick = HTMLInputElement.prototype.click;
+            HTMLInputElement.prototype.click = function() {
+              if (this && this.type === 'file') {
+                captured = this;
+                window.__agyCapturedFileInput = this;
+                return;
+              }
+              return origClick.apply(this, arguments);
+            };
+            try {
+              const trigEl = queryAllDeep(triggerSelector)[0];
+              if (trigEl) {
+                usedTrigger = true;
+                trigEl.click();
+              }
+            } finally {
+              HTMLInputElement.prototype.click = origClick;
+            }
+          }
+
+          const allInputs = queryAllDeep('input[type="file"]');
+          let target = captured;
+          if (!target && selector) {
+            target = queryAllDeep(selector).find(el => el.tagName === 'INPUT' && el.type === 'file') || null;
+          }
+          if (!target && allInputs.length > 0) {
+            const mimePrefix = mimeType.includes('/') ? mimeType.split('/')[0] + '/*' : '';
+            target = allInputs.find(el => {
+              const acc = (el.accept || '').toLowerCase();
+              if (!acc) return false;
+              return acc.includes(mimeType.toLowerCase())
+                || (mimePrefix && acc.includes(mimePrefix))
+                || (fileExt && acc.includes('.' + fileExt));
+            }) || allInputs[0];
+          }
+
+          if (!target) {
+            return JSON.stringify({ ok: false, error: 'NO_FILE_INPUT', count: 0, used_trigger: usedTrigger });
+          }
+
+          const bin = atob(b64);
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          const file = new File([bytes], fileName, { type: mimeType, lastModified: Date.now() });
+          const dt = new DataTransfer();
+          dt.items.add(file);
+          target.files = dt.files;
+          target.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+          target.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+          window.__agyCapturedFileInput = null;
+
+          return JSON.stringify({
+            ok: true,
+            file_name: fileName,
+            mime_type: mimeType,
+            byte_count: bytes.length,
+            files_count: target.files ? target.files.length : 0,
+            input_accept: target.accept || '',
+            used_trigger: usedTrigger
+          });
+        })()
+        """
+
+        let execResult = try executeAtomicJSFromFile(js, windowIndex: windowIndex, tabIndex: tabIndex, timeoutSec: 15.0)
+        guard let data = execResult.payload.data(using: .utf8),
+              var parsed = JSONCodec.parseObject(data) else {
+            throw CUError(.actionFailed, "Unexpected upload_file response from Chrome.")
+        }
+        if let errTag = parsed["error"] as? String {
+            if errTag == "BLOCKED_SCHEME" {
+                throw CUError(.deniedApp, "Blocked restricted URL scheme inside cu_chrome upload_file.")
+            }
+            if errTag == "NO_FILE_INPUT" {
+                throw CUError(.actionFailed, "No <input type=\"file\"> found in target Chrome tab (including open Shadow DOM). Open the upload UI first or pass trigger_selector.")
+            }
+            throw CUError(.actionFailed, "Chrome upload_file failed: \(errTag)")
+        }
+        parsed["action"] = "upload_file"
+        parsed["url"] = execResult.url
+        parsed["title"] = execResult.title
+        return parsed
+    }
+
     // MARK: - Internal Helpers
 
     private static func isRestrictedOrSensitiveTab(title: String, url: String) -> Bool {

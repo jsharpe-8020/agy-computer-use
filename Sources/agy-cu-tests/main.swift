@@ -406,7 +406,7 @@ private func runMCPProtocolTest() async {
 
     let initLine = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}"
     let initResp = await server.handleJSONLine(initLine) ?? ""
-    check(initResp.contains("\"protocolVersion\":\"2024-11-05\"") && initResp.contains("agy-cu") && initResp.contains("2.1.0"), "MCP initialize responds cleanly with v2.1.0")
+    check(initResp.contains("\"protocolVersion\":\"2024-11-05\"") && initResp.contains("agy-cu") && initResp.contains("2.2.0"), "MCP initialize responds cleanly with v2.2.0")
 
     let listLine = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}"
     let listResp = await server.handleJSONLine(listLine) ?? ""
@@ -418,7 +418,7 @@ private func runMCPProtocolTest() async {
         check(tools.count == 14 && names.contains("cu_run") && names.contains("cu_chrome") && names.contains("cu_file_pick"), "MCP tools/list returns all 14 tools including cu_run, cu_chrome, and cu_file_pick (got \(tools.count))")
         let scopeSchema = (tools.first(where: { ($0["name"] as? String) == "cu_scope" })?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]
         let chromeActionEnum = (((tools.first(where: { ($0["name"] as? String) == "cu_chrome" })?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any])?["action"] as? [String: Any])?["enum"] as? [String] ?? []
-        check(scopeSchema?["background"] != nil && chromeActionEnum.contains("extract_page") && chromeActionEnum.contains("new_tab"), "MCP schemas include background coexist, extract_page, and new_tab")
+        check(scopeSchema?["background"] != nil && chromeActionEnum.contains("extract_page") && chromeActionEnum.contains("new_tab") && chromeActionEnum.contains("upload_file"), "MCP schemas include background coexist, extract_page, new_tab, and upload_file")
     } else {
         check(false, "MCP tools/list returns valid JSON tool array")
     }
@@ -620,6 +620,75 @@ private func runCoexistTests() {
     )
 }
 
+private func runV22UploadAndLockTests() {
+    check(ChromeBridge.inferMimeType(forPath: "/tmp/demo.mp4") == "video/mp4", "inferMimeType maps .mp4 to video/mp4")
+    check(ChromeBridge.inferMimeType(forPath: "/tmp/pic.PNG") == "image/png", "inferMimeType maps .PNG case-insensitively to image/png")
+    check(ChromeBridge.inferMimeType(forPath: "/tmp/pic.jpeg") == "image/jpeg", "inferMimeType maps .jpeg to image/jpeg")
+    check(ChromeBridge.inferMimeType(forPath: "/tmp/doc.pdf") == "application/pdf", "inferMimeType maps .pdf to application/pdf")
+    check(ChromeBridge.inferMimeType(forPath: "/tmp/raw.bin") == "application/octet-stream", "inferMimeType falls back to application/octet-stream")
+
+    let fileScript = ChromeBridge.atomicJSFileScript()
+    check(
+        fileScript.contains("POSIX file") &&
+        fileScript.contains("PRECHECK_BLOCKED") &&
+        fileScript.contains("PRECHECK_SENSITIVE"),
+        "ChromeBridge atomicJSFileScript preserves security prechecks while reading JS from file"
+    )
+
+    let bridge = ChromeBridge()
+    var sshBlocked = false
+    do {
+        _ = try bridge.uploadFile(path: "~/.ssh/id_rsa")
+    } catch let err as CUError {
+        sshBlocked = (err.code == .needsHuman)
+    } catch {}
+    check(sshBlocked, "ChromeBridge uploadFile blocks sensitive ~/.ssh/id_rsa path fail-closed")
+
+    var envBlocked = false
+    do {
+        _ = try bridge.uploadFile(path: "/tmp/.env")
+    } catch let err as CUError {
+        envBlocked = (err.code == .needsHuman)
+    } catch {}
+    check(envBlocked, "ChromeBridge uploadFile blocks sensitive /tmp/.env path fail-closed")
+
+    var missingRejected = false
+    do {
+        _ = try bridge.uploadFile(path: "/tmp/nonexistent-\(UUID().uuidString).mp4")
+    } catch let err as CUError {
+        missingRejected = (err.code == .invalidParams)
+    } catch {}
+    check(missingRejected, "ChromeBridge uploadFile rejects nonexistent path with INVALID_PARAMS")
+
+    let lockPath = URL(fileURLWithPath: NSTemporaryDirectory())
+        .appendingPathComponent("agy-cu-test-fg-\(UUID().uuidString).lock").path
+    defer { try? FileManager.default.removeItem(atPath: lockPath) }
+
+    let l1 = ForegroundLock(path: lockPath)
+    let l2 = ForegroundLock(path: lockPath)
+    var lockAcquired = false
+    do {
+        lockAcquired = try l1.acquire()
+    } catch {}
+    check(lockAcquired && l1.isHeld, "ForegroundLock acquires exclusive lock cleanly")
+
+    var secondBlocked = false
+    do {
+        _ = try l2.acquire()
+    } catch let err as CUError {
+        secondBlocked = (err.code == .actionFailed) && err.message.contains("holds foreground focus")
+    } catch {}
+    check(secondBlocked, "Second ForegroundLock instance rejects non-blocking contention when first holds focus")
+
+    l1.release()
+    var reacquired = false
+    do {
+        reacquired = try l2.acquire()
+    } catch {}
+    check(reacquired && l2.isHeld, "ForegroundLock re-acquires cleanly after first owner releases")
+    l2.release()
+}
+
 @main
 struct AgyCUTestsRunner {
     static func main() async {
@@ -634,6 +703,7 @@ struct AgyCUTestsRunner {
             await runMCPProtocolTest()
             runChromeBridgeTests()
             runCoexistTests()
+            runV22UploadAndLockTests()
         } catch {
             failedTests += 1
             print("UNEXPECTED ERROR: \(error)")

@@ -1,7 +1,80 @@
 import AppKit
 import ApplicationServices
 import CoreGraphics
+import Darwin
 import Foundation
+
+@_silgen_name("flock")
+private func posixFlock(_ fd: Int32, _ operation: Int32) -> Int32
+
+/// Cross-process non-blocking file lock preventing multiple concurrent `agy-cu` instances
+/// from stealing foreground window focus or wrestling over the physical mouse/keyboard.
+public final class ForegroundLock {
+    public static let defaultLockPath = "/tmp/agy-cu-foreground.lock"
+
+    public let path: String
+    private var fd: Int32 = -1
+    private let threadLock = NSLock()
+
+    public init(path: String = ForegroundLock.defaultLockPath) {
+        self.path = path
+    }
+
+    deinit {
+        release()
+    }
+
+    public var isHeld: Bool {
+        threadLock.lock()
+        defer { threadLock.unlock() }
+        return fd >= 0
+    }
+
+    @discardableResult
+    public func acquire() throws -> Bool {
+        threadLock.lock()
+        defer { threadLock.unlock() }
+        if fd >= 0 {
+            return true
+        }
+        let openFd = Darwin.open(path, O_CREAT | O_RDWR, 0o600)
+        guard openFd >= 0 else {
+            throw CUError(.actionFailed, "Failed to open foreground lock '\(path)' (errno=\(errno)).")
+        }
+        if posixFlock(openFd, LOCK_EX | LOCK_NB) != 0 {
+            let lockErr = errno
+            Darwin.close(openFd)
+            if lockErr == EWOULDBLOCK || lockErr == EAGAIN {
+                let ownerRaw = (try? String(contentsOfFile: path, encoding: .utf8))?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let ownerDesc = ownerRaw.isEmpty ? "another agy-cu session" : "another agy-cu session (PID \(ownerRaw))"
+                throw CUError(
+                    .actionFailed,
+                    "\(ownerDesc) currently holds foreground focus. Use cu_scope(..., background: true) or cu_chrome(...) to work without stealing the mouse/keyboard."
+                )
+            }
+            throw CUError(.actionFailed, "Failed to acquire foreground lock '\(path)' (errno=\(lockErr)).")
+        }
+
+        _ = Darwin.ftruncate(openFd, 0)
+        _ = Darwin.lseek(openFd, 0, SEEK_SET)
+        let pidBytes = Array("\(getpid())\n".utf8)
+        _ = pidBytes.withUnsafeBytes { buf in
+            Darwin.write(openFd, buf.baseAddress, buf.count)
+        }
+        fd = openFd
+        return true
+    }
+
+    public func release() {
+        threadLock.lock()
+        defer { threadLock.unlock() }
+        guard fd >= 0 else { return }
+        _ = posixFlock(fd, LOCK_UN)
+        _ = Darwin.close(fd)
+        fd = -1
+    }
+}
 
 /// Central stateful session controller orchestrating perception, actuation, policy,
 /// event-driven AXObserver, listen-only CGEventTap watchdog, transactional `cu_run`, and plan cache.
@@ -15,6 +88,7 @@ public final class CUSession {
     public let planCache: PlanCache
     private let runner: ActionRunner
     private let chromeBridge = ChromeBridge()
+    private let foregroundLock = ForegroundLock()
 
     private var scopedWindowId: CGWindowID?
     private var scopedPid: pid_t?
@@ -63,6 +137,7 @@ public final class CUSession {
     }
 
     deinit {
+        foregroundLock.release()
         eventObserver.stop()
         input.watchdog.stopTap()
     }
@@ -299,7 +374,10 @@ public final class CUSession {
         let desc = resolved.descriptor
 
         if focus {
+            try foregroundLock.acquire()
             input.focusAppAndWindow(pid: desc.pid, axWindow: resolved.axWindow)
+        } else {
+            foregroundLock.release()
         }
 
         let newEpoch = bumpEpoch()
@@ -1032,6 +1110,7 @@ public final class CUSession {
     }
 
     private func clearScope(markHardKilled: Bool = false) {
+        foregroundLock.release()
         eventObserver.stop()
         scopedWindowId = nil
         scopedPid = nil
@@ -1216,8 +1295,21 @@ public final class CUSession {
                 throw CUError(.invalidParams, "cu_chrome(action:'eval') requires js.")
             }
             out = try chromeBridge.evalJS(js, windowIndex: wIdx, tabIndex: tIdx)
+        case "upload_file":
+            guard let path = args["path"] as? String else {
+                throw CUError(.invalidParams, "cu_chrome(action:'upload_file') requires path.")
+            }
+            let selector = args["selector"] as? String
+            let triggerSelector = args["trigger_selector"] as? String
+            out = try chromeBridge.uploadFile(
+                path: path,
+                selector: selector,
+                triggerSelector: triggerSelector,
+                windowIndex: wIdx,
+                tabIndex: tIdx
+            )
         default:
-            throw CUError(.invalidParams, "Unsupported cu_chrome action '\(action)'. Expected tabs|focus_tab|new_tab|navigate|dom_snapshot|extract_page|eval.")
+            throw CUError(.invalidParams, "Unsupported cu_chrome action '\(action)'. Expected tabs|focus_tab|new_tab|navigate|dom_snapshot|extract_page|eval|upload_file.")
         }
 
         if isMutating {

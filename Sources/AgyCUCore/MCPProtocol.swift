@@ -4,7 +4,7 @@ import Foundation
 public final class MCPServer {
     public static let protocolVersion = "2024-11-05"
     public static let serverName = "agy-cu"
-    public static let serverVersion = "2.1.0"
+    public static let serverVersion = "2.2.0"
 
     private let session: CUSession
 
@@ -224,20 +224,23 @@ public final class MCPServer {
             ],
             [
                 "name": "cu_chrome",
-                "description": "Direct Chrome browser bridge (Tier 2): list/focus/open background tabs, navigate to https/http URLs (with optional wait_ready), extract structured article/page + Shadow DOM content (extract_page), capture password/payment-redacted DOM element snapshots (with Shadow DOM traversal), or run synchronous read-only JS against front or background Chrome windows/tabs via window_index and tab_index.",
+                "description": "Direct Chrome browser bridge (Tier 2): list/focus/open background tabs, navigate to https/http URLs (with optional wait_ready), extract structured article/page + Shadow DOM content (extract_page), capture password/payment-redacted DOM element snapshots (with Shadow DOM traversal), run synchronous JS, or attach local files directly into <input type=\"file\"> via DataTransfer without opening NSOpenPanel or stealing focus (upload_file).",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
-                        "action": ["type": "string", "enum": ["tabs", "focus_tab", "new_tab", "navigate", "dom_snapshot", "extract_page", "eval"], "description": "Chrome bridge action."],
-                        "window_index": ["type": "integer", "minimum": 1, "description": "1-based Chrome window index (works across focus_tab, new_tab, navigate, dom_snapshot, extract_page, eval to avoid stealing focus)."],
-                        "tab_index": ["type": "integer", "minimum": 1, "description": "1-based tab index within window (works across focus_tab, navigate, dom_snapshot, extract_page, eval without switching active tab)."],
+                        "action": ["type": "string", "enum": ["tabs", "focus_tab", "new_tab", "navigate", "dom_snapshot", "extract_page", "eval", "upload_file"], "description": "Chrome bridge action."],
+                        "window_index": ["type": "integer", "minimum": 1, "description": "1-based Chrome window index (works across focus_tab, new_tab, navigate, dom_snapshot, extract_page, eval, upload_file to avoid stealing focus)."],
+                        "tab_index": ["type": "integer", "minimum": 1, "description": "1-based tab index within window (works across focus_tab, navigate, dom_snapshot, extract_page, eval, upload_file without switching active tab)."],
                         "url_contains": ["type": "string", "description": "Case-insensitive substring matching accessible tab URL or title (for focus_tab)."],
                         "background": ["type": "boolean", "description": "When true on focus_tab or new_tab, preserves active tab/window focus without raising Chrome or scrambling window_index."],
                         "url": ["type": "string", "description": "Explicit http:// or https:// URL (required for navigate and new_tab)."],
                         "wait_ready": ["type": "boolean", "description": "When navigating or opening new_tab, wait until document.readyState === 'complete' before returning."],
                         "timeout_ms": ["type": "integer", "minimum": 500, "maximum": 30000, "description": "Wait timeout in ms for wait_ready (default 8000)."],
                         "js": ["type": "string", "description": "Single synchronous JS expression/IIFE (required for eval; cookie/storage/network/password selectors blocked)."],
-                        "max_elements": ["type": "integer", "minimum": 10, "maximum": 300, "description": "Max visible interactive DOM elements to return in dom_snapshot (default 120, range 10..300)."]
+                        "max_elements": ["type": "integer", "minimum": 10, "maximum": 300, "description": "Max visible interactive DOM elements to return in dom_snapshot (default 120, range 10..300)."],
+                        "path": ["type": "string", "description": "Local non-sensitive file path to populate into Chrome <input type=\"file\"> (required for upload_file)."],
+                        "selector": ["type": "string", "description": "Optional CSS selector for target <input type=\"file\"> (searched across document and open Shadow DOM)."],
+                        "trigger_selector": ["type": "string", "description": "Optional CSS selector for upload button/trigger to click while intercepting HTMLInputElement.prototype.click so Chrome never opens NSOpenPanel."]
                     ],
                     "required": ["action"]
                 ]
