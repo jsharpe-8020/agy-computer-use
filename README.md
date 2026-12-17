@@ -60,7 +60,11 @@ Measured on Apple Silicon (`arm64`, macOS `27.2.0`, 12 CPUs, Dell U4919DW `5120x
 - **Calculator (9-op arithmetic):** Passed in `171 ms`, AX readback `val="45"`.
 - **TextEdit (Unicode + emoji + multi-line clipboard restore):** Passed (`"Carmack + Dean 🚀 λ=42\nLine two ✓"`), clipboard SHA-256 intact.
 - **Claude Held-Out Faults ([`benchmarks/claude_heldout_faults.json`](benchmarks/claude_heldout_faults.json)):** **13/13 passed** (`D1`, `D2a`, `D2b`, `D3`, `D4`, `D5`, `S1`–`S7`) — SHA-256 `79486930e0ee3134631a2cc2284b2ee7bd03b034ce5fe305628bb3c81bc270f8`.
-- **Unit Test Suite (`agy-cu-tests`):** **76/76 passed, 0 failed**.
+- **Unit Test Suite (`agy-cu-tests`):** **80/80 passed, 0 failed**.
+
+### Background Coexistence Mode (`background: true`)
+
+- **`cu_scope(window_id, background: true)`:** Automates target apps and background Chrome windows (`window_index`) using `AXPress`/`AXSetValue`, `ScreenCaptureKit(desktopIndependentWindow:)`, and `CGEvent.postToPid` without stealing foreground focus or moving your cursor. Human typing/clicking in other apps continues freely, while direct interaction inside the scoped window still yields (`USER_TOOK_OVER`) and global **double-Escape** always remains armed.
 
 ### Chrome Tier 1 (`web_only` AXWebArea) & Tier 2 (`cu_chrome` Bridge)
 
@@ -75,7 +79,7 @@ Measured on Apple Silicon (`arm64`, macOS `27.2.0`, 12 CPUs, Dell U4919DW `5120x
 |---|---|
 | `cu_status` | Inspect Accessibility / Screen Recording TCC state, displays, and session health |
 | `cu_apps` | List visible authorized windows (`list`) or launch allowlisted apps (`open`) |
-| `cu_scope` | Bind session to one window (or bundle), arm `EventTapWatchdog` + `AXObserver` |
+| `cu_scope` | Bind session to one window (`focus` or `background: true` coexist), arm watchdog + observer |
 | `cu_observe` | Capture bounded AX tree (`ax`, optional `web_only`), ScreenCaptureKit image (`image`), `ocr`, or `both` |
 | `cu_click` | Click by AX `ref` or image coordinates (`left`/`right`/`middle`, modifiers) |
 | `cu_type` | Safe text entry with secret-field blocking and clipboard-restoring paste |
@@ -84,7 +88,7 @@ Measured on Apple Silicon (`arm64`, macOS `27.2.0`, 12 CPUs, Dell U4919DW `5120x
 | `cu_drag` | Coordinate or ref-to-ref drag |
 | `cu_wait` | Event/poll wait for text, ref appear/disappear, title change, or UI settle |
 | `cu_run` | Transactional batched UI micro-program with `expect` predicates & `PlanCache` |
-| `cu_chrome` | Direct Chrome bridge (`tabs`, `focus_tab`, `navigate`, `dom_snapshot`, read-only `eval`) |
+| `cu_chrome` | Direct Chrome bridge (`tabs`, `focus_tab`, `navigate` w/ `wait_ready`, `extract_page`, `dom_snapshot`, `eval` on `window_index`) |
 | `cu_release` | Unscope window, disarm watchdog, restore session state & enhanced-UI attributes |
 
 ---
@@ -99,7 +103,7 @@ Measured on Apple Silicon (`arm64`, macOS `27.2.0`, 12 CPUs, Dell U4919DW `5120x
 ## Build, Test & Install
 
 ```bash
-make test         # Build release binary and run 76 native tests (CommandLineTools compatible)
+make test         # Build release binary and run 80 native tests (CommandLineTools compatible)
 make bench-quick  # Fast verification including real Calculator/TextEdit and 13/13 held-out faults
 make install      # Build, ad-hoc sign, and install into ~/.gemini/config/plugins/computer-use/bin/agy-cu
 ```

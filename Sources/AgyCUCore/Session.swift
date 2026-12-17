@@ -21,6 +21,7 @@ public final class CUSession {
     private var scopedBundleId: String?
     private var scopedAppName: String?
     private var scopedAXWindow: AXUIElement?
+    private var scopedBackground: Bool = false
 
     private let stateLock = NSLock()
     private var epoch: Int = 0
@@ -289,7 +290,8 @@ public final class CUSession {
         let widNum = (args["window_id"] as? NSNumber)?.uint32Value
         let wid = widNum.map { CGWindowID($0) }
         let bid = args["bundle_id"] as? String
-        let focus = (args["focus"] as? Bool) ?? true
+        let background = (args["background"] as? Bool) ?? false
+        let focus = background ? false : ((args["focus"] as? Bool) ?? true)
 
         let resolved = try ax.resolveWindow(windowId: wid, bundleId: bid, policy: policy)
         let desc = resolved.descriptor
@@ -304,9 +306,14 @@ public final class CUSession {
         scopedBundleId = desc.bundleId
         scopedAppName = desc.appName
         scopedAXWindow = resolved.axWindow
+        scopedBackground = background
         watchdogTripped = false
         sessionReleasedByHardKill = false
-        input.watchdog.arm()
+        input.watchdog.arm(
+            coexist: background,
+            scopedPid: desc.pid,
+            scopedFrame: desc.frame
+        )
 
         _ = eventObserver.start(pid: desc.pid, axWindow: resolved.axWindow) { [weak self] in
             // Bump epoch on live window move/resize so stale pixel images reject immediately (D3)
@@ -346,6 +353,7 @@ public final class CUSession {
         var scopePayload: [String: Any] = [
             "ok": true,
             "epoch": newEpoch,
+            "background": background,
             "state_hash": snap.stateHash,
             "ax_observer_active": eventObserver.isRunning,
             "event_tap_active": input.watchdog.tapActive,
@@ -722,8 +730,15 @@ public final class CUSession {
         let epochBefore = currentEpoch()
         let obsSeq = eventObserver.currentSequence()
 
-        input.focusAppAndWindow(pid: scope.descriptor.pid, axWindow: scope.axWindow)
-        try input.pressKeyCombo(combo, repeatCount: repeatCount)
+        let method: String
+        if scopedBackground {
+            try input.sendKeyComboBackground(pid: scope.descriptor.pid, combo: combo, repeatCount: repeatCount)
+            method = "post_to_pid_key"
+        } else {
+            input.focusAppAndWindow(pid: scope.descriptor.pid, axWindow: scope.axWindow)
+            try input.pressKeyCombo(combo, repeatCount: repeatCount)
+            method = "cgevent_key"
+        }
 
         let obsWait = waitViaObserver(since: obsSeq, timeoutMs: 12)
         return try finalizeMutation(
@@ -731,7 +746,7 @@ public final class CUSession {
             scope: scope,
             beforeSnap: beforeSnap,
             epochBefore: epochBefore,
-            method: "cgevent_key",
+            method: method,
             resolvedTarget: "\(combo) x\(repeatCount)",
             startedAt: t0,
             obsWait: obsWait
@@ -767,8 +782,15 @@ public final class CUSession {
         }
 
         try validatePointInWindow(point, windowFrame: scope.descriptor.frame)
-        input.focusAppAndWindow(pid: scope.descriptor.pid, axWindow: scope.axWindow)
-        try input.scroll(at: point, dx: dx, dy: dy, restoreCursor: true)
+        let method: String
+        if scopedBackground {
+            try input.scrollBackground(pid: scope.descriptor.pid, dx: dx, dy: dy)
+            method = "post_to_pid_scroll"
+        } else {
+            input.focusAppAndWindow(pid: scope.descriptor.pid, axWindow: scope.axWindow)
+            try input.scroll(at: point, dx: dx, dy: dy, restoreCursor: true)
+            method = "cgevent_scroll"
+        }
 
         let obsWait = waitViaObserver(since: obsSeq, timeoutMs: 12)
         return try finalizeMutation(
@@ -776,7 +798,7 @@ public final class CUSession {
             scope: scope,
             beforeSnap: beforeSnap,
             epochBefore: epochBefore,
-            method: "cgevent_scroll",
+            method: method,
             resolvedTarget: "\(targetDesc) dx=\(dx) dy=\(dy)",
             startedAt: t0,
             obsWait: obsWait
@@ -986,6 +1008,7 @@ public final class CUSession {
         scopedBundleId = nil
         scopedAppName = nil
         scopedAXWindow = nil
+        scopedBackground = false
         lastSnapshot = nil
         imageTransforms.removeAll()
         sessionCapturePaths.removeAll()
@@ -1110,7 +1133,7 @@ public final class CUSession {
         }
 
         let action = ((args["action"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let isMutating = action != "tabs"
+        let isMutating = (action != "tabs" && action != "extract_page" && action != "dom_snapshot")
         if isMutating {
             input.watchdog.beginExecutionWindow()
         }
@@ -1120,12 +1143,12 @@ public final class CUSession {
             }
         }
 
+        let wIdx = try parseStrictInt(args["window_index"])
         let out: [String: Any]
         switch action {
         case "tabs":
             out = try chromeBridge.tabs()
         case "focus_tab":
-            let wIdx = try parseStrictInt(args["window_index"])
             let tIdx = try parseStrictInt(args["tab_index"])
             let urlContains = args["url_contains"] as? String
             out = try chromeBridge.focusTab(windowIndex: wIdx, tabIndex: tIdx, urlContains: urlContains)
@@ -1133,17 +1156,21 @@ public final class CUSession {
             guard let url = args["url"] as? String else {
                 throw CUError(.invalidParams, "cu_chrome(action:'navigate') requires url.")
             }
-            out = try chromeBridge.navigate(url: url)
+            let waitReady = (args["wait_ready"] as? Bool) ?? false
+            let timeoutMs = try parseStrictInt(args["timeout_ms"]) ?? 8000
+            out = try chromeBridge.navigate(url: url, windowIndex: wIdx, waitReady: waitReady, timeoutMs: timeoutMs)
         case "dom_snapshot":
             let maxEls = try parseStrictInt(args["max_elements"]) ?? 120
-            out = try chromeBridge.domSnapshot(maxElements: maxEls)
+            out = try chromeBridge.domSnapshot(maxElements: maxEls, windowIndex: wIdx)
+        case "extract_page":
+            out = try chromeBridge.extractPage(windowIndex: wIdx)
         case "eval":
             guard let js = args["js"] as? String else {
                 throw CUError(.invalidParams, "cu_chrome(action:'eval') requires js.")
             }
-            out = try chromeBridge.evalJS(js)
+            out = try chromeBridge.evalJS(js, windowIndex: wIdx)
         default:
-            throw CUError(.invalidParams, "Unsupported cu_chrome action '\(action)'. Expected tabs|focus_tab|navigate|dom_snapshot|eval.")
+            throw CUError(.invalidParams, "Unsupported cu_chrome action '\(action)'. Expected tabs|focus_tab|navigate|dom_snapshot|extract_page|eval.")
         }
 
         if isMutating {
@@ -1182,7 +1209,7 @@ public final class CUSession {
     ) throws -> ToolResponse {
         try input.watchdog.checkForUserTakeover()
 
-        if let front = ax.frontmostAppInfo() {
+        if !scopedBackground, let front = ax.frontmostAppInfo() {
             let exe = SecurityPolicy.executablePath(for: front.pid)
             if let denied = policy.deniedReason(
                 pid: front.pid,

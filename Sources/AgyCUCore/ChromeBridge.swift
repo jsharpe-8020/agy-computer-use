@@ -271,32 +271,66 @@ public final class ChromeBridge {
         ]
     }
 
-    public func navigate(url: String) throws -> [String: Any] {
+    public func navigate(
+        url: String,
+        windowIndex: Int? = nil,
+        waitReady: Bool = false,
+        timeoutMs: Int = 8000
+    ) throws -> [String: Any] {
         if case .failure(let err) = ChromeBridge.validateNavigationURL(url) {
             throw err
         }
 
+        let wIdx = max(0, windowIndex ?? 0)
         let script = #"""
         on run argv
             set targetUrl to item 1 of argv
+            set wIdx to (item 2 of argv) as integer
             tell application "Google Chrome"
                 if (count of windows) = 0 then error "NO_CHROME_WINDOW"
+                set targetWin to front window
+                if wIdx > 0 then
+                    if wIdx > (count of windows) then error "NO_CHROME_WINDOW"
+                    set targetWin to window wIdx
+                end if
                 set us to character id 31
-                set URL of active tab of front window to targetUrl
+                set URL of active tab of targetWin to targetUrl
                 delay 0.08
-                return (title of active tab of front window) & us & (URL of active tab of front window)
+                return (title of active tab of targetWin) & us & (URL of active tab of targetWin)
             end tell
         end run
         """#
-        let res = try runAppleScript(script, args: [url], timeoutSec: 6.0)
+        let res = try runAppleScript(script, args: [url, String(wIdx)], timeoutSec: 6.0)
         if res.exitCode != 0 {
             throw mapAppleScriptError(res.stderr)
         }
         let parts = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
             .split(separator: Character(UnicodeScalar(31)), maxSplits: 1, omittingEmptySubsequences: false)
             .map(String.init)
-        let finalTitle = parts.count > 0 ? parts[0] : ""
-        let finalURL = parts.count > 1 ? parts[1] : url
+        var finalTitle = parts.count > 0 ? parts[0] : ""
+        var finalURL = parts.count > 1 ? parts[1] : url
+
+        if waitReady {
+            let wantPath = URL(string: url)?.path ?? ""
+            let deadline = Date().addingTimeInterval(Double(max(500, min(30_000, timeoutMs))) / 1000.0)
+            while Date() < deadline {
+                if let chk = try? executeAtomicJSInActiveTab(
+                    "JSON.stringify({ ready: document.readyState, path: location.pathname, url: location.href, title: document.title })",
+                    windowIndex: windowIndex
+                ),
+                   let data = chk.payload.data(using: .utf8),
+                   let obj = JSONCodec.parseObject(data) {
+                    let rdy = (obj["ready"] as? String) ?? ""
+                    let p = (obj["path"] as? String) ?? ""
+                    finalTitle = (obj["title"] as? String) ?? chk.title
+                    finalURL = (obj["url"] as? String) ?? chk.url
+                    if rdy == "complete" && (wantPath.isEmpty || p == wantPath || finalURL == url) {
+                        break
+                    }
+                }
+                Thread.sleep(forTimeInterval: 0.2)
+            }
+        }
 
         // Post-redirect gate: catch redirects into internal chrome:// or credential/login pages.
         if !finalURL.isEmpty {
@@ -306,12 +340,14 @@ public final class ChromeBridge {
         return [
             "ok": true,
             "action": "navigate",
+            "window_index": windowIndex as Any,
+            "wait_ready": waitReady,
             "title": finalTitle,
             "url": finalURL
         ]
     }
 
-    public func domSnapshot(maxElements: Int = 120) throws -> [String: Any] {
+    public func domSnapshot(maxElements: Int = 120, windowIndex: Int? = nil) throws -> [String: Any] {
         let clampedMax = min(max(10, maxElements), 300)
         let js = """
         (() => {
@@ -379,7 +415,7 @@ public final class ChromeBridge {
         })()
         """
 
-        let execResult = try executeAtomicJSInActiveTab(js)
+        let execResult = try executeAtomicJSInActiveTab(js, windowIndex: windowIndex)
         guard let data = execResult.payload.data(using: .utf8),
               var parsed = JSONCodec.parseObject(data) else {
             return [
@@ -398,7 +434,58 @@ public final class ChromeBridge {
         return parsed
     }
 
-    public func evalJS(_ js: String) throws -> [String: Any] {
+    /// Safe built-in read-only article/page extractor returning structured title, headings, links, and text.
+    public func extractPage(windowIndex: Int? = nil) throws -> [String: Any] {
+        let js = """
+        (() => {
+          const href = (location.href || '').toLowerCase();
+          if (!href.startsWith('http://') && !href.startsWith('https://')) {
+            return JSON.stringify({ error: 'BLOCKED_SCHEME' });
+          }
+          const root = document.querySelector('article') || document.querySelector('main') || document.body;
+          const h1 = (document.querySelector('h1')?.innerText || '').trim();
+          const headings = Array.from(root ? root.querySelectorAll('h1,h2,h3') : [])
+            .map(h => (h.innerText || '').replace(/\\s+/g, ' ').trim())
+            .filter(Boolean)
+            .slice(0, 30);
+          const links = Array.from(root ? root.querySelectorAll('a[href]') : [])
+            .map(a => ({
+              text: (a.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 120),
+              href: a.href
+            }))
+            .filter(x => x.href.startsWith('http://') || x.href.startsWith('https://'))
+            .slice(0, 40);
+          const text = ((root && root.innerText) || '').replace(/\\n{3,}/g, '\\n\\n').slice(0, 12000);
+          return JSON.stringify({
+            url: location.href || '',
+            title: document.title || '',
+            h1,
+            headings,
+            links,
+            text
+          });
+        })()
+        """
+        let execResult = try executeAtomicJSInActiveTab(js, windowIndex: windowIndex)
+        guard let data = execResult.payload.data(using: .utf8),
+              var parsed = JSONCodec.parseObject(data) else {
+            return [
+                "ok": true,
+                "action": "extract_page",
+                "title": execResult.title,
+                "url": execResult.url,
+                "raw": execResult.payload
+            ]
+        }
+        if (parsed["error"] as? String) == "BLOCKED_SCHEME" {
+            throw CUError(.deniedApp, "Blocked restricted URL scheme inside extract_page.")
+        }
+        parsed["ok"] = true
+        parsed["action"] = "extract_page"
+        return parsed
+    }
+
+    public func evalJS(_ js: String, windowIndex: Int? = nil) throws -> [String: Any] {
         if case .failure(let err) = ChromeBridge.validateJavaScript(js) {
             throw err
         }
@@ -419,7 +506,7 @@ public final class ChromeBridge {
           return JSON.stringify({ ok: true, result: __r === undefined ? null : __r });
         })()
         """
-        let execResult = try executeAtomicJSInActiveTab(wrapped)
+        let execResult = try executeAtomicJSInActiveTab(wrapped, windowIndex: windowIndex)
         guard let data = execResult.payload.data(using: .utf8),
               var parsed = JSONCodec.parseObject(data) else {
             return [
@@ -464,13 +551,20 @@ public final class ChromeBridge {
 
     /// Atomically checks active tab scheme & safety INSIDE the same Apple Event that executes JS,
     /// closing any two-process TOCTOU window between inspect and execute.
-    private func executeAtomicJSInActiveTab(_ js: String) throws -> (title: String, url: String, payload: String) {
+    private func executeAtomicJSInActiveTab(_ js: String, windowIndex: Int? = nil) throws -> (title: String, url: String, payload: String) {
+        let wIdx = max(0, windowIndex ?? 0)
         let script = #"""
         on run argv
             set jsCode to item 1 of argv
+            set wIdx to (item 2 of argv) as integer
             tell application "Google Chrome"
                 if (count of windows) = 0 then error "NO_CHROME_WINDOW"
-                set t to active tab of front window
+                set targetWin to front window
+                if wIdx > 0 then
+                    if wIdx > (count of windows) then error "NO_CHROME_WINDOW"
+                    set targetWin to window wIdx
+                end if
+                set t to active tab of targetWin
                 set u to URL of t
                 set ttl to title of t
                 set us to character id 31
@@ -490,7 +584,7 @@ public final class ChromeBridge {
             end tell
         end run
         """#
-        let res = try runAppleScript(script, args: [js], timeoutSec: 6.0)
+        let res = try runAppleScript(script, args: [js, String(wIdx)], timeoutSec: 6.0)
         if res.exitCode != 0 {
             throw mapAppleScriptError(res.stderr)
         }

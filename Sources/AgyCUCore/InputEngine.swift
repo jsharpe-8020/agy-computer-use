@@ -322,6 +322,49 @@ public final class InputEngine {
         }
     }
 
+    /// Zero-cursor background scroll delivered directly to the target PID without moving the human pointer or stealing focus.
+    public func scrollBackground(pid: pid_t, dx: Int32, dy: Int32) throws {
+        try watchdog.checkForUserTakeover()
+        guard let ev = CGEvent(
+            scrollWheelEvent2Source: source,
+            units: .pixel,
+            wheelCount: 2,
+            wheel1: dy,
+            wheel2: dx,
+            wheel3: 0
+        ) else {
+            throw CUError(.actionFailed, "Failed to allocate background CGEvent scroll event.")
+        }
+        ev.setIntegerValueField(.eventSourceUserData, value: watchdog.sessionSyntheticTag)
+        watchdog.markSyntheticEvent()
+        ev.postToPid(pid)
+    }
+
+    /// Zero-focus key combo delivered directly to the target PID without activating or raising its window.
+    public func sendKeyComboBackground(pid: pid_t, combo: String, repeatCount: Int = 1) throws {
+        let stroke = try KeyMap.parseCombo(combo)
+        let reps = max(1, min(20, repeatCount))
+        for _ in 0..<reps {
+            try watchdog.checkForUserTakeover()
+            guard let down = CGEvent(keyboardEventSource: source, virtualKey: stroke.keyCode, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: source, virtualKey: stroke.keyCode, keyDown: false) else {
+                throw CUError(.actionFailed, "Failed to allocate background keyboard CGEvent.")
+            }
+            if !stroke.flags.isEmpty {
+                down.flags = stroke.flags
+                up.flags = stroke.flags
+            }
+            down.setIntegerValueField(.eventSourceUserData, value: watchdog.sessionSyntheticTag)
+            up.setIntegerValueField(.eventSourceUserData, value: watchdog.sessionSyntheticTag)
+            watchdog.markSyntheticEvent()
+            down.postToPid(pid)
+            usleep(4_000)
+            watchdog.markSyntheticEvent()
+            up.postToPid(pid)
+            if reps > 1 { usleep(10_000) }
+        }
+    }
+
     public func pressKeyCombo(_ combo: String, repeatCount: Int = 1) throws {
         let stroke = try KeyMap.parseCombo(combo)
         let reps = max(1, min(20, repeatCount))

@@ -352,6 +352,41 @@ private func runWatchdogTests() {
         killed = (err.code == .sessionReleased)
     } catch {}
     check(killed && wd1.isHardKilled, "Double-Escape triggers SESSION_RELEASED hard kill (S5)")
+
+    // Background coexistence mode: allow human mouse/key in other apps, abort on scoped window click or double-Esc
+    let scopedBox = CoordinateSpace.globalRect(x: 100, y: 100, width: 400, height: 300)
+    wd1.arm(coexist: true, scopedPid: 4242, scopedFrame: scopedBox)
+    wd1.beginExecutionWindow()
+    wd1.injectSyntheticTestCallback(isTagged: false, isEscapeKeyDown: false, isMouseClick: false, mouseGlobal: CoordinateSpace.globalPoint(x: 900, y: 700))
+    wd1.injectSyntheticTestCallback(isTagged: false, isEscapeKeyDown: false, isMouseClick: true, mouseGlobal: CoordinateSpace.globalPoint(x: 900, y: 700))
+    wd1.injectSyntheticTestCallback(isTagged: false, isEscapeKeyDown: false, isMouseClick: false, isKeyDown: true, frontmostPidOverride: 9999)
+    var coexistOk = true
+    do {
+        try wd1.checkForUserTakeover(currentMouseGlobal: CoordinateSpace.globalPoint(x: 900, y: 700))
+    } catch {
+        coexistOk = false
+    }
+    check(coexistOk, "Coexist mode ignores human mouse clicks/moves/keys outside scoped window")
+
+    wd1.injectSyntheticTestCallback(isTagged: false, isEscapeKeyDown: false, isMouseClick: true, mouseGlobal: CoordinateSpace.globalPoint(x: 200, y: 200))
+    var innerClickTripped = false
+    do {
+        try wd1.checkForUserTakeover()
+    } catch let err as CUError {
+        innerClickTripped = (err.code == .userTookOver)
+    } catch {}
+    check(innerClickTripped, "Coexist mode aborts USER_TOOK_OVER on human click inside scoped window")
+
+    wd1.arm(coexist: true, scopedPid: 4242, scopedFrame: scopedBox)
+    wd1.injectSyntheticTestCallback(isTagged: false, isEscapeKeyDown: true, isAutorepeat: false, isMouseClick: false)
+    wd1.injectSyntheticTestCallback(isTagged: false, isEscapeKeyDown: true, isAutorepeat: false, isMouseClick: false)
+    var coexistKilled = false
+    do {
+        try wd1.checkForUserTakeover()
+    } catch let err as CUError {
+        coexistKilled = (err.code == .sessionReleased)
+    } catch {}
+    check(coexistKilled && wd1.isHardKilled, "Coexist mode preserves global double-Escape SESSION_RELEASED hard kill")
 }
 
 private func runMCPProtocolTest() async {
@@ -370,6 +405,9 @@ private func runMCPProtocolTest() async {
        let tools = result["tools"] as? [[String: Any]] {
         let names = Set(tools.compactMap { $0["name"] as? String })
         check(tools.count == 13 && names.contains("cu_run") && names.contains("cu_chrome"), "MCP tools/list returns all 13 tools including cu_run and cu_chrome (got \(tools.count))")
+        let scopeSchema = (tools.first(where: { ($0["name"] as? String) == "cu_scope" })?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]
+        let chromeActionEnum = (((tools.first(where: { ($0["name"] as? String) == "cu_chrome" })?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any])?["action"] as? [String: Any])?["enum"] as? [String] ?? []
+        check(scopeSchema?["background"] != nil && chromeActionEnum.contains("extract_page"), "MCP schemas include background coexist and extract_page")
     } else {
         check(false, "MCP tools/list returns valid JSON tool array")
     }

@@ -43,7 +43,8 @@ public final class MCPServer {
                     "properties": [
                         "window_id": ["type": "integer", "description": "Target CGWindowID from cu_apps."],
                         "bundle_id": ["type": "string", "description": "Fallback bundle_id to pick the frontmost/first window."],
-                        "focus": ["type": "boolean", "description": "Bring window to front (default true)."]
+                        "focus": ["type": "boolean", "description": "Bring window to front (default true; forced false when background=true)."],
+                        "background": ["type": "boolean", "description": "Enable Claude-style Background Coexistence Mode: drive the target window via AX/postToPid without moving your cursor or aborting when you click/type in other apps."]
                     ]
                 ]
             ],
@@ -223,15 +224,17 @@ public final class MCPServer {
             ],
             [
                 "name": "cu_chrome",
-                "description": "Direct Chrome browser bridge (Tier 2): list/focus tabs, navigate to https/http URLs, capture password/payment-redacted DOM element snapshots, or run synchronous read-only JS in the active tab via atomic Apple Events (with CDP localhost:9222 tab fallback).",
+                "description": "Direct Chrome browser bridge (Tier 2): list/focus tabs, navigate to https/http URLs (with optional wait_ready), extract structured article/page content (extract_page), capture password/payment-redacted DOM element snapshots, or run synchronous read-only JS against front or background Chrome windows via window_index.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
-                        "action": ["type": "string", "enum": ["tabs", "focus_tab", "navigate", "dom_snapshot", "eval"], "description": "Chrome bridge action. focus_tab requires tab_index or url_contains; navigate requires url; eval requires js."],
-                        "window_index": ["type": "integer", "minimum": 1, "description": "1-based Chrome window index (for focus_tab)."],
+                        "action": ["type": "string", "enum": ["tabs", "focus_tab", "navigate", "dom_snapshot", "extract_page", "eval"], "description": "Chrome bridge action."],
+                        "window_index": ["type": "integer", "minimum": 1, "description": "1-based Chrome window index (works across focus_tab, navigate, dom_snapshot, extract_page, eval to avoid stealing focus)."],
                         "tab_index": ["type": "integer", "minimum": 1, "description": "1-based tab index within window (for focus_tab)."],
                         "url_contains": ["type": "string", "description": "Case-insensitive substring matching accessible tab URL or title (for focus_tab)."],
                         "url": ["type": "string", "description": "Explicit http:// or https:// URL (required for navigate)."],
+                        "wait_ready": ["type": "boolean", "description": "When navigating, wait until location matches and document.readyState === 'complete' before returning."],
+                        "timeout_ms": ["type": "integer", "minimum": 500, "maximum": 30000, "description": "Wait timeout in ms for wait_ready (default 8000)."],
                         "js": ["type": "string", "description": "Single synchronous JS expression/IIFE (required for eval; cookie/storage/network/password selectors blocked)."],
                         "max_elements": ["type": "integer", "minimum": 10, "maximum": 300, "description": "Max visible interactive DOM elements to return in dom_snapshot (default 120, range 10..300)."]
                     ],

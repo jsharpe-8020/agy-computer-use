@@ -160,6 +160,9 @@ public final class EventTapWatchdog: @unchecked Sendable {
 
     private let lock = NSLock()
     private var armed = false
+    private var coexistMode = false
+    private var scopedWindowFrame: GlobalRect?
+    private var scopedWindowPid: pid_t?
     private var executing = false
     private var userTookOver = false
     private var hardKilled = false
@@ -230,9 +233,12 @@ public final class EventTapWatchdog: @unchecked Sendable {
         old?.stop()
     }
 
-    public func arm() {
+    public func arm(coexist: Bool = false, scopedPid: pid_t? = nil, scopedFrame: GlobalRect? = nil) {
         lock.lock()
         armed = true
+        coexistMode = coexist
+        scopedWindowPid = scopedPid
+        scopedWindowFrame = scopedFrame
         executing = false
         userTookOver = false
         hardKilled = false
@@ -244,9 +250,18 @@ public final class EventTapWatchdog: @unchecked Sendable {
         lock.unlock()
     }
 
+    public func updateScopedFrame(_ frame: GlobalRect?) {
+        lock.lock()
+        scopedWindowFrame = frame
+        lock.unlock()
+    }
+
     public func reset() {
         lock.lock()
         armed = false
+        coexistMode = false
+        scopedWindowPid = nil
+        scopedWindowFrame = nil
         executing = false
         userTookOver = false
         hardKilled = false
@@ -310,15 +325,19 @@ public final class EventTapWatchdog: @unchecked Sendable {
         isAutorepeat: Bool = false,
         isMouseClick: Bool,
         isScrollOrDrag: Bool = false,
-        mouseGlobal: GlobalPoint? = nil
+        isKeyDown: Bool = false,
+        mouseGlobal: GlobalPoint? = nil,
+        frontmostPidOverride: pid_t? = nil
     ) {
         let now = ContinuousClock.now
         processIncomingEvent(
             isTagged: isTagged,
             isEscapeKeyDown: isEscapeKeyDown && !isAutorepeat,
-            isInputAction: (isMouseClick || isScrollOrDrag),
-            isMouseMoved: mouseGlobal != nil && !isMouseClick && !isEscapeKeyDown && !isScrollOrDrag,
+            isKeyboardAction: isKeyDown,
+            isPointerAction: (isMouseClick || isScrollOrDrag),
+            isMouseMoved: mouseGlobal != nil && !isMouseClick && !isEscapeKeyDown && !isScrollOrDrag && !isKeyDown,
             locationGlobal: mouseGlobal,
+            frontmostPidOverride: frontmostPidOverride,
             now: now
         )
     }
@@ -335,15 +354,14 @@ public final class EventTapWatchdog: @unchecked Sendable {
         let keyCode = isKeyDown ? Int(event.getIntegerValueField(.keyboardEventKeycode)) : -1
         let isAutorepeat = isKeyDown && (event.getIntegerValueField(.keyboardEventAutorepeat) != 0)
         let isEscape = isKeyDown && (keyCode == Int(kVK_Escape)) && !isAutorepeat
-        let isInputAction =
-            (isKeyDown && keyCode != Int(kVK_Escape)) ||
+        let isKeyboardAction = (isKeyDown && keyCode != Int(kVK_Escape)) || (type == .flagsChanged)
+        let isPointerAction =
             type == .leftMouseDown ||
             type == .rightMouseDown ||
             type == .otherMouseDown ||
             type == .leftMouseDragged ||
             type == .rightMouseDragged ||
-            type == .scrollWheel ||
-            type == .flagsChanged
+            type == .scrollWheel
         let isMouseMoved = (type == .mouseMoved)
         let loc = event.location
         let globalLoc = GlobalPoint(x: Double(loc.x), y: Double(loc.y))
@@ -351,9 +369,11 @@ public final class EventTapWatchdog: @unchecked Sendable {
         processIncomingEvent(
             isTagged: isTagged,
             isEscapeKeyDown: isEscape,
-            isInputAction: isInputAction,
+            isKeyboardAction: isKeyboardAction,
+            isPointerAction: isPointerAction,
             isMouseMoved: isMouseMoved,
             locationGlobal: globalLoc,
+            frontmostPidOverride: nil,
             now: ContinuousClock.now
         )
     }
@@ -361,9 +381,11 @@ public final class EventTapWatchdog: @unchecked Sendable {
     private func processIncomingEvent(
         isTagged: Bool,
         isEscapeKeyDown: Bool,
-        isInputAction: Bool,
+        isKeyboardAction: Bool,
+        isPointerAction: Bool,
         isMouseMoved: Bool,
         locationGlobal: GlobalPoint?,
+        frontmostPidOverride: pid_t?,
         now: ContinuousClock.Instant
     ) {
         guard !isTagged else { return }
@@ -372,7 +394,7 @@ public final class EventTapWatchdog: @unchecked Sendable {
         defer { lock.unlock() }
         guard armed else { return }
 
-        // Double-Escape hard kill (ignoring key auto-repeat) works anytime the session is armed!
+        // Double-Escape hard kill (ignoring key auto-repeat) works anytime the session is armed, even in coexist mode!
         if isEscapeKeyDown {
             recentEscapeTimes.append(now)
             recentEscapeTimes.removeAll { prev in
@@ -388,10 +410,33 @@ public final class EventTapWatchdog: @unchecked Sendable {
             return
         }
 
-        // During active execution, any untagged key, click, drag, scroll, modifier, or cursor jump aborts immediately.
+        // During active execution, enforce human-takeover invariants.
         guard executing else { return }
 
-        if isInputAction {
+        if coexistMode {
+            // Coexistence mode: human is free to type and click in OTHER windows!
+            // Abort only if human clicks/scrolls inside the scoped window or types while scoped PID is active.
+            if isPointerAction, let loc = locationGlobal, let frame = scopedWindowFrame {
+                if loc.x >= frame.x && loc.x <= frame.maxX && loc.y >= frame.y && loc.y <= frame.maxY {
+                    userTookOver = true
+                    if abortDetectedAt == nil { abortDetectedAt = now }
+                    abortReason = "Human clicked or scrolled inside scoped background window."
+                }
+                return
+            }
+            if isKeyboardAction, let sPid = scopedWindowPid {
+                let activePid = frontmostPidOverride ?? AXEngine.liveFrontmostApp()?.processIdentifier ?? -1
+                if activePid == sPid {
+                    userTookOver = true
+                    if abortDetectedAt == nil { abortDetectedAt = now }
+                    abortReason = "Human typed while scoped background app was frontmost."
+                }
+                return
+            }
+            return
+        }
+
+        if isKeyboardAction || isPointerAction {
             userTookOver = true
             if abortDetectedAt == nil { abortDetectedAt = now }
             abortReason = "Untagged human keyboard/mouse/scroll input detected during execution."
@@ -418,6 +463,7 @@ public final class EventTapWatchdog: @unchecked Sendable {
     ) throws {
         lock.lock()
         let isArmed = armed
+        let isCoexist = coexistMode
         let killed = hardKilled
         let tookOver = userTookOver
         let reason = abortReason
@@ -435,7 +481,7 @@ public final class EventTapWatchdog: @unchecked Sendable {
             throw CUError(.userTookOver, reason ?? "Human input detected. Aborting; re-run cu_scope to resume.")
         }
 
-        if let expected {
+        if !isCoexist, let expected {
             let actual = currentMouseGlobal ?? EventTapWatchdog.liveCursorGlobal()
             let dx = actual.x - expected.x
             let dy = actual.y - expected.y
@@ -449,7 +495,7 @@ public final class EventTapWatchdog: @unchecked Sendable {
             }
         }
 
-        if !hasTap {
+        if !isCoexist && !hasTap {
             let sinceSynth = Date().timeIntervalSince(lastSynth)
             if sinceSynth > 0.35 {
                 let kIdle = keyIdleSeconds ?? CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown)
