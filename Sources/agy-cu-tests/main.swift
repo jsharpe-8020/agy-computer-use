@@ -369,7 +369,7 @@ private func runMCPProtocolTest() async {
        let result = obj["result"] as? [String: Any],
        let tools = result["tools"] as? [[String: Any]] {
         let names = Set(tools.compactMap { $0["name"] as? String })
-        check(tools.count == 12 && names.contains("cu_run"), "MCP tools/list returns all 12 tools including cu_run (got \(tools.count))")
+        check(tools.count == 13 && names.contains("cu_run") && names.contains("cu_chrome"), "MCP tools/list returns all 13 tools including cu_run and cu_chrome (got \(tools.count))")
     } else {
         check(false, "MCP tools/list returns valid JSON tool array")
     }
@@ -385,6 +385,97 @@ private func runMCPProtocolTest() async {
     check(notifResp == nil, "MCP notification produces no response")
 }
 
+private func runChromeBridgeTests() {
+    check(AXEngine.isBrowserOrElectron("com.google.Chrome"), "Recognizes Google Chrome as browser/Electron host")
+    check(AXEngine.isBrowserOrElectron("com.microsoft.VSCode"), "Recognizes VS Code as browser/Electron host")
+    check(!AXEngine.isBrowserOrElectron("com.apple.calculator"), "Does not flag Calculator as browser/Electron host")
+
+    check(
+        {
+            if case .failure(let e) = ChromeBridge.validateTargetURL("chrome://settings/passwords") { return e.code == .deniedApp }
+            return false
+        }(),
+        "ChromeBridge blocks chrome://settings/passwords"
+    )
+    check(
+        {
+            if case .failure(let e) = ChromeBridge.validateTargetURL("file:///etc/passwd") { return e.code == .deniedApp }
+            return false
+        }(),
+        "ChromeBridge blocks file:// URLs"
+    )
+    check(
+        {
+            if case .failure(let e) = ChromeBridge.validateTargetURL("javascript:alert(1)") { return e.code == .deniedApp }
+            return false
+        }(),
+        "ChromeBridge blocks javascript: URLs"
+    )
+    check(
+        {
+            if case .failure(let e) = ChromeBridge.validateTargetURL("about:blank") { return e.code == .deniedApp }
+            return false
+        }(),
+        "ChromeBridge blocks about: URLs"
+    )
+    check(
+        {
+            if case .success = ChromeBridge.validateTargetURL("https://example.com/docs") { return true }
+            return false
+        }(),
+        "ChromeBridge allows standard https:// URL"
+    )
+    check(
+        {
+            if case .failure(let e) = ChromeBridge.validateNavigationURL("ftp://example.com") { return e.code == .deniedApp }
+            return false
+        }(),
+        "ChromeBridge blocks non-http(s) navigation URL"
+    )
+    check(
+        {
+            if case .failure(let e) = ChromeBridge.validateNavigationURL("chrome://flags") { return e.code == .deniedApp }
+            return false
+        }(),
+        "ChromeBridge blocks chrome://flags navigation"
+    )
+    check(
+        {
+            if case .success = ChromeBridge.validateNavigationURL("https://example.com") { return true }
+            return false
+        }(),
+        "ChromeBridge allows https:// navigation URL"
+    )
+    check(
+        {
+            if case .failure(let e) = ChromeBridge.validateJavaScript("document.cookie") { return e.code == .deniedApp }
+            return false
+        }(),
+        "ChromeBridge blocks document.cookie in eval"
+    )
+    check(
+        {
+            if case .failure(let e) = ChromeBridge.validateJavaScript("localStorage.getItem('x')") { return e.code == .deniedApp }
+            return false
+        }(),
+        "ChromeBridge blocks localStorage in eval"
+    )
+    check(
+        {
+            if case .failure(let e) = ChromeBridge.validateJavaScript("navigator.credentials.get({})") { return e.code == .deniedApp }
+            return false
+        }(),
+        "ChromeBridge blocks navigator.credentials in eval"
+    )
+    check(
+        {
+            if case .success = ChromeBridge.validateJavaScript("document.title") { return true }
+            return false
+        }(),
+        "ChromeBridge allows safe read-only JS expression"
+    )
+}
+
 @main
 struct AgyCUTestsRunner {
     static func main() async {
@@ -397,6 +488,7 @@ struct AgyCUTestsRunner {
             runClipboardGuardTest()
             runWatchdogTests()
             await runMCPProtocolTest()
+            runChromeBridgeTests()
         } catch {
             failedTests += 1
             print("UNEXPECTED ERROR: \(error)")

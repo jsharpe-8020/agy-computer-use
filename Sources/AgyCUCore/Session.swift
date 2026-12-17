@@ -14,6 +14,7 @@ public final class CUSession {
     public let eventObserver: EventObserver
     public let planCache: PlanCache
     private let runner: ActionRunner
+    private let chromeBridge = ChromeBridge()
 
     private var scopedWindowId: CGWindowID?
     private var scopedPid: pid_t?
@@ -105,6 +106,8 @@ public final class CUSession {
                 return try await handleWait(args)
             case "cu_run":
                 return try handleRun(args)
+            case "cu_chrome":
+                return try handleChrome(args)
             case "cu_release":
                 return handleRelease(args)
             default:
@@ -309,13 +312,17 @@ public final class CUSession {
             _ = self?.bumpEpoch()
         }
 
+        let isBrowser = AXEngine.isBrowserOrElectron(desc.bundleId)
+        let webHydrated = isBrowser ? ax.hydrateWebArea(pid: desc.pid, axWindow: resolved.axWindow, timeoutMs: 350) : false
+
         let refreshed = (try? ax.refreshWindowDescriptor(windowId: desc.windowId, pid: desc.pid, axWindow: resolved.axWindow, policy: policy)) ?? desc
         let snap = ax.captureSnapshot(
             windowId: refreshed.windowId,
             pid: refreshed.pid,
             axWindow: resolved.axWindow,
             epoch: newEpoch,
-            maxNodes: 200
+            maxNodes: 200,
+            enableEnhancedUI: isBrowser
         )
         if let sensitive = SecurityPolicy.sensitiveWindowReason(title: snap.windowTitle, url: snap.urlHint) {
             clearScope()
@@ -325,7 +332,7 @@ public final class CUSession {
         lastSnapshot = snap
         audit.record(tool: "cu_scope", windowId: refreshed.windowId, bundleId: refreshed.bundleId, ok: true, method: focus ? "scope+focus" : "scope", targetSummary: refreshed.title)
 
-        return ToolResponse(payload: [
+        var scopePayload: [String: Any] = [
             "ok": true,
             "epoch": newEpoch,
             "state_hash": snap.stateHash,
@@ -334,7 +341,11 @@ public final class CUSession {
             "window": refreshed.toDict(),
             "ax_node_count": snap.nodes.count,
             "focus_ref": snap.focusRef as Any
-        ])
+        ]
+        if isBrowser {
+            scopePayload["web_area_hydrated"] = webHydrated
+        }
+        return ToolResponse(payload: scopePayload)
     }
 
     private func handleObserve(_ args: [String: Any]) async throws -> ToolResponse {
@@ -357,6 +368,11 @@ public final class CUSession {
         let format = (args["format"] as? String) ?? "jpeg"
         let inlineImage = (args["inline_image"] as? Bool) ?? true
         let enableEnhancedUI = (args["enable_enhanced_ui"] as? Bool) ?? false
+        let webOnly = (args["web_only"] as? Bool) ?? false
+
+        if webOnly && AXEngine.isBrowserOrElectron(scope.descriptor.bundleId) {
+            _ = ax.hydrateWebArea(pid: scope.descriptor.pid, axWindow: scope.axWindow, timeoutMs: 350)
+        }
 
         let newEpoch = bumpEpoch()
         let snap = ax.captureSnapshot(
@@ -367,7 +383,8 @@ public final class CUSession {
             query: query,
             maxNodes: maxNodes,
             verbose: verbose,
-            enableEnhancedUI: enableEnhancedUI
+            enableEnhancedUI: enableEnhancedUI,
+            webOnly: webOnly
         )
         if let sensitive = SecurityPolicy.sensitiveWindowReason(title: snap.windowTitle, url: snap.urlHint) {
             throw CUError(.needsHuman, sensitive, details: ["window_id": Int(scope.descriptor.windowId)])
@@ -384,8 +401,12 @@ public final class CUSession {
             "window_title": snap.windowTitle,
             "window_frame": snap.windowFrame.toArray(),
             "focus_ref": snap.focusRef as Any,
-            "secret_fields_redacted": snap.secretCount
+            "secret_fields_redacted": snap.secretCount,
+            "web_only": webOnly
         ]
+        if let urlHint = snap.urlHint, !urlHint.isEmpty {
+            payload["url_hint"] = urlHint
+        }
 
         if mode == "ax" || mode == "both" {
             payload["ax_lines"] = snap.nodes.map { $0.compactLine }
@@ -1034,6 +1055,62 @@ public final class CUSession {
                 "Target point (\(Int(pt.x)), \(Int(pt.y))) is outside active display bounds."
             )
         }
+    }
+
+    private func handleChrome(_ args: [String: Any]) throws -> ToolResponse {
+        try input.watchdog.checkForUserTakeover()
+
+        let runningChrome = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome").first
+        let chromePid = runningChrome?.processIdentifier ?? 0
+        let exePath = runningChrome.map { SecurityPolicy.executablePath(for: $0.processIdentifier) }
+            ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+
+        if case .failure(let err) = policy.authorizeApp(
+            pid: chromePid,
+            bundleId: "com.google.Chrome",
+            appName: "Google Chrome",
+            executablePath: exePath,
+            checkAncestry: chromePid != 0
+        ) {
+            throw err
+        }
+
+        let action = ((args["action"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let out: [String: Any]
+        switch action {
+        case "tabs":
+            out = try chromeBridge.tabs()
+        case "focus_tab":
+            let wIdx = (args["window_index"] as? NSNumber)?.intValue
+            let tIdx = (args["tab_index"] as? NSNumber)?.intValue
+            let urlContains = args["url_contains"] as? String
+            out = try chromeBridge.focusTab(windowIndex: wIdx, tabIndex: tIdx, urlContains: urlContains)
+        case "navigate":
+            guard let url = args["url"] as? String else {
+                throw CUError(.invalidParams, "cu_chrome(action:'navigate') requires url.")
+            }
+            out = try chromeBridge.navigate(url: url)
+        case "dom_snapshot":
+            let maxEls = (args["max_elements"] as? NSNumber)?.intValue ?? 120
+            out = try chromeBridge.domSnapshot(maxElements: maxEls)
+        case "eval":
+            guard let js = args["js"] as? String else {
+                throw CUError(.invalidParams, "cu_chrome(action:'eval') requires js.")
+            }
+            out = try chromeBridge.evalJS(js)
+        default:
+            throw CUError(.invalidParams, "Unsupported cu_chrome action '\(action)'. Expected tabs|focus_tab|navigate|dom_snapshot|eval.")
+        }
+
+        audit.record(
+            tool: "cu_chrome",
+            windowId: scopedWindowId,
+            bundleId: "com.google.Chrome",
+            ok: true,
+            method: action,
+            targetSummary: action
+        )
+        return ToolResponse(payload: out)
     }
 
     private func waitViaObserver(since seq: UInt64, timeoutMs: Int) -> (fired: Bool, notification: String?, elapsedMs: Double) {

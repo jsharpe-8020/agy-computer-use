@@ -67,7 +67,8 @@ public final class MCPServer {
                         "grid": ["type": "boolean", "description": "Overlay a coordinate ruler grid in returned image pixel space."],
                         "format": ["type": "string", "enum": ["jpeg", "png"], "description": "Image encoding (default jpeg)."],
                         "inline_image": ["type": "boolean", "description": "Attach MCP image content block alongside image_path (default true)."],
-                        "enable_enhanced_ui": ["type": "boolean", "description": "Set AXEnhancedUserInterface for Chromium/Electron apps."]
+                        "enable_enhanced_ui": ["type": "boolean", "description": "Set AXEnhancedUserInterface for Chromium/Electron apps."],
+                        "web_only": ["type": "boolean", "description": "Jump straight into AXWebArea web content (skipping browser toolbar chrome) with deeper DOM traversal."]
                     ]
                 ]
             ],
@@ -218,6 +219,23 @@ public final class MCPServer {
                             ]
                         ]
                     ]
+                ]
+            ],
+            [
+                "name": "cu_chrome",
+                "description": "Direct Chrome browser bridge (Tier 2): list/focus tabs, navigate to https/http URLs, capture password-redacted DOM element snapshots, or run constrained JS in the active tab via Apple Events (with CDP localhost:9222 tab fallback).",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "action": ["type": "string", "enum": ["tabs", "focus_tab", "navigate", "dom_snapshot", "eval"], "description": "Chrome bridge action."],
+                        "window_index": ["type": "integer", "description": "1-based Chrome window index (for focus_tab)."],
+                        "tab_index": ["type": "integer", "description": "1-based tab index within window (for focus_tab)."],
+                        "url_contains": ["type": "string", "description": "Case-insensitive substring matching tab URL or title (for focus_tab)."],
+                        "url": ["type": "string", "description": "Explicit http:// or https:// URL (for navigate)."],
+                        "js": ["type": "string", "description": "JavaScript expression/IIFE to evaluate in the active tab (for eval; cookie/storage access blocked)."],
+                        "max_elements": ["type": "integer", "description": "Max visible interactive DOM elements to return in dom_snapshot (default 120, max 300)."]
+                    ],
+                    "required": ["action"]
                 ]
             ],
             [

@@ -443,6 +443,74 @@ public final class AXEngine {
         return GlobalRect(x: Double(rect.origin.x), y: Double(rect.origin.y), width: Double(rect.size.width), height: Double(rect.size.height))
     }
 
+    /// Identify browser or Electron/Chromium host apps that require async AXEnhancedUserInterface hydration.
+    public static func isBrowserOrElectron(_ bundleId: String) -> Bool {
+        let lower = bundleId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        let prefixes = [
+            "com.google.chrome",
+            "org.chromium.chromium",
+            "com.brave.browser",
+            "com.microsoft.edgemac",
+            "company.thebrowser.browser",
+            "com.vivaldi.vivaldi",
+            "com.apple.safari",
+            "com.electron.",
+            "com.tinyspeck.slackmacgap",
+            "com.hnc.discord",
+            "notion.id",
+            "com.linear",
+            "com.figma.desktop",
+            "com.microsoft.vscode"
+        ]
+        return prefixes.contains { lower == $0 || lower.hasPrefix($0) }
+    }
+
+    /// Breadth-first search within an AX window for the first `AXWebArea` container.
+    public func findWebArea(in axWindow: AXUIElement, maxNodes: Int = 800, maxDepth: Int = 16) -> AXUIElement? {
+        var queue: [(AXUIElement, Int)] = [(axWindow, 0)]
+        var head = 0
+        while head < queue.count && head < maxNodes {
+            let (el, depth) = queue[head]
+            head += 1
+            if let role = copyAttribute(el, kAXRoleAttribute) as? String, role == "AXWebArea" {
+                return el
+            }
+            if depth < maxDepth {
+                let children = (copyAttribute(el, kAXChildrenAttribute) as? [AXUIElement])
+                    ?? (copyAttribute(el, kAXContentsAttribute) as? [AXUIElement])
+                if let children, !children.isEmpty {
+                    let limit = min(children.count, 100)
+                    for idx in 0..<limit {
+                        queue.append((children[idx], depth + 1))
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Enable Chromium/Electron accessibility flags and wait briefly for `AXWebArea` hydration.
+    @discardableResult
+    public func hydrateWebArea(pid: pid_t, axWindow: AXUIElement, timeoutMs: Int = 350) -> Bool {
+        let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+
+        if findWebArea(in: axWindow) != nil {
+            return true
+        }
+        let stepSec = 0.04
+        let deadline = Date().addingTimeInterval(Double(max(40, timeoutMs)) / 1000.0)
+        while Date() < deadline {
+            Thread.sleep(forTimeInterval: stepSec)
+            if findWebArea(in: axWindow) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Capture a bounded semantic AX snapshot of the target window.
     public func captureSnapshot(
         windowId: CGWindowID,
@@ -452,10 +520,11 @@ public final class AXEngine {
         query: String? = nil,
         maxNodes: Int = 150,
         verbose: Bool = false,
-        enableEnhancedUI: Bool = false
+        enableEnhancedUI: Bool = false,
+        webOnly: Bool = false
     ) -> AXSnapshot {
         let appEl = AXUIElementCreateApplication(pid)
-        if enableEnhancedUI {
+        if enableEnhancedUI || webOnly {
             AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
             AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         }
@@ -478,13 +547,14 @@ public final class AXEngine {
         let queryLower = query?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let hasQuery = !(queryLower ?? "").isEmpty
 
-        let maxVisited = 4000
-        let maxDepth = 18
+        let webRoot = webOnly ? findWebArea(in: axWindow) : nil
+        let maxVisited = webRoot != nil ? 6000 : (enableEnhancedUI || webOnly ? 5000 : 4000)
+        let maxDepth = webRoot != nil ? 36 : (enableEnhancedUI || webOnly ? 28 : 18)
         var visited = 0
         var truncated = false
         var refCounter = 0
 
-        var stack: [(AXUIElement, Int, String)] = [(axWindow, 0, "0")]
+        var stack: [(AXUIElement, Int, String)] = webRoot.map { [($0, 0, "web")] } ?? [(axWindow, 0, "0")]
 
         while let (el, depth, pathTag) = stack.popLast() {
             visited += 1
@@ -505,6 +575,15 @@ public final class AXEngine {
             let actions = copyActionNames(el)
             let elFrame = copyFrame(el) ?? GlobalRect(x: 0, y: 0, width: 0, height: 0)
 
+            if urlHint == nil, role == "AXWebArea" {
+                if let urlObj = copyAttribute(el, kAXURLAttribute) as? URL {
+                    urlHint = urlObj.absoluteString
+                } else if let nsUrl = copyAttribute(el, kAXURLAttribute) as? NSURL, let s = nsUrl.absoluteString {
+                    urlHint = s
+                } else if let urlStr = copyAttribute(el, kAXURLAttribute) as? String, !urlStr.isEmpty {
+                    urlHint = urlStr
+                }
+            }
             if urlHint == nil,
                (role == "AXTextField" || role == "AXComboBox"),
                (title.lowercased().contains("address") || desc.lowercased().contains("address") || desc.lowercased().contains("url")),
