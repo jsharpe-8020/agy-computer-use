@@ -48,8 +48,10 @@ public final class ActionRunner {
         imageTransforms: [String: ImageTransform],
         epochProvider: () -> Int,
         epochBumper: () -> Int,
-        background: Bool = false
+        background: Bool = false,
+        webOnly: Bool = false
     ) throws -> RunResult {
+        let isBrowser = AXEngine.isBrowserOrElectron(bundleId)
         let clock = ContinuousClock()
         let runStart = clock.now
 
@@ -236,7 +238,7 @@ public final class ActionRunner {
                             // Re-snapshot once in case an async UI mutation just added the target
                             let axT0 = clock.now
                             currentEpoch = epochBumper()
-                            let freshSnap = ax.captureSnapshot(windowId: windowId, pid: pid, axWindow: axWindow, epoch: currentEpoch, maxNodes: 200)
+                            let freshSnap = ax.captureSnapshot(windowId: windowId, pid: pid, axWindow: axWindow, epoch: currentEpoch, maxNodes: 200, webOnly: webOnly, isBrowser: isBrowser)
                             totalAXMs += elapsedMs(since: axT0, clock: clock)
                             currentSnap = freshSnap
                             switch AXEngine.resolveSemanticTarget(
@@ -282,9 +284,9 @@ public final class ActionRunner {
                             throw CUError(.confirmRequired, destructive, details: ["label": node.bestLabel])
                         }
                         targetSummary = "\(node.ref) (\(node.bestLabel.isEmpty ? node.role : node.bestLabel))"
-                        let canAX = preferAX && button == .left && count == 1 && modFlags.isEmpty && node.actions.contains("AXPress")
-                        if canAX && ax.performPress(el) {
-                            method = "ax_press"
+                        if preferAX && button == .left && count == 1 && modFlags.isEmpty,
+                           let axMethod = ax.performPrimaryAXAction(el, availableActions: node.actions) {
+                            method = axMethod
                             input.watchdog.markSyntheticEvent()
                         } else if background {
                             throw CUError(.invalidParams, "Step \(stepIdx) click fallback to CGEvent requires foreground focus; re-scope with background: false or target an AXPress control.")
@@ -293,7 +295,7 @@ public final class ActionRunner {
                             guard winDesc.frame.contains(pt, tolerance: 1.5) else {
                                 throw CUError(.outOfBounds, "Target outside scoped window.")
                             }
-                            input.focusAppAndWindow(pid: pid, axWindow: axWindow)
+                            try input.ensureFocusedForHID(pid: pid, axWindow: axWindow)
                             try input.click(at: pt, button: button, count: count, modifiers: modFlags, restoreCursor: true)
                             method = "cgevent_at_ref"
                         }
@@ -311,7 +313,7 @@ public final class ActionRunner {
                             currentEpoch: currentEpoch
                         )
                         targetSummary = "pixel(\(Int(px)),\(Int(py)))"
-                        input.focusAppAndWindow(pid: pid, axWindow: axWindow)
+                        try input.ensureFocusedForHID(pid: pid, axWindow: axWindow)
                         try input.click(at: pt, button: button, count: count, modifiers: modFlags, restoreCursor: true)
                         method = "cgevent_pixel"
                     } else {
@@ -334,23 +336,39 @@ public final class ActionRunner {
                     let clearFirst = step.clearFirst ?? false
                     targetSummary = resolvedNode.map { "\($0.ref) (\($0.bestLabel))" } ?? "focused"
 
+                    var bgFocused = false
                     if background {
                         if let el = resolvedEl {
-                            _ = ax.performFocus(el)
+                            bgFocused = ax.performFocus(el) || ax.isElementFocused(el)
                         }
                     } else if let node = resolvedNode, let el = resolvedEl {
                         if !ax.performFocus(el) && node.frame.width >= 4 {
-                            input.focusAppAndWindow(pid: pid, axWindow: axWindow)
+                            try input.ensureFocusedForHID(pid: pid, axWindow: axWindow)
                             try input.click(at: node.frame.center, button: .left, count: 1, modifiers: [], restoreCursor: true)
                         } else {
-                            input.focusAppAndWindow(pid: pid, axWindow: axWindow)
+                            try input.ensureFocusedForHID(pid: pid, axWindow: axWindow)
                         }
                     } else {
-                        input.focusAppAndWindow(pid: pid, axWindow: axWindow)
+                        try input.ensureFocusedForHID(pid: pid, axWindow: axWindow)
                     }
 
-                    if clearFirst {
+                    // Try verified AXSetValue atomically first in `auto` mode even when clearFirst=true.
+                    var usedAutoSetValue = false
+                    if mode == "auto", let el = resolvedEl {
+                        var settable = DarwinBoolean(false)
+                        if AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable) == .success, settable.boolValue,
+                           ax.performSetValue(el, text: text),
+                           let val = ax.readValue(el), val == text {
+                            usedAutoSetValue = true
+                            method = "ax_set_value"
+                        }
+                    }
+
+                    if !usedAutoSetValue && clearFirst {
                         if background {
+                            guard bgFocused else {
+                                throw CUError(.actionFailed, "Step \(stepIdx) background clear_first refused: target element did not accept AX focus.")
+                            }
                             try input.sendKeyComboBackground(pid: pid, combo: "cmd+a")
                             usleep(12_000)
                             try input.sendKeyComboBackground(pid: pid, combo: "delete")
@@ -363,35 +381,25 @@ public final class ActionRunner {
                         }
                     }
 
-                    switch mode {
-                    case "set_value":
-                        guard let el = resolvedEl, ax.performSetValue(el, text: text) else {
-                            throw CUError(.actionFailed, "AXSetValue failed in step \(stepIdx).")
-                        }
-                        method = "ax_set_value"
-                    case "keys":
-                        if background {
-                            try input.typeUnicodeTextBackground(pid: pid, text)
-                            method = "post_to_pid_keys"
-                        } else {
-                            try input.typeUnicodeText(text)
-                            method = "cgevent_keys"
-                        }
-                    case "paste":
-                        try input.pasteTextPreservingClipboard(text)
-                        method = "paste_clipboard_restored"
-                    case "auto":
-                        var usedSetValue = false
-                        if let el = resolvedEl, !clearFirst {
-                            var settable = DarwinBoolean(false)
-                            if AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable) == .success, settable.boolValue,
-                               ax.performSetValue(el, text: text),
-                               let val = ax.readValue(el), val == text {
-                                usedSetValue = true
-                                method = "ax_set_value"
+                    if !usedAutoSetValue {
+                        switch mode {
+                        case "set_value":
+                            guard let el = resolvedEl, ax.performSetValue(el, text: text) else {
+                                throw CUError(.actionFailed, "AXSetValue failed in step \(stepIdx).")
                             }
-                        }
-                        if !usedSetValue {
+                            method = "ax_set_value"
+                        case "keys":
+                            if background {
+                                try input.typeUnicodeTextBackground(pid: pid, text)
+                                method = "post_to_pid_keys"
+                            } else {
+                                try input.typeUnicodeText(text)
+                                method = "cgevent_keys"
+                            }
+                        case "paste":
+                            try input.pasteTextPreservingClipboard(text)
+                            method = "paste_clipboard_restored"
+                        case "auto":
                             if background {
                                 try input.typeUnicodeTextBackground(pid: pid, text)
                                 method = "post_to_pid_keys"
@@ -405,9 +413,9 @@ public final class ActionRunner {
                                     method = "cgevent_keys"
                                 }
                             }
+                        default:
+                            throw CUError(.invalidParams, "Invalid type mode '\(mode)'.")
                         }
-                    default:
-                        throw CUError(.invalidParams, "Invalid type mode '\(mode)'.")
                     }
 
                 case "key":
@@ -422,7 +430,7 @@ public final class ActionRunner {
                         try input.sendKeyComboBackground(pid: pid, combo: combo, repeatCount: repCount)
                         method = "post_to_pid_key"
                     } else {
-                        input.focusAppAndWindow(pid: pid, axWindow: axWindow)
+                        try input.ensureFocusedForHID(pid: pid, axWindow: axWindow)
                         try input.pressKeyCombo(combo, repeatCount: repCount)
                         method = "cgevent_key"
                     }
@@ -447,7 +455,7 @@ public final class ActionRunner {
                         try input.scrollBackground(pid: pid, dx: dx, dy: dy, at: pt)
                         method = "post_to_pid_scroll"
                     } else {
-                        input.focusAppAndWindow(pid: pid, axWindow: axWindow)
+                        try input.ensureFocusedForHID(pid: pid, axWindow: axWindow)
                         try input.scroll(at: pt, dx: dx, dy: dy, restoreCursor: true)
                         method = "cgevent_scroll"
                     }
@@ -479,7 +487,7 @@ public final class ActionRunner {
                 // 5. Re-snapshot & verify optional `expect` predicate
                 let axT1 = clock.now
                 currentEpoch = epochBumper()
-                var afterSnap = ax.captureSnapshot(windowId: windowId, pid: pid, axWindow: axWindow, epoch: currentEpoch, maxNodes: 200)
+                var afterSnap = ax.captureSnapshot(windowId: windowId, pid: pid, axWindow: axWindow, epoch: currentEpoch, maxNodes: 200, webOnly: webOnly, isBrowser: isBrowser)
                 totalAXMs += elapsedMs(since: axT1, clock: clock)
 
                 if let exp = step.expect {
@@ -501,7 +509,7 @@ public final class ActionRunner {
                         }
                         let tPoll = clock.now
                         currentEpoch = epochBumper()
-                        afterSnap = ax.captureSnapshot(windowId: windowId, pid: pid, axWindow: axWindow, epoch: currentEpoch, maxNodes: 200)
+                        afterSnap = ax.captureSnapshot(windowId: windowId, pid: pid, axWindow: axWindow, epoch: currentEpoch, maxNodes: 200, webOnly: webOnly, isBrowser: isBrowser)
                         totalAXMs += elapsedMs(since: tPoll, clock: clock)
                         predCheck = checkExpect(exp, targetNode: resolvedNode, existsIdentity: existsId, goneIdentity: goneId, in: afterSnap)
                     }
@@ -547,7 +555,7 @@ public final class ActionRunner {
             } catch let err as CUError {
                 let axT = clock.now
                 currentEpoch = epochBumper()
-                let latestSnap = ax.captureSnapshot(windowId: windowId, pid: pid, axWindow: axWindow, epoch: currentEpoch, maxNodes: 200)
+                let latestSnap = ax.captureSnapshot(windowId: windowId, pid: pid, axWindow: axWindow, epoch: currentEpoch, maxNodes: 200, webOnly: webOnly, isBrowser: isBrowser)
                 totalAXMs += elapsedMs(since: axT, clock: clock)
                 let diffLines = AXEngine.diff(before: currentSnap, after: latestSnap, cap: 25)
                 audit.record(tool: "cu_run_step", windowId: windowId, bundleId: bundleId, ok: false, method: step.action, errorCode: err.code.rawValue, targetSummary: err.message)
@@ -646,7 +654,7 @@ public final class ActionRunner {
 
         // Element was destroyed/rebuilt mid-batch (D2): re-resolve semantically on a fresh snapshot
         let newEpoch = epochBumper()
-        let freshSnap = ax.captureSnapshot(windowId: windowId, pid: pid, axWindow: axWindow, epoch: newEpoch, maxNodes: 200)
+        let freshSnap = ax.captureSnapshot(windowId: windowId, pid: pid, axWindow: axWindow, epoch: newEpoch, maxNodes: 200, webOnly: false, isBrowser: AXEngine.isBrowserOrElectron(currentSnap.urlHint ?? ""))
         if let matchedEntry = freshSnap.elementsByRef.first(where: { CFEqual($0.value, initialEl) }),
            let matchedNode = freshSnap.nodes.first(where: { $0.ref == matchedEntry.key }) {
             return (matchedNode, matchedEntry.value, freshSnap)

@@ -167,10 +167,12 @@ public final class EventTapWatchdog: @unchecked Sendable {
     private let lock = NSLock()
     private var armed = false
     private var coexistMode = false
+    private var killOnlyMode = false
     private var scopedWindowId: CGWindowID?
     private var scopedWindowFrame: GlobalRect?
     private var scopedWindowPid: pid_t?
     private var cachedFrontmostPid: pid_t = -1
+    private var lastLiveFrontmostCheck: ContinuousClock.Instant?
     private var executionDepth: Int = 0
     private var userTookOver = false
     private var hardKilled = false
@@ -186,6 +188,8 @@ public final class EventTapWatchdog: @unchecked Sendable {
 
     /// Optional hook returning the topmost layer-0 CGWindowID at a global point (used to ignore occluded clicks in coexist mode).
     public var topmostWindowAtPointProvider: ((GlobalPoint) -> CGWindowID?)?
+    /// Live frontmost PID resolver (bypasses frozen NSWorkspace notifications when CLI blocks on readLine).
+    public var frontmostPidProvider: (() -> pid_t)?
 
     public var tapActive: Bool {
         lock.lock()
@@ -206,7 +210,7 @@ public final class EventTapWatchdog: @unchecked Sendable {
             rnd = UInt64.random(in: 1...UInt64.max)
         } while rnd == 0
         self.sessionSyntheticTag = Int64(bitPattern: rnd)
-        self.cachedFrontmostPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+        self.cachedFrontmostPid = AXEngine.liveFrontmostApp()?.processIdentifier ?? NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
         self.workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
             object: nil,
@@ -275,14 +279,16 @@ public final class EventTapWatchdog: @unchecked Sendable {
         scopedPid: pid_t? = nil,
         scopedFrame: GlobalRect? = nil
     ) {
-        let curFront = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+        let curFront = frontmostPidProvider?() ?? AXEngine.liveFrontmostApp()?.processIdentifier ?? NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
         lock.lock()
         armed = true
         coexistMode = coexist
+        killOnlyMode = false
         self.scopedWindowId = scopedWindowId
         scopedWindowPid = scopedPid
         scopedWindowFrame = scopedFrame
         cachedFrontmostPid = curFront
+        lastLiveFrontmostCheck = ContinuousClock.now
         executionDepth = 0
         userTookOver = false
         hardKilled = false
@@ -294,24 +300,47 @@ public final class EventTapWatchdog: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Arm watchdog solely for double-Escape (`Esc-Esc`) hard kill during unscoped `cu_chrome` / `cu_apps` jobs.
+    public func armKillOnly() {
+        lock.lock()
+        if armed && !killOnlyMode {
+            lock.unlock()
+            return
+        }
+        armed = true
+        coexistMode = true
+        killOnlyMode = true
+        scopedWindowId = nil
+        scopedWindowPid = nil
+        scopedWindowFrame = nil
+        executionDepth = 0
+        userTookOver = false
+        abortReason = nil
+        abortDetectedAt = nil
+        lock.unlock()
+    }
+
     public func updateScopedFrame(_ frame: GlobalRect?) {
         lock.lock()
         scopedWindowFrame = frame
         lock.unlock()
     }
 
-    public func reset() {
+    public func reset(preserveHardKill: Bool = false) {
         lock.lock()
-        armed = false
+        armed = preserveHardKill && hardKilled
         coexistMode = false
+        killOnlyMode = preserveHardKill && hardKilled
         scopedWindowId = nil
         scopedWindowPid = nil
         scopedWindowFrame = nil
         executionDepth = 0
-        userTookOver = false
-        hardKilled = false
-        abortReason = nil
-        abortDetectedAt = nil
+        if !preserveHardKill {
+            userTookOver = false
+            hardKilled = false
+            abortReason = nil
+            abortDetectedAt = nil
+        }
         recentEscapeTimes.removeAll()
         expectedCursorGlobal = nil
         lock.unlock()
@@ -465,19 +494,22 @@ public final class EventTapWatchdog: @unchecked Sendable {
         lock.lock()
         let isArmed = armed
         let isCoexist = coexistMode
+        let isKillOnly = killOnlyMode
         let depth = executionDepth
         let sWinId = scopedWindowId
         let sFrame = scopedWindowFrame
         let sPid = scopedWindowPid
         let cachedFront = cachedFrontmostPid
+        let lastFrontCheck = lastLiveFrontmostCheck
         let customTopProvider = topmostWindowAtPointProvider
+        let customFrontProvider = frontmostPidProvider
         lock.unlock()
 
         guard isArmed else { return }
 
         // Resolve occlusion OUTSIDE self.lock only if a coexist pointer event hits inside scopedWindowFrame.
         var pointerHitsUnoccludedScopedWindow = false
-        if isCoexist && !isEscapeKeyDown && depth > 0 && isPointerAction,
+        if isCoexist && !isKillOnly && !isEscapeKeyDown && depth > 0 && isPointerAction,
            let loc = locationGlobal, let frame = sFrame,
            loc.x >= frame.x && loc.x <= frame.maxX && loc.y >= frame.y && loc.y <= frame.maxY {
             if let sWinId {
@@ -490,11 +522,31 @@ public final class EventTapWatchdog: @unchecked Sendable {
             }
         }
 
+        // Resolve live frontmost PID OUTSIDE self.lock on coexist keyboard events (fixes stale NSWorkspace in stdio CLI mode, Finding #7).
+        var resolvedFrontmostPid = frontmostPidOverride ?? cachedFront
+        if frontmostPidOverride == nil && isCoexist && !isKillOnly && !isEscapeKeyDown && depth > 0 && isKeyboardAction && sPid != nil {
+            let needsRefresh: Bool = {
+                if customFrontProvider != nil { return true }
+                guard let lastFrontCheck else { return true }
+                let d = lastFrontCheck.duration(to: now)
+                let ms = Double(d.components.seconds) * 1000.0 + Double(d.components.attoseconds) / 1e15
+                return ms > 50.0
+            }()
+            if needsRefresh {
+                let livePid = customFrontProvider?() ?? AXEngine.liveFrontmostApp()?.processIdentifier ?? cachedFront
+                resolvedFrontmostPid = livePid
+                lock.lock()
+                cachedFrontmostPid = livePid
+                lastLiveFrontmostCheck = now
+                lock.unlock()
+            }
+        }
+
         lock.lock()
         defer { lock.unlock() }
         guard armed else { return }
 
-        // Double-Escape hard kill (ignoring key auto-repeat) works anytime the session is armed, even in coexist mode!
+        // Double-Escape hard kill (ignoring key auto-repeat) works anytime the session is armed, even in coexist/kill-only mode!
         if isEscapeKeyDown {
             recentEscapeTimes.append(now)
             recentEscapeTimes.removeAll { prev in
@@ -510,6 +562,8 @@ public final class EventTapWatchdog: @unchecked Sendable {
             return
         }
 
+        if isKillOnly { return }
+
         // During active execution, enforce human-takeover invariants.
         guard executionDepth > 0 else { return }
 
@@ -524,8 +578,7 @@ public final class EventTapWatchdog: @unchecked Sendable {
                 return
             }
             if isKeyboardAction, let sPid {
-                let activePid = frontmostPidOverride ?? cachedFront
-                if activePid == sPid {
+                if resolvedFrontmostPid == sPid {
                     userTookOver = true
                     if abortDetectedAt == nil { abortDetectedAt = now }
                     abortReason = "Human typed while scoped background app was frontmost."

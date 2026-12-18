@@ -4,7 +4,7 @@ import Foundation
 public final class MCPServer {
     public static let protocolVersion = "2024-11-05"
     public static let serverName = "agy-cu"
-    public static let serverVersion = "2.3.0"
+    public static let serverVersion = "2.4.0"
 
     private let session: CUSession
 
@@ -24,13 +24,19 @@ public final class MCPServer {
             ],
             [
                 "name": "cu_apps",
-                "description": "List visible on-screen windows (with window_id, bundle_id, frame, and policy status) or open a permitted application by bundle_id/app_name.",
+                "description": "List visible on-screen windows, open a permitted application (with optional zero-focus background launch and ephemeral lifecycle tracking), or safely close session-owned windows/apps without endangering unsaved work.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
-                        "action": ["type": "string", "enum": ["list", "open"], "description": "List windows or launch an allowed app."],
-                        "bundle_id": ["type": "string", "description": "Bundle identifier (required for open unless app_name given)."],
-                        "app_name": ["type": "string", "description": "Application display name for open."]
+                        "action": ["type": "string", "enum": ["list", "open", "close"], "description": "List windows, launch an allowed app, or close an owned window/app."],
+                        "bundle_id": ["type": "string", "description": "Bundle identifier (for open or close)."],
+                        "app_name": ["type": "string", "description": "Application display name for open."],
+                        "pid": ["type": "integer", "description": "Target PID for close."],
+                        "window_id": ["type": "integer", "description": "Target CGWindowID for close."],
+                        "background": ["type": "boolean", "description": "For open: launch without activating or stealing foreground focus (default false)."],
+                        "ephemeral": ["type": "boolean", "description": "For open: mark app/windows opened strictly for this job so cu_release closes them automatically if clean (default false)."],
+                        "scope": ["type": "string", "enum": ["auto", "window", "app"], "description": "For close: 'auto' closes owned windows if app was pre-existing or has user windows, else quits clean fresh launch."],
+                        "allow_unowned": ["type": "boolean", "description": "For close: permit closing an app/window not opened by this session (default false; fail-closed)."]
                     ],
                     "required": ["action"]
                 ]
@@ -224,19 +230,24 @@ public final class MCPServer {
             ],
             [
                 "name": "cu_chrome",
-                "description": "Direct Chrome browser bridge (Tier 2): list/focus/open background tabs, navigate to https/http URLs (with optional wait_ready), extract structured article/page + Shadow DOM content (extract_page), capture password/payment-redacted DOM element snapshots (with Shadow DOM traversal), run synchronous JS, or attach local files directly into <input type=\"file\"> via DataTransfer without opening NSOpenPanel or stealing focus (upload_file).",
+                "description": "Direct Chrome browser bridge (Tier 2): list/focus/open/close background tabs or dedicated windows (tracking session provenance so ephemeral scratch tabs auto-close on cu_release), navigate to https/http URLs, extract structured content, capture redacted DOM snapshots, run synchronous JS, or upload files without NSOpenPanel.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
-                        "action": ["type": "string", "enum": ["tabs", "focus_tab", "new_tab", "navigate", "dom_snapshot", "extract_page", "eval", "upload_file"], "description": "Chrome bridge action."],
+                        "action": ["type": "string", "enum": ["tabs", "focus_tab", "new_tab", "new_window", "navigate", "dom_snapshot", "extract_page", "eval", "upload_file", "close_tab", "close_window"], "description": "Chrome bridge action."],
                         "window_index": ["type": "integer", "minimum": 1, "description": "1-based Chrome window index (works across focus_tab, new_tab, navigate, dom_snapshot, extract_page, eval, upload_file to avoid stealing focus)."],
                         "tab_index": ["type": "integer", "minimum": 1, "description": "1-based tab index within window (works across focus_tab, navigate, dom_snapshot, extract_page, eval, upload_file without switching active tab)."],
-                        "tab_id": ["type": "integer", "minimum": 1, "description": "Persistent Chrome tab_id from tabs/new_tab (immune to window z-order shifts or tab insertions)."],
+                        "tab_id": ["type": "integer", "minimum": 1, "description": "Persistent Chrome tab_id from tabs/new_tab/new_window (immune to window z-order shifts or tab insertions)."],
+                        "chrome_window_id": ["type": "integer", "minimum": 1, "description": "Persistent Chrome window ID for close_window."],
                         "expected_url_contains": ["type": "string", "description": "Optional fail-closed guard asserting the resolved tab URL contains this substring before acting."],
                         "url_contains": ["type": "string", "description": "Case-insensitive substring matching accessible tab URL or title (for focus_tab)."],
-                        "background": ["type": "boolean", "description": "When true on focus_tab or new_tab, preserves active tab/window focus without raising Chrome or scrambling window_index."],
-                        "url": ["type": "string", "description": "Explicit http:// or https:// URL (required for navigate and new_tab)."],
-                        "wait_ready": ["type": "boolean", "description": "When navigating or opening new_tab, wait until document.readyState === 'complete' before returning."],
+                        "background": ["type": "boolean", "description": "When true on focus_tab, new_tab, or new_window, preserves active tab/window focus without raising Chrome."],
+                        "ephemeral": ["type": "boolean", "description": "For new_tab/new_window: auto-close when cu_release completes (default true; pass false to leave open for the human)."],
+                        "keep_open": ["type": "boolean", "description": "Alias for ephemeral: false when set to true (keeps tab/window open past cu_release)."],
+                        "allow_unowned": ["type": "boolean", "description": "For close_tab/close_window: permit closing tabs/windows not opened by this session (default false)."],
+                        "force": ["type": "boolean", "description": "For close_tab: bypass user-navigated/user-viewing skip checks for an explicitly targeted close (still respects allow_unowned)."],
+                        "url": ["type": "string", "description": "Explicit http:// or https:// URL (required for navigate, new_tab, and new_window)."],
+                        "wait_ready": ["type": "boolean", "description": "When navigating or opening new_tab/new_window, wait until document.readyState === 'complete' before returning."],
                         "timeout_ms": ["type": "integer", "minimum": 500, "maximum": 30000, "description": "Wait timeout in ms for wait_ready (default 8000)."],
                         "js": ["type": "string", "description": "Single synchronous JS expression/IIFE (required for eval; cookie/storage/network/password selectors blocked)."],
                         "max_elements": ["type": "integer", "minimum": 10, "maximum": 300, "description": "Max visible interactive DOM elements to return in dom_snapshot (default 120, range 10..300)."],
@@ -263,11 +274,13 @@ public final class MCPServer {
             ],
             [
                 "name": "cu_release",
-                "description": "End the active session, disarm the watchdog, clear cached transforms, and delete session capture files.",
+                "description": "End the active session, disarm the watchdog, close unpinned ephemeral Chrome tabs (and opted-in/requested session-owned apps safely), clear cached transforms, and delete session capture files.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
-                        "reason": ["type": "string"]
+                        "reason": ["type": "string"],
+                        "close_chrome": ["type": "boolean", "description": "Close unpinned ephemeral Chrome tabs opened by this session (default true)."],
+                        "close_apps": ["type": "boolean", "description": "Close session-owned apps/windows safely (defaults to ephemeral-only launches when omitted; true closes all unpinned session-owned apps; false skips all)."]
                     ]
                 ]
             ]

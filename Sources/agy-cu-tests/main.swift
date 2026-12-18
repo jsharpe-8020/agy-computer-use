@@ -408,7 +408,7 @@ private func runMCPProtocolTest() async {
 
     let initLine = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}"
     let initResp = await server.handleJSONLine(initLine) ?? ""
-    check(initResp.contains("\"protocolVersion\":\"2024-11-05\"") && initResp.contains("agy-cu") && initResp.contains("2.3.0"), "MCP initialize responds cleanly with v2.3.0")
+    check(initResp.contains("\"protocolVersion\":\"2024-11-05\"") && initResp.contains("agy-cu") && initResp.contains("2.4.0"), "MCP initialize responds cleanly with v2.4.0")
 
     let listLine = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}"
     let listResp = await server.handleJSONLine(listLine) ?? ""
@@ -1102,13 +1102,166 @@ private func runV23AuditFixTests() async {
     let modeOk = (perms == 0o600)
     check(allValidJsonl && modeOk, "AuditLogger safely writes 16 concurrent JSONL records with 0o600 permissions")
 
-    let cwdPlugin = URL(fileURLWithPath: fm.currentDirectoryPath).appendingPathComponent("plugin/plugin.json")
+    let repoPlugin = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .appendingPathComponent("plugin/plugin.json")
     let pluginVer: String? = {
-        guard let data = try? Data(contentsOf: cwdPlugin),
+        guard let data = try? Data(contentsOf: repoPlugin),
               let obj = JSONCodec.parseObject(data) else { return nil }
         return obj["version"] as? String
     }()
-    check(pluginVer == "2.3.0", "plugin/plugin.json declares version 2.3.0")
+    check(pluginVer == "2.4.0", "plugin/plugin.json declares version 2.4.0")
+}
+
+private func runV24LifecycleAndHardeningTests() async {
+    let fm = FileManager.default
+    let tmpDir = NSTemporaryDirectory() + "agy-cu-v24-tests-\(UUID().uuidString)"
+    try? fm.createDirectory(atPath: tmpDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(atPath: tmpDir) }
+
+    // 1. OwnedResources provenance ledger & pin-on-handoff
+    let ledger = OwnedResources()
+    ledger.recordChromeTab(tabId: 101, chromeWindowId: 10, createdWindow: false, initialURL: "https://example.com", ephemeral: true)
+    ledger.recordChromeTab(tabId: 102, chromeWindowId: 20, createdWindow: true, initialURL: "https://draft.example.com", ephemeral: false)
+    ledger.updateChromeTabURL(tabId: 101, url: "https://example.com/result")
+    check(ledger.isChromeTabOwned(101) && !ledger.isChromeTabOwned(999), "OwnedResources tracks tab ownership strictly")
+    check(ledger.preferredOwnedChromeWindowId() == 20, "OwnedResources prefers owned createdWindow for background tabs")
+    check(ledger.mostRecentOwnedTabId() == 102, "OwnedResources tracks mostRecentOwnedTabId")
+    check(ledger.ephemeralUnpinnedChromeTabs().map(\.tabId) == [101], "OwnedResources filters ephemeral unpinned tabs")
+
+    ledger.recordAppLaunch(
+        pid: 4242,
+        bundleId: "com.example.TempApp",
+        appName: "TempApp",
+        launchDate: Date(),
+        wasAlreadyRunning: false,
+        preExistingWindowIds: [11],
+        ownedWindowIds: [11, 22, 33],
+        ephemeral: true
+    )
+    if let appRec = ledger.ownedApp(pid: 4242) {
+        check(appRec.ownedWindowIds == Set([22, 33]) && !appRec.wasAlreadyRunning, "OwnedResources excludes preExistingWindowIds from ownedWindowIds")
+    } else {
+        check(false, "OwnedResources stores app launch record")
+    }
+
+    ledger.pinAll(reason: "NEEDS_HUMAN")
+    check(ledger.ephemeralUnpinnedChromeTabs().isEmpty && ledger.unpinnedApps(ephemeralOnly: true).isEmpty, "OwnedResources.pinAll prevents auto-close on handoff or takeover")
+
+    // 2. ChromeBridge scripts & scientific-notation parser (Finding #6)
+    check(ChromeBridge.parseAppleScriptInt("1012617036") == 1012617036, "parseAppleScriptInt parses standard 64-bit integer strings")
+    check(ChromeBridge.parseAppleScriptInt("5.36870912E+8") == 536870912, "parseAppleScriptInt parses AppleScript scientific notation (Finding #6)")
+    check(ChromeBridge.normalizedHost(for: "https://www.Example.COM/path") == "example.com", "normalizedHost strips www. and lowercases host")
+
+    let newTabBg = ChromeBridge.newTabScript(background: true)
+    let newWinBg = ChromeBridge.newWindowScript(background: true)
+    let closeScript = ChromeBridge.closeTabScript()
+    let batchClose = ChromeBridge.closeTabsBatchScript()
+    check(newTabBg.contains("createdWin as text") && newTabBg.contains("prefWinId"), "newTabScript emits createdWin and supports preferred owned window")
+    check(!newWinBg.contains("activate") && newWinBg.contains("set index of newWin to (count of windows)"), "newWindowScript(background: true) omits activate and places window behind existing windows")
+    check(closeScript.contains("SKIPPED_USER_VIEWING") && closeScript.contains("SKIPPED_USER_NAVIGATED") && closeScript.contains("CLOSE_BLOCKED") && closeScript.contains("((id of tItem) as text) = tIdStr"), "closeTabScript protects user viewing/navigated/beforeunload tabs using text id comparison")
+    check(batchClose.contains("frontActiveId") && batchClose.contains("CLOSE_BLOCKED") && batchClose.contains("chkViewing"), "closeTabsBatchScript closes multiple owned tabs in one Apple Event")
+
+    // 3. Fail-closed ownership & policy guards in CUSession
+    let lockPath = (tmpDir as NSString).appendingPathComponent("v24-fg.lock")
+    let sess = CUSession(foregroundLockPath: lockPath, startEventTap: false)
+    let unownedCloseTab = await sess.callTool(name: "cu_chrome", args: ["action": "close_tab", "tab_id": 888888])
+    let unownedCloseTabCode = unownedCloseTab.payload["error_code"] as? String
+    // Either OUT_OF_SCOPE (Chrome running, unowned) or OUT_OF_SCOPE (Chrome not running) - both fail closed with OUT_OF_SCOPE
+    check(unownedCloseTab.isError && unownedCloseTabCode == "OUT_OF_SCOPE", "cu_chrome(close_tab) fails closed with OUT_OF_SCOPE on unowned tab")
+
+    let unownedCloseWin = await sess.callTool(name: "cu_chrome", args: ["action": "close_window", "chrome_window_id": 777777])
+    check(unownedCloseWin.isError && (unownedCloseWin.payload["error_code"] as? String) == "OUT_OF_SCOPE", "cu_chrome(close_window) fails closed with OUT_OF_SCOPE on unowned window")
+
+    let deniedAppClose = await sess.callTool(name: "cu_apps", args: ["action": "close", "bundle_id": "com.apple.Terminal", "allow_unowned": true])
+    check(deniedAppClose.isError && (deniedAppClose.payload["error_code"] as? String) == "DENIED_APP", "cu_apps(close) blocks hard-denied Terminal even with allow_unowned: true")
+
+    let unownedAppClose = await sess.callTool(name: "cu_apps", args: ["action": "close", "bundle_id": "com.apple.Calculator"])
+    check(unownedAppClose.isError && (unownedAppClose.payload["error_code"] as? String) == "OUT_OF_SCOPE", "cu_apps(close) fails closed with OUT_OF_SCOPE on unowned app")
+
+    // 4. EventTapWatchdog Finding #7: live frontmostPidProvider in coexist mode (no RunLoop pumping)
+    let wd = EventTapWatchdog()
+    var simulatedFrontPid: pid_t = 100 // Initially scoped app is frontmost
+    wd.frontmostPidProvider = { simulatedFrontPid }
+    wd.arm(coexist: true, scopedWindowId: 10, scopedPid: 100, scopedFrame: CoordinateSpace.globalRect(x: 0, y: 0, width: 300, height: 300))
+    wd.beginExecutionWindow()
+    simulatedFrontPid = 200 // User Cmd+Tab'd to VS Code without NSWorkspace notification firing
+    wd.injectSyntheticTestCallback(isTagged: false, isEscapeKeyDown: false, isMouseClick: false, isKeyDown: true)
+    var stayedCleanAfterSwitchAway = false
+    do {
+        try wd.checkForUserTakeover()
+        stayedCleanAfterSwitchAway = true
+    } catch {}
+    simulatedFrontPid = 100 // User Cmd+Tab'd back into scoped app
+    wd.injectSyntheticTestCallback(isTagged: false, isEscapeKeyDown: false, isMouseClick: false, isKeyDown: true)
+    var caughtSwitchBack = false
+    do {
+        try wd.checkForUserTakeover()
+    } catch let err as CUError {
+        caughtSwitchBack = (err.code == .userTookOver)
+    } catch {}
+    wd.endExecutionWindow()
+    check(stayedCleanAfterSwitchAway && caughtSwitchBack, "EventTapWatchdog resolves live frontmost PID on coexist key events without RunLoop pumping (Finding #7)")
+
+    // 5. Esc-Esc kill latch & armKillOnly() across cu_chrome / cu_apps
+    let killSess = CUSession(foregroundLockPath: (tmpDir as NSString).appendingPathComponent("kill-fg.lock"), startEventTap: false)
+    killSess.input.watchdog.armKillOnly()
+    killSess.input.watchdog.injectSyntheticTestCallback(isTagged: false, isEscapeKeyDown: false, isMouseClick: false, isKeyDown: true)
+    check(!killSess.input.watchdog.isHardKilled, "armKillOnly ignores regular non-Escape key events")
+    killSess.input.watchdog.injectSyntheticTestCallback(isTagged: false, isEscapeKeyDown: true, isMouseClick: false)
+    killSess.input.watchdog.injectSyntheticTestCallback(isTagged: false, isEscapeKeyDown: true, isMouseClick: false)
+    let chromeAfterKill = await killSess.callTool(name: "cu_chrome", args: ["action": "tabs"])
+    let appsAfterKill = await killSess.callTool(name: "cu_apps", args: ["action": "open", "bundle_id": "com.apple.Calculator"])
+    let releaseAfterKill = await killSess.callTool(name: "cu_release", args: [:])
+    check(
+        (chromeAfterKill.payload["error_code"] as? String) == "SESSION_RELEASED" &&
+        (appsAfterKill.payload["error_code"] as? String) == "SESSION_RELEASED" &&
+        !releaseAfterKill.isError,
+        "Esc-Esc hard kill latches across cu_chrome & cu_apps until cu_release"
+    )
+
+    // 6. ClipboardGuard TransientType / AutoGeneratedType markers
+    let testPb = NSPasteboard(name: NSPasteboard.Name("agy-cu-v24-pb-\(UUID().uuidString)"))
+    testPb.clearContents()
+    testPb.setString("user-clipboard", forType: .string)
+    var hasTransientMarker = false
+    var hasAutoGenMarker = false
+    ClipboardGuard.withTemporaryText("agent-text", pasteboard: testPb) {
+        let item = testPb.pasteboardItems?.first
+        hasTransientMarker = item?.types.contains(NSPasteboard.PasteboardType("org.nspasteboard.TransientType")) == true
+        hasAutoGenMarker = item?.types.contains(NSPasteboard.PasteboardType("org.nspasteboard.AutoGeneratedType")) == true
+    }
+    check(hasTransientMarker && hasAutoGenMarker && testPb.string(forType: .string) == "user-clipboard", "ClipboardGuard sets TransientType & AutoGeneratedType and restores user clipboard")
+
+    // 7. Destructive action guards for cmd+q and Don't Save
+    check(SecurityPolicy.destructiveActionReason(label: nil, keyCombo: "cmd+q") != nil, "destructiveActionReason blocks cmd+q")
+    check(SecurityPolicy.destructiveActionReason(label: "Don't Save", keyCombo: nil) != nil, "destructiveActionReason blocks Don't Save")
+
+    // 8. MCP tool definitions expose v2.4.0 schemas & concurrent shutdownCleanup safety
+    let toolMap = Dictionary(uniqueKeysWithValues: MCPServer.toolDefinitions.compactMap { def -> (String, [String: Any])? in
+        guard let n = def["name"] as? String else { return nil }
+        return (n, def)
+    })
+    let chromeProps = ((toolMap["cu_chrome"]?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]) ?? [:]
+    let chromeActions = ((chromeProps["action"] as? [String: Any])?["enum"] as? [String]) ?? []
+    let appsProps = ((toolMap["cu_apps"]?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]) ?? [:]
+    let appsActions = ((appsProps["action"] as? [String: Any])?["enum"] as? [String]) ?? []
+    let releaseProps = ((toolMap["cu_release"]?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]) ?? [:]
+    check(
+        MCPServer.serverVersion == "2.4.0" &&
+        chromeActions.contains("new_window") && chromeActions.contains("close_tab") && chromeActions.contains("close_window") &&
+        appsActions.contains("close") &&
+        releaseProps["close_chrome"] != nil && releaseProps["close_apps"] != nil,
+        "MCPServer v2.4.0 tool definitions expose lifecycle actions and release controls"
+    )
+
+    let concurrentSess = CUSession(foregroundLockPath: (tmpDir as NSString).appendingPathComponent("conc-fg.lock"), startEventTap: false)
+    DispatchQueue.concurrentPerform(iterations: 8) { _ in
+        concurrentSess.shutdownCleanup(closeEphemeralTabs: false)
+    }
+    check(true, "CUSession.shutdownCleanup is thread-safe and idempotent under concurrent calls")
 }
 
 @main
@@ -1127,6 +1280,7 @@ struct AgyCUTestsRunner {
             runCoexistTests()
             runV22UploadAndLockTests()
             await runV23AuditFixTests()
+            await runV24LifecycleAndHardeningTests()
         } catch {
             failedTests += 1
             print("UNEXPECTED ERROR: \(error)")

@@ -263,8 +263,8 @@ public final class AXEngine {
         )
     }
 
-    /// Enumerate visible on-screen windows with policy status.
-    public func listWindows(policy: SecurityPolicy) -> [WindowDescriptor] {
+    /// Enumerate visible on-screen windows with policy status (optionally filtered to a single PID).
+    public func listWindows(policy: SecurityPolicy, filterPid: pid_t? = nil) -> [WindowDescriptor] {
         let frontPid = AXEngine.liveFrontmostApp()?.processIdentifier ?? -1
 
         let cgOpts: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
@@ -278,6 +278,7 @@ public final class AXEngine {
             guard let widNum = entry[kCGWindowNumber as String] as? UInt32 else { continue }
             let wid = CGWindowID(widNum)
             let ownerPid = pid_t(entry[kCGWindowOwnerPID as String] as? Int ?? 0)
+            if let filterPid, ownerPid != filterPid { continue }
             let ownerName = entry[kCGWindowOwnerName as String] as? String ?? ""
             let title = entry[kCGWindowName as String] as? String ?? ""
             var rect = GlobalRect(x: 0, y: 0, width: 0, height: 0)
@@ -587,6 +588,68 @@ public final class AXEngine {
         return obj
     }
 
+    /// Collect ALL layer-0 CGWindowIDs for `pid` across all Spaces/minimized state via `.optionAll` + AX.
+    public func allWindowIds(forPid pid: pid_t) -> Set<CGWindowID> {
+        var ids = Set<CGWindowID>()
+        guard pid > 0 else { return ids }
+        if let rawList = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
+            for entry in rawList {
+                let ownerPid = pid_t(entry[kCGWindowOwnerPID as String] as? Int ?? 0)
+                guard ownerPid == pid else { continue }
+                let layer = entry[kCGWindowLayer as String] as? Int ?? -1
+                guard layer == 0 else { continue }
+                if let widNum = entry[kCGWindowNumber as String] as? UInt32, widNum != 0 {
+                    ids.insert(CGWindowID(widNum))
+                }
+            }
+        }
+        if isTrusted() {
+            let appEl = AXUIElementCreateApplication(pid)
+            if let wins = copyAttribute(appEl, kAXWindowsAttribute) as? [AXUIElement] {
+                for w in wins {
+                    var wid: CGWindowID = 0
+                    if agy_AXUIElementGetWindow(w, &wid) == .success, wid != 0 {
+                        ids.insert(wid)
+                    }
+                }
+            }
+        }
+        return ids
+    }
+
+    public func axWindowsById(forPid pid: pid_t) -> [CGWindowID: AXUIElement] {
+        var map: [CGWindowID: AXUIElement] = [:]
+        guard pid > 0, isTrusted() else { return map }
+        let appEl = AXUIElementCreateApplication(pid)
+        guard let wins = copyAttribute(appEl, kAXWindowsAttribute) as? [AXUIElement] else {
+            return map
+        }
+        for w in wins {
+            var wid: CGWindowID = 0
+            if agy_AXUIElementGetWindow(w, &wid) == .success, wid != 0 {
+                map[wid] = w
+            }
+        }
+        return map
+    }
+
+    public func isWindowDocumentEdited(_ axWindow: AXUIElement) -> Bool {
+        if let edited = copyAttribute(axWindow, kAXEditedAttribute) as? Bool {
+            return edited
+        }
+        return false
+    }
+
+    @discardableResult
+    public func closeWindowGracefully(_ axWindow: AXUIElement) -> Bool {
+        guard let closeAttr = copyAttribute(axWindow, kAXCloseButtonAttribute),
+              CFGetTypeID(closeAttr) == AXUIElementGetTypeID() else {
+            return false
+        }
+        let closeBtn = closeAttr as! AXUIElement
+        return AXUIElementPerformAction(closeBtn, kAXPressAction as CFString) == .success
+    }
+
     /// Capture a bounded semantic AX snapshot of the target window (or optional `rootElement` such as an `AXSheet`).
     public func captureSnapshot(
         windowId: CGWindowID,
@@ -598,6 +661,7 @@ public final class AXEngine {
         verbose: Bool = false,
         enableEnhancedUI: Bool = false,
         webOnly: Bool = false,
+        isBrowser: Bool = false,
         rootElement: AXUIElement? = nil
     ) -> AXSnapshot {
         let appEl = AXUIElementCreateApplication(pid)
@@ -620,18 +684,47 @@ public final class AXEngine {
         var focusRef: String?
         var secretRects: [GlobalRect] = []
         var secretCount = 0
-        var urlHint: String? = extractURLHint(in: axWindow)
+
+        // Only search for AXWebArea / browser URL bar on browsers/Electron or explicit webOnly calls (saves ~650 Mach IPCs on native apps).
+        let shouldInspectWeb = (rootElement == nil) && (isBrowser || webOnly)
+        let foundWebArea = shouldInspectWeb ? findWebArea(in: axWindow, maxNodes: 600, maxDepth: 16) : nil
+        var urlHint: String? = nil
+        if let webArea = foundWebArea {
+            if let urlObj = copyAttribute(webArea, kAXURLAttribute) as? URL {
+                urlHint = urlObj.absoluteString
+            } else if let nsUrl = copyAttribute(webArea, kAXURLAttribute) as? NSURL, let s = nsUrl.absoluteString {
+                urlHint = s
+            } else if let urlStr = copyAttribute(webArea, kAXURLAttribute) as? String, !urlStr.isEmpty {
+                urlHint = urlStr
+            }
+        } else if shouldInspectWeb {
+            urlHint = extractURLHint(in: axWindow)
+        }
 
         let queryLower = query?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let hasQuery = !(queryLower ?? "").isEmpty
 
-        let webRoot = (rootElement == nil && webOnly) ? findWebArea(in: axWindow) : nil
+        let webRoot = (rootElement == nil && webOnly) ? foundWebArea : nil
         let webRootFound = webRoot != nil
         let maxVisited = webRootFound ? 6000 : (enableEnhancedUI || webOnly ? 5000 : 4000)
         let maxDepth = webRootFound ? 36 : (enableEnhancedUI || webOnly ? 28 : 18)
         var visited = 0
         var truncated = false
         var refCounter = 0
+
+        let batchAttrs: [CFString] = [
+            kAXRoleAttribute as CFString,
+            kAXSubroleAttribute as CFString,
+            kAXTitleAttribute as CFString,
+            kAXDescriptionAttribute as CFString,
+            kAXPlaceholderValueAttribute as CFString,
+            kAXIdentifierAttribute as CFString,
+            kAXHelpAttribute as CFString,
+            kAXValueAttribute as CFString,
+            kAXEnabledAttribute as CFString,
+            kAXPositionAttribute as CFString,
+            kAXSizeAttribute as CFString
+        ]
 
         var stack: [(AXUIElement, Int, String)]
         if let customRoot = rootElement {
@@ -647,17 +740,19 @@ public final class AXEngine {
                 break
             }
 
-            let role = (copyAttribute(el, kAXRoleAttribute) as? String) ?? "AXUnknown"
-            let subrole = copyAttribute(el, kAXSubroleAttribute) as? String
-            let title = cleanString(copyAttribute(el, kAXTitleAttribute))
-            let desc = cleanString(copyAttribute(el, kAXDescriptionAttribute))
-            let placeholder = cleanString(copyAttribute(el, kAXPlaceholderValueAttribute))
-            let identifier = cleanString(copyAttribute(el, kAXIdentifierAttribute))
-            let helpText = cleanString(copyAttribute(el, kAXHelpAttribute))
-            let rawValue = stringifyAXValue(copyAttribute(el, kAXValueAttribute))
-            let enabled = (copyAttribute(el, kAXEnabledAttribute) as? Bool) ?? true
-            let actions = copyActionNames(el)
-            let elFrame = copyFrame(el) ?? GlobalRect(x: 0, y: 0, width: 0, height: 0)
+            let attrs = copyMultipleAttributes(el, batchAttrs)
+            let role = (attrs[kAXRoleAttribute] as? String) ?? "AXUnknown"
+            let subrole = attrs[kAXSubroleAttribute] as? String
+            let title = cleanString(attrs[kAXTitleAttribute])
+            let desc = cleanString(attrs[kAXDescriptionAttribute])
+            let placeholder = cleanString(attrs[kAXPlaceholderValueAttribute])
+            let identifier = cleanString(attrs[kAXIdentifierAttribute])
+            let helpText = cleanString(attrs[kAXHelpAttribute])
+            let rawValue = stringifyAXValue(attrs[kAXValueAttribute])
+            let enabled = (attrs[kAXEnabledAttribute] as? Bool) ?? true
+            let elFrame = frameFromAttributes(posVal: attrs[kAXPositionAttribute], sizeVal: attrs[kAXSizeAttribute]) ?? GlobalRect(x: 0, y: 0, width: 0, height: 0)
+            let mightBeInteractive = AXEngine.interactiveRoles.contains(role) || (!AXEngine.displayRoles.contains(role) && role != "AXGroup" && role != "AXScrollArea" && role != "AXWindow")
+            let actions = (mightBeInteractive || verbose) ? copyActionNames(el) : []
 
             if urlHint == nil, role == "AXWebArea" {
                 if let urlObj = copyAttribute(el, kAXURLAttribute) as? URL {
@@ -882,12 +977,26 @@ public final class AXEngine {
         AXUIElementPerformAction(el, kAXPressAction as CFString) == .success
     }
 
+    /// Try zero-cursor semantic AX actions (AXPress, AXConfirm, AXPick) before falling back to foreground HID clicks.
+    public func performPrimaryAXAction(_ el: AXUIElement, availableActions: [String]) -> String? {
+        for (action, methodName) in [(kAXPressAction, "ax_press"), (kAXConfirmAction, "ax_confirm"), (kAXPickAction, "ax_pick")] {
+            if availableActions.contains(action), AXUIElementPerformAction(el, action as CFString) == .success {
+                return methodName
+            }
+        }
+        return nil
+    }
+
     public func performRaise(_ el: AXUIElement) -> Bool {
         AXUIElementPerformAction(el, kAXRaiseAction as CFString) == .success
     }
 
     public func performFocus(_ el: AXUIElement) -> Bool {
         AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success
+    }
+
+    public func isElementFocused(_ el: AXUIElement) -> Bool {
+        (copyAttribute(el, kAXFocusedAttribute) as? Bool) == true
     }
 
     public func performSetValue(_ el: AXUIElement, text: String) -> Bool {
@@ -907,9 +1016,34 @@ public final class AXEngine {
         return err == .success ? value : nil
     }
 
-    public func copyFrame(_ el: AXUIElement) -> GlobalRect? {
-        guard let posVal = copyAttribute(el, kAXPositionAttribute),
-              let sizeVal = copyAttribute(el, kAXSizeAttribute),
+    private func copyMultipleAttributes(_ el: AXUIElement, _ attrs: [CFString]) -> [String: AnyObject] {
+        var valuesCF: CFArray?
+        let err = AXUIElementCopyMultipleAttributeValues(el, attrs as CFArray, [], &valuesCF)
+        guard err == .success, let values = valuesCF as? [AnyObject], values.count == attrs.count else {
+            var fallback: [String: AnyObject] = [:]
+            for a in attrs {
+                let key = a as String
+                if let v = copyAttribute(el, key) {
+                    fallback[key] = v
+                }
+            }
+            return fallback
+        }
+        var out: [String: AnyObject] = [:]
+        out.reserveCapacity(attrs.count)
+        let axValueType = AXValueGetTypeID()
+        for (idx, attr) in attrs.enumerated() {
+            let val = values[idx]
+            if CFGetTypeID(val) == axValueType, AXValueGetType(val as! AXValue) == .axError {
+                continue
+            }
+            out[attr as String] = val
+        }
+        return out
+    }
+
+    private func frameFromAttributes(posVal: AnyObject?, sizeVal: AnyObject?) -> GlobalRect? {
+        guard let posVal, let sizeVal,
               CFGetTypeID(posVal) == AXValueGetTypeID(),
               CFGetTypeID(sizeVal) == AXValueGetTypeID() else {
             return nil
@@ -921,6 +1055,13 @@ public final class AXEngine {
             return nil
         }
         return GlobalRect(x: Double(pt.x), y: Double(pt.y), width: Double(sz.width), height: Double(sz.height))
+    }
+
+    public func copyFrame(_ el: AXUIElement) -> GlobalRect? {
+        frameFromAttributes(
+            posVal: copyAttribute(el, kAXPositionAttribute),
+            sizeVal: copyAttribute(el, kAXSizeAttribute)
+        )
     }
 
     private func copyActionNames(_ el: AXUIElement) -> [String] {

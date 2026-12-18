@@ -302,6 +302,37 @@ public final class ChromeBridge {
         }
     }
 
+    /// Parse integer descriptors from AppleScript, including scientific notation (e.g. `5.36870912E+8`) for values >= 2^29.
+    public static func parseAppleScriptInt(_ raw: String) -> Int? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let direct = Int(trimmed) {
+            return direct
+        }
+        if let dec = Decimal(string: trimmed) {
+            let ns = NSDecimalNumber(decimal: dec)
+            let d = ns.doubleValue
+            if d.isFinite && d >= Double(Int.min) && d <= Double(Int.max) {
+                let rounded = d.rounded()
+                if abs(d - rounded) < 0.001 {
+                    return Int(rounded)
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Extract normalized registrable-ish host used for user-navigation detection before closing an owned tab.
+    public static func normalizedHost(for rawURL: String) -> String {
+        guard let host = URL(string: rawURL)?.host?.lowercased(), !host.isEmpty else {
+            return ""
+        }
+        if host.hasPrefix("www.") && host.count > 4 {
+            return String(host.dropFirst(4))
+        }
+        return host
+    }
+
     private static func chromeSensitiveAppleScriptList() -> String {
         // AppleScript `contains` lacks negative-lookahead regex, so keep `.env` word-boundary enforcement in Swift `validateTargetURL`
         // while preserving `.env` in `SecurityPolicy.chromeSensitiveSignals` for full catalog parity.
@@ -318,6 +349,7 @@ public final class ChromeBridge {
 
     public func tabs() throws -> [String: Any] {
         // Use ASCII Record Separator (30) and Unit Separator (31) so titles with newlines/tabs never corrupt parsing.
+        // Fetch id/URL/title lists in bulk per window (3 Apple Events per window instead of 3 per tab).
         let script = #"""
         tell application "Google Chrome"
             if (count of windows) = 0 then return ""
@@ -330,59 +362,70 @@ public final class ChromeBridge {
                 set wId to (id of w) as text
                 set activeIdx to active tab index of w
                 set tCount to count of tabs of w
-                repeat with tIdx from 1 to tCount
-                    set t to tab tIdx of w
-                    set tId to (id of t) as text
-                    set u to URL of t
-                    set ttl to title of t
-                    set isAct to "false"
-                    if tIdx = activeIdx then set isAct to "true"
-                    set rec to (wIdx as text) & us & (tIdx as text) & us & isAct & us & wId & us & tId & us & u & us & ttl
-                    if outList is "" then
-                        set outList to rec
-                    else
-                        set outList to outList & rs & rec
-                    end if
-                end repeat
+                if tCount > 0 then
+                    set tIds to id of tabs of w
+                    set tUrls to URL of tabs of w
+                    set tTitles to title of tabs of w
+                    repeat with tIdx from 1 to tCount
+                        set tId to (item tIdx of tIds) as text
+                        set u to item tIdx of tUrls
+                        set ttl to item tIdx of tTitles
+                        set isAct to "false"
+                        if tIdx = activeIdx then set isAct to "true"
+                        set rec to (wIdx as text) & us & (tIdx as text) & us & isAct & us & wId & us & tId & us & u & us & ttl
+                        if outList is "" then
+                            set outList to rec
+                        else
+                            set outList to outList & rs & rec
+                        end if
+                    end repeat
+                end if
             end repeat
             return outList
         end tell
         """#
 
-        if let res = try? runAppleScript(script, timeoutSec: 5.0), res.exitCode == 0 {
-            var tabItems: [[String: Any]] = []
-            let raw = res.stdout.trimmingCharacters(in: CharacterSet(charactersIn: "\r\n"))
-            if !raw.isEmpty {
-                let records = raw.split(separator: Character(UnicodeScalar(30)), omittingEmptySubsequences: true)
-                for rec in records {
-                    let parts = rec.split(separator: Character(UnicodeScalar(31)), maxSplits: 6, omittingEmptySubsequences: false).map(String.init)
-                    guard parts.count >= 7,
-                          let wIdx = Int(parts[0]),
-                          let tIdx = Int(parts[1]),
-                          let wId = Int(parts[3]),
-                          let tId = Int(parts[4]) else { continue }
-                    let url = parts[5]
-                    let cleanTitle = parts[6].replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
-                    let isRestricted = ChromeBridge.isRestrictedOrSensitiveTab(title: cleanTitle, url: url)
-                    tabItems.append([
-                        "window_index": wIdx,
-                        "tab_index": tIdx,
-                        "chrome_window_id": wId,
-                        "tab_id": tId,
-                        "active": parts[2] == "true",
-                        "url": isRestricted ? "<RESTRICTED>" : url,
-                        "title": isRestricted ? "<REDACTED>" : cleanTitle,
-                        "restricted": isRestricted
-                    ])
+        var appleScriptErrStderr: String?
+        do {
+            let res = try runAppleScript(script, timeoutSec: 5.0)
+            if res.exitCode == 0 {
+                var tabItems: [[String: Any]] = []
+                let raw = res.stdout.trimmingCharacters(in: CharacterSet(charactersIn: "\r\n"))
+                if !raw.isEmpty {
+                    let records = raw.split(separator: Character(UnicodeScalar(30)), omittingEmptySubsequences: true)
+                    for rec in records {
+                        let parts = rec.split(separator: Character(UnicodeScalar(31)), maxSplits: 6, omittingEmptySubsequences: false).map(String.init)
+                        guard parts.count >= 7,
+                              let wIdx = ChromeBridge.parseAppleScriptInt(parts[0]),
+                              let tIdx = ChromeBridge.parseAppleScriptInt(parts[1]),
+                              let wId = ChromeBridge.parseAppleScriptInt(parts[3]),
+                              let tId = ChromeBridge.parseAppleScriptInt(parts[4]) else { continue }
+                        let url = parts[5]
+                        let cleanTitle = parts[6].replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
+                        let isRestricted = ChromeBridge.isRestrictedOrSensitiveTab(title: cleanTitle, url: url)
+                        tabItems.append([
+                            "window_index": wIdx,
+                            "tab_index": tIdx,
+                            "chrome_window_id": wId,
+                            "tab_id": tId,
+                            "active": parts[2] == "true",
+                            "url": isRestricted ? "<RESTRICTED>" : url,
+                            "title": isRestricted ? "<REDACTED>" : cleanTitle,
+                            "restricted": isRestricted
+                        ])
+                    }
                 }
+                return [
+                    "ok": true,
+                    "action": "tabs",
+                    "backend": "apple_events",
+                    "count": tabItems.count,
+                    "tabs": tabItems
+                ]
             }
-            return [
-                "ok": true,
-                "action": "tabs",
-                "backend": "apple_events",
-                "count": tabItems.count,
-                "tabs": tabItems
-            ]
+            appleScriptErrStderr = res.stderr
+        } catch {
+            appleScriptErrStderr = error.localizedDescription
         }
 
         if let cdpTabs = fetchCDPTabs() {
@@ -395,6 +438,13 @@ public final class ChromeBridge {
             ]
         }
 
+        if let errText = appleScriptErrStderr {
+            let mapped = mapAppleScriptError(errText)
+            if mapped.code == .needsPermission {
+                throw mapped
+            }
+        }
+
         throw CUError(
             .actionFailed,
             "Failed to list Google Chrome tabs via Apple Events or local CDP (127.0.0.1:9222). Ensure Google Chrome is open and Automation permissions are allowed."
@@ -402,26 +452,50 @@ public final class ChromeBridge {
     }
 
     public static func focusTabScript(background: Bool) -> String {
+        let badList = chromeSensitiveAppleScriptList()
         if background {
             return """
             on run argv
                 set wIdx to (item 1 of argv) as integer
                 set tIdx to (item 2 of argv) as integer
                 set tIdStr to item 3 of argv
+                set us to character id 31
                 tell application "Google Chrome"
+                    if (count of windows) = 0 then error "NO_CHROME_WINDOW"
+                    set targetWin to missing value
+                    set targetTabIdx to 0
                     if tIdStr is not "" and tIdStr is not "0" then
                         repeat with w in windows
                             repeat with k from 1 to (count of tabs of w)
                                 if ((id of tab k of w) as text) = tIdStr then
-                                    set active tab index of w to k
-                                    return (index of w as text) & "," & (k as text)
+                                    set targetWin to w
+                                    set targetTabIdx to k
+                                    exit repeat
                                 end if
                             end repeat
+                            if targetWin is not missing value then exit repeat
                         end repeat
-                        error "NO_CHROME_TAB"
+                        if targetWin is missing value then error "NO_CHROME_TAB"
+                        set t to tab targetTabIdx of targetWin
+                        set u to URL of t
+                        set ttl to title of t
+                        ignoring case
+                            repeat with badPat in \(badList)
+                                if (u contains badPat) or (ttl contains badPat) then
+                                    return "PRECHECK_SENSITIVE" & us & ttl & us & u & us & badPat
+                                end if
+                            end repeat
+                        end ignoring
+                        set active tab index of targetWin to targetTabIdx
+                        return "OK" & us & (index of targetWin as text) & us & (targetTabIdx as text) & us & ((id of targetWin) as text) & us & ((id of t) as text) & us & u & us & ttl
                     end if
+                    if wIdx > (count of windows) then error "NO_CHROME_WINDOW"
+                    if tIdx > (count of tabs of window wIdx) then error "NO_CHROME_TAB"
+                    set t to tab tIdx of window wIdx
+                    set u to URL of t
+                    set ttl to title of t
                     set active tab index of window wIdx to tIdx
-                    return (wIdx as text) & "," & (tIdx as text)
+                    return "OK" & us & (wIdx as text) & us & (tIdx as text) & us & ((id of window wIdx) as text) & us & ((id of t) as text) & us & u & us & ttl
                 end tell
             end run
             """
@@ -431,24 +505,47 @@ public final class ChromeBridge {
             set wIdx to (item 1 of argv) as integer
             set tIdx to (item 2 of argv) as integer
             set tIdStr to item 3 of argv
+            set us to character id 31
             tell application "Google Chrome"
+                if (count of windows) = 0 then error "NO_CHROME_WINDOW"
+                set targetWin to missing value
+                set targetTabIdx to 0
                 if tIdStr is not "" and tIdStr is not "0" then
                     repeat with w in windows
                         repeat with k from 1 to (count of tabs of w)
                             if ((id of tab k of w) as text) = tIdStr then
-                                set active tab index of w to k
-                                set index of w to 1
-                                activate
-                                return "1," & (k as text)
+                                set targetWin to w
+                                set targetTabIdx to k
+                                exit repeat
                             end if
                         end repeat
+                        if targetWin is not missing value then exit repeat
                     end repeat
-                    error "NO_CHROME_TAB"
+                    if targetWin is missing value then error "NO_CHROME_TAB"
+                    set t to tab targetTabIdx of targetWin
+                    set u to URL of t
+                    set ttl to title of t
+                    ignoring case
+                        repeat with badPat in \(badList)
+                            if (u contains badPat) or (ttl contains badPat) then
+                                return "PRECHECK_SENSITIVE" & us & ttl & us & u & us & badPat
+                            end if
+                        end ignoring
+                    end ignoring
+                    set active tab index of targetWin to targetTabIdx
+                    set index of targetWin to 1
+                    activate
+                    return "OK" & us & "1" & us & (targetTabIdx as text) & us & ((id of targetWin) as text) & us & ((id of t) as text) & us & u & us & ttl
                 end if
+                if wIdx > (count of windows) then error "NO_CHROME_WINDOW"
+                if tIdx > (count of tabs of window wIdx) then error "NO_CHROME_TAB"
+                set t to tab tIdx of window wIdx
+                set u to URL of t
+                set ttl to title of t
                 set active tab index of window wIdx to tIdx
                 set index of window wIdx to 1
                 activate
-                return "1," & (tIdx as text)
+                return "OK" & us & "1" & us & (tIdx as text) & us & ((id of window wIdx) as text) & us & ((id of t) as text) & us & u & us & ttl
             end tell
         end run
         """
@@ -462,6 +559,44 @@ public final class ChromeBridge {
         background: Bool = false
     ) throws -> [String: Any] {
         try ChromeBridge.validatePositiveIndices(windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId)
+
+        // Fast single-Apple-Event path when tab_id is provided directly.
+        if let tid = tabId, (urlContains ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let script = ChromeBridge.focusTabScript(background: background)
+            let res = try runAppleScript(script, args: ["0", "0", String(tid)], timeoutSec: 5.0)
+            if res.exitCode != 0 {
+                throw mapAppleScriptError(res.stderr)
+            }
+            let parts = res.stdout.trimmingCharacters(in: CharacterSet(charactersIn: "\r\n"))
+                .split(separator: Character(UnicodeScalar(31)), maxSplits: 6, omittingEmptySubsequences: false)
+                .map(String.init)
+            if parts.first == "PRECHECK_SENSITIVE" {
+                throw CUError(.needsHuman, "Matched Chrome tab is restricted or sensitive; focus skipped.")
+            }
+            if parts.first == "OK", parts.count >= 7 {
+                let wIdx = ChromeBridge.parseAppleScriptInt(parts[1]) ?? 1
+                let tIdx = ChromeBridge.parseAppleScriptInt(parts[2]) ?? 1
+                let wid = ChromeBridge.parseAppleScriptInt(parts[3])
+                let resolvedTid = ChromeBridge.parseAppleScriptInt(parts[4]) ?? tid
+                let targetURL = parts[5]
+                let targetTitle = parts[6]
+                try enforceTabSafety(title: targetTitle, url: targetURL)
+                var out: [String: Any] = [
+                    "ok": true,
+                    "action": "focus_tab",
+                    "backend": "apple_events",
+                    "background": background,
+                    "window_index": wIdx,
+                    "tab_index": tIdx,
+                    "tab_id": resolvedTid,
+                    "url": targetURL,
+                    "title": targetTitle
+                ]
+                if let wid { out["chrome_window_id"] = wid }
+                return out
+            }
+        }
+
         let current = try tabs()
         let backend = current["backend"] as? String ?? "apple_events"
         guard let list = current["tabs"] as? [[String: Any]], !list.isEmpty else {
@@ -546,16 +681,35 @@ public final class ChromeBridge {
             on run argv
                 set targetUrl to item 1 of argv
                 set wIdx to (item 2 of argv) as integer
+                set skipDelay to false
+                if (count of argv) >= 3 and (item 3 of argv) is "1" then set skipDelay to true
+                set prefWinId to ""
+                if (count of argv) >= 4 then set prefWinId to item 4 of argv
                 tell application "Google Chrome"
                     set createdWin to false
                     if (count of windows) = 0 then
                         set targetWin to make new window
                         set createdWin to true
+                    else if wIdx > 0 then
+                        if wIdx > (count of windows) then error "NO_CHROME_WINDOW"
+                        set targetWin to window wIdx
                     else
-                        set targetWin to front window
-                        if wIdx > 0 then
-                            if wIdx > (count of windows) then error "NO_CHROME_WINDOW"
-                            set targetWin to window wIdx
+                        set foundPref to false
+                        if prefWinId is not "" then
+                            repeat with w in windows
+                                if ((id of w) as text) = prefWinId then
+                                    set targetWin to w
+                                    set foundPref to true
+                                    exit repeat
+                                end if
+                            end repeat
+                        end if
+                        if not foundPref then
+                            if (count of windows) > 1 and frontmost then
+                                set targetWin to window 2
+                            else
+                                set targetWin to front window
+                            end if
                         end if
                     end if
                     set origTabIdx to active tab index of targetWin
@@ -572,8 +726,8 @@ public final class ChromeBridge {
                     set winId to (id of targetWin) as text
                     set tabId to (id of newTab) as text
                     set us to character id 31
-                    delay 0.08
-                    return (actualWinIdx as text) & us & (newIdx as text) & us & (title of newTab) & us & (URL of newTab) & us & winId & us & tabId
+                    if not skipDelay then delay 0.08
+                    return (actualWinIdx as text) & us & (newIdx as text) & us & (title of newTab) & us & (URL of newTab) & us & winId & us & tabId & us & (createdWin as text)
                 end tell
             end run
             """#
@@ -582,6 +736,8 @@ public final class ChromeBridge {
         on run argv
             set targetUrl to item 1 of argv
             set wIdx to (item 2 of argv) as integer
+            set skipDelay to false
+            if (count of argv) >= 3 and (item 3 of argv) is "1" then set skipDelay to true
             tell application "Google Chrome"
                 set createdWin to false
                 if (count of windows) = 0 then
@@ -608,11 +764,124 @@ public final class ChromeBridge {
                 set winId to (id of targetWin) as text
                 set tabId to (id of newTab) as text
                 set us to character id 31
-                delay 0.08
+                if not skipDelay then delay 0.08
+                return "1" & us & (newIdx as text) & us & (title of newTab) & us & (URL of newTab) & us & winId & us & tabId & us & (createdWin as text)
+            end tell
+        end run
+        """#
+    }
+
+    public static func newWindowScript(background: Bool) -> String {
+        if background {
+            return #"""
+            on run argv
+                set targetUrl to item 1 of argv
+                set skipDelay to false
+                if (count of argv) >= 2 and (item 2 of argv) is "1" then set skipDelay to true
+                tell application "Google Chrome"
+                    set wCountBefore to count of windows
+                    set newWin to make new window
+                    set newTab to active tab of newWin
+                    set URL of newTab to targetUrl
+                    if wCountBefore >= 1 then
+                        try
+                            set index of newWin to (count of windows)
+                        end try
+                    end if
+                    set actualWinIdx to index of newWin
+                    set newIdx to active tab index of newWin
+                    set winId to (id of newWin) as text
+                    set tabId to (id of newTab) as text
+                    set us to character id 31
+                    if not skipDelay then delay 0.08
+                    return (actualWinIdx as text) & us & (newIdx as text) & us & (title of newTab) & us & (URL of newTab) & us & winId & us & tabId
+                end tell
+            end run
+            """#
+        }
+        return #"""
+        on run argv
+            set targetUrl to item 1 of argv
+            set skipDelay to false
+            if (count of argv) >= 2 and (item 2 of argv) is "1" then set skipDelay to true
+            tell application "Google Chrome"
+                set newWin to make new window
+                set newTab to active tab of newWin
+                set URL of newTab to targetUrl
+                set index of newWin to 1
+                activate
+                set newIdx to active tab index of newWin
+                set winId to (id of newWin) as text
+                set tabId to (id of newTab) as text
+                set us to character id 31
+                if not skipDelay then delay 0.08
                 return "1" & us & (newIdx as text) & us & (title of newTab) & us & (URL of newTab) & us & winId & us & tabId
             end tell
         end run
         """#
+    }
+
+    private func waitForTabReady(
+        tabId: Int?,
+        windowIndex: Int?,
+        tabIndex: Int?,
+        targetURL: String,
+        preURL: String?,
+        initialTitle: String,
+        initialURL: String,
+        timeoutMs: Int
+    ) throws -> (ready: Bool, title: String, url: String) {
+        let wantPath = URL(string: targetURL)?.path ?? ""
+        let boundedMs = max(500, min(30_000, timeoutMs))
+        let deadline = Date().addingTimeInterval(Double(boundedMs) / 1000.0)
+        var finalTitle = initialTitle
+        var finalURL = initialURL
+        var pollSec = 0.05
+
+        while Date() < deadline {
+            do {
+                let chk = try executeAtomicJS(
+                    "JSON.stringify({ ready: document.readyState, path: location.pathname, url: location.href, title: document.title })",
+                    windowIndex: tabId == nil ? windowIndex : nil,
+                    tabIndex: tabId == nil ? tabIndex : nil,
+                    tabId: tabId
+                )
+                if let data = chk.payload.data(using: .utf8),
+                   let obj = JSONCodec.parseObject(data) {
+                    let rdy = (obj["ready"] as? String) ?? ""
+                    let p = (obj["path"] as? String) ?? ""
+                    let curURL = (obj["url"] as? String) ?? chk.url
+                    let curTitle = (obj["title"] as? String) ?? chk.title
+                    finalTitle = curTitle
+                    finalURL = curURL
+
+                    let lowerURL = curURL.lowercased()
+                    let isRealHTTP = (lowerURL.hasPrefix("http://") || lowerURL.hasPrefix("https://"))
+                        && !lowerURL.hasPrefix("chrome-error://")
+                    if rdy == "complete" && isRealHTTP {
+                        if let preURL {
+                            // For navigate(): consider ready once document navigated away from preURL or matches target
+                            if curURL != preURL || wantPath.isEmpty || p == wantPath || curURL == targetURL {
+                                return (true, finalTitle, finalURL)
+                            }
+                        } else {
+                            // For new_tab/new_window: accept any completed non-blank http(s) page (handles HTTP redirects cleanly)
+                            return (true, finalTitle, finalURL)
+                        }
+                    }
+                }
+            } catch let err as CUError {
+                // Never swallow security, human-handoff, or out-of-scope errors during wait_ready!
+                if err.code == .needsHuman || err.code == .deniedApp || err.code == .outOfScope || err.code == .modalSheetOpen {
+                    throw err
+                }
+            } catch {
+                // Transient JS execution miss while tab initializes; keep polling until deadline.
+            }
+            Thread.sleep(forTimeInterval: pollSec)
+            pollSec = min(0.12, pollSec + 0.03)
+        }
+        return (false, finalTitle, finalURL)
     }
 
     public func newTab(
@@ -620,7 +889,8 @@ public final class ChromeBridge {
         windowIndex: Int? = nil,
         background: Bool = true,
         waitReady: Bool = false,
-        timeoutMs: Int = 8000
+        timeoutMs: Int = 8000,
+        preferredWindowId: Int? = nil
     ) throws -> [String: Any] {
         try ChromeBridge.validatePositiveIndices(windowIndex: windowIndex, tabIndex: nil, tabId: nil)
         if case .failure(let err) = ChromeBridge.validateNavigationURL(url) {
@@ -628,48 +898,61 @@ public final class ChromeBridge {
         }
 
         let wIdx = windowIndex ?? 0
-        let res = try runAppleScript(ChromeBridge.newTabScript(background: background), args: [url, String(wIdx)], timeoutSec: 6.0)
+        let skipDelayStr = waitReady ? "1" : "0"
+        let prefWinStr = preferredWindowId.map { String($0) } ?? ""
+        let res = try runAppleScript(
+            ChromeBridge.newTabScript(background: background),
+            args: [url, String(wIdx), skipDelayStr, prefWinStr],
+            timeoutSec: 6.0
+        )
         if res.exitCode != 0 {
             throw mapAppleScriptError(res.stderr)
         }
         let parts = res.stdout.trimmingCharacters(in: CharacterSet(charactersIn: "\r\n"))
-            .split(separator: Character(UnicodeScalar(31)), maxSplits: 5, omittingEmptySubsequences: false)
+            .split(separator: Character(UnicodeScalar(31)), maxSplits: 6, omittingEmptySubsequences: false)
             .map(String.init)
-        let resolvedWIdx = (parts.count > 0 ? Int(parts[0]) : nil) ?? (windowIndex ?? 1)
-        let newIdx = (parts.count > 1 ? Int(parts[1]) : nil) ?? 1
+        let resolvedWIdx = (parts.count > 0 ? ChromeBridge.parseAppleScriptInt(parts[0]) : nil) ?? (windowIndex ?? 1)
+        let newIdx = (parts.count > 1 ? ChromeBridge.parseAppleScriptInt(parts[1]) : nil) ?? 1
         var finalTitle = parts.count > 2 ? parts[2] : ""
         var finalURL = parts.count > 3 ? parts[3] : url
-        let resolvedWinId = parts.count > 4 ? Int(parts[4]) : nil
-        let resolvedTabId = parts.count > 5 ? Int(parts[5]) : nil
+        let resolvedWinId = parts.count > 4 ? ChromeBridge.parseAppleScriptInt(parts[4]) : nil
+        let resolvedTabId = parts.count > 5 ? ChromeBridge.parseAppleScriptInt(parts[5]) : nil
+        let createdWindow = parts.count > 6 ? (parts[6].trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "true") : false
 
         var readySatisfied = !waitReady
         if waitReady {
-            let wantPath = URL(string: url)?.path ?? ""
-            let deadline = Date().addingTimeInterval(Double(max(500, min(30_000, timeoutMs))) / 1000.0)
-            while Date() < deadline {
-                if let chk = try? executeAtomicJS(
-                    "JSON.stringify({ ready: document.readyState, path: location.pathname, url: location.href, title: document.title })",
-                    windowIndex: resolvedTabId == nil ? resolvedWIdx : nil,
-                    tabIndex: resolvedTabId == nil ? newIdx : nil,
-                    tabId: resolvedTabId
-                ),
-                   let data = chk.payload.data(using: .utf8),
-                   let obj = JSONCodec.parseObject(data) {
-                    let rdy = (obj["ready"] as? String) ?? ""
-                    let p = (obj["path"] as? String) ?? ""
-                    finalTitle = (obj["title"] as? String) ?? chk.title
-                    finalURL = (obj["url"] as? String) ?? chk.url
-                    if rdy == "complete" && (wantPath.isEmpty || p == wantPath || finalURL == url) {
-                        readySatisfied = true
-                        break
-                    }
+            do {
+                let wr = try waitForTabReady(
+                    tabId: resolvedTabId,
+                    windowIndex: resolvedWIdx,
+                    tabIndex: newIdx,
+                    targetURL: url,
+                    preURL: nil,
+                    initialTitle: finalTitle,
+                    initialURL: finalURL,
+                    timeoutMs: timeoutMs
+                )
+                readySatisfied = wr.ready
+                finalTitle = wr.title
+                finalURL = wr.url
+            } catch let err as CUError {
+                if err.code == .deniedApp, let tid = resolvedTabId {
+                    _ = try? closeTab(tabId: tid, expectedHost: nil, checkUserViewing: false, skipHostCheck: true)
                 }
-                Thread.sleep(forTimeInterval: 0.2)
+                throw err
             }
         }
 
         if !finalURL.isEmpty {
-            try enforceTabSafety(title: finalTitle, url: finalURL)
+            do {
+                try enforceTabSafety(title: finalTitle, url: finalURL)
+            } catch let err as CUError {
+                // Close newly opened tab only if it redirected to a hard-denied URL; leave .needsHuman open for human handoff.
+                if err.code == .deniedApp, let tid = resolvedTabId {
+                    _ = try? closeTab(tabId: tid, expectedHost: nil, checkUserViewing: false, skipHostCheck: true)
+                }
+                throw err
+            }
         }
 
         var out: [String: Any] = [
@@ -677,6 +960,88 @@ public final class ChromeBridge {
             "action": "new_tab",
             "window_index": resolvedWIdx,
             "tab_index": newIdx,
+            "created_window": createdWindow,
+            "background": background,
+            "wait_ready": waitReady,
+            "timed_out": waitReady ? !readySatisfied : false,
+            "title": finalTitle,
+            "url": finalURL
+        ]
+        if let resolvedWinId { out["chrome_window_id"] = resolvedWinId }
+        if let resolvedTabId { out["tab_id"] = resolvedTabId }
+        return out
+    }
+
+    public func newWindow(
+        url: String,
+        background: Bool = true,
+        waitReady: Bool = false,
+        timeoutMs: Int = 8000
+    ) throws -> [String: Any] {
+        if case .failure(let err) = ChromeBridge.validateNavigationURL(url) {
+            throw err
+        }
+
+        let skipDelayStr = waitReady ? "1" : "0"
+        let res = try runAppleScript(
+            ChromeBridge.newWindowScript(background: background),
+            args: [url, skipDelayStr],
+            timeoutSec: 6.0
+        )
+        if res.exitCode != 0 {
+            throw mapAppleScriptError(res.stderr)
+        }
+        let parts = res.stdout.trimmingCharacters(in: CharacterSet(charactersIn: "\r\n"))
+            .split(separator: Character(UnicodeScalar(31)), maxSplits: 5, omittingEmptySubsequences: false)
+            .map(String.init)
+        let resolvedWIdx = (parts.count > 0 ? ChromeBridge.parseAppleScriptInt(parts[0]) : nil) ?? 1
+        let newIdx = (parts.count > 1 ? ChromeBridge.parseAppleScriptInt(parts[1]) : nil) ?? 1
+        var finalTitle = parts.count > 2 ? parts[2] : ""
+        var finalURL = parts.count > 3 ? parts[3] : url
+        let resolvedWinId = parts.count > 4 ? ChromeBridge.parseAppleScriptInt(parts[4]) : nil
+        let resolvedTabId = parts.count > 5 ? ChromeBridge.parseAppleScriptInt(parts[5]) : nil
+
+        var readySatisfied = !waitReady
+        if waitReady {
+            do {
+                let wr = try waitForTabReady(
+                    tabId: resolvedTabId,
+                    windowIndex: resolvedWIdx,
+                    tabIndex: newIdx,
+                    targetURL: url,
+                    preURL: nil,
+                    initialTitle: finalTitle,
+                    initialURL: finalURL,
+                    timeoutMs: timeoutMs
+                )
+                readySatisfied = wr.ready
+                finalTitle = wr.title
+                finalURL = wr.url
+            } catch let err as CUError {
+                if err.code == .deniedApp, let tid = resolvedTabId {
+                    _ = try? closeTab(tabId: tid, expectedHost: nil, checkUserViewing: false, skipHostCheck: true)
+                }
+                throw err
+            }
+        }
+
+        if !finalURL.isEmpty {
+            do {
+                try enforceTabSafety(title: finalTitle, url: finalURL)
+            } catch let err as CUError {
+                if err.code == .deniedApp, let tid = resolvedTabId {
+                    _ = try? closeTab(tabId: tid, expectedHost: nil, checkUserViewing: false, skipHostCheck: true)
+                }
+                throw err
+            }
+        }
+
+        var out: [String: Any] = [
+            "ok": true,
+            "action": "new_window",
+            "window_index": resolvedWIdx,
+            "tab_index": newIdx,
+            "created_window": true,
             "background": background,
             "wait_ready": waitReady,
             "timed_out": waitReady ? !readySatisfied : false,
@@ -706,6 +1071,7 @@ public final class ChromeBridge {
         let tIdx = tabIndex ?? 0
         let tId = tabId ?? 0
         let expNeedle = expectedUrlContains?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let skipDelayStr = waitReady ? "1" : "0"
         let script = #"""
         on run argv
             set targetUrl to item 1 of argv
@@ -713,6 +1079,8 @@ public final class ChromeBridge {
             set tIdx to (item 3 of argv) as integer
             set tIdStr to item 4 of argv
             set expNeedle to item 5 of argv
+            set skipDelay to false
+            if (count of argv) >= 6 and (item 6 of argv) is "1" then set skipDelay to true
             tell application "Google Chrome"
                 if (count of windows) = 0 then error "NO_CHROME_WINDOW"
                 set targetWin to front window
@@ -750,46 +1118,39 @@ public final class ChromeBridge {
                 end if
                 set us to character id 31
                 set URL of targetTab to targetUrl
-                delay 0.08
-                return (title of targetTab) & us & (URL of targetTab) & us & ((id of targetTab) as text)
+                if not skipDelay then delay 0.08
+                return (title of targetTab) & us & (URL of targetTab) & us & ((id of targetTab) as text) & us & ((id of targetWin) as text) & us & preUrl
             end tell
         end run
         """#
-        let res = try runAppleScript(script, args: [url, String(wIdx), String(tIdx), String(tId), expNeedle], timeoutSec: 6.0)
+        let res = try runAppleScript(script, args: [url, String(wIdx), String(tIdx), String(tId), expNeedle, skipDelayStr], timeoutSec: 6.0)
         if res.exitCode != 0 {
             throw mapAppleScriptError(res.stderr)
         }
         let parts = res.stdout.trimmingCharacters(in: CharacterSet(charactersIn: "\r\n"))
-            .split(separator: Character(UnicodeScalar(31)), maxSplits: 2, omittingEmptySubsequences: false)
+            .split(separator: Character(UnicodeScalar(31)), maxSplits: 4, omittingEmptySubsequences: false)
             .map(String.init)
         var finalTitle = parts.count > 0 ? parts[0] : ""
         var finalURL = parts.count > 1 ? parts[1] : url
-        let resolvedTabId = (parts.count > 2 ? Int(parts[2]) : nil) ?? tabId
+        let resolvedTabId = (parts.count > 2 ? ChromeBridge.parseAppleScriptInt(parts[2]) : nil) ?? tabId
+        let resolvedWinId = parts.count > 3 ? ChromeBridge.parseAppleScriptInt(parts[3]) : nil
+        let preURL = parts.count > 4 ? parts[4] : nil
 
         var readySatisfied = !waitReady
         if waitReady {
-            let wantPath = URL(string: url)?.path ?? ""
-            let deadline = Date().addingTimeInterval(Double(max(500, min(30_000, timeoutMs))) / 1000.0)
-            while Date() < deadline {
-                if let chk = try? executeAtomicJS(
-                    "JSON.stringify({ ready: document.readyState, path: location.pathname, url: location.href, title: document.title })",
-                    windowIndex: resolvedTabId == nil ? windowIndex : nil,
-                    tabIndex: resolvedTabId == nil ? tabIndex : nil,
-                    tabId: resolvedTabId
-                ),
-                   let data = chk.payload.data(using: .utf8),
-                   let obj = JSONCodec.parseObject(data) {
-                    let rdy = (obj["ready"] as? String) ?? ""
-                    let p = (obj["path"] as? String) ?? ""
-                    finalTitle = (obj["title"] as? String) ?? chk.title
-                    finalURL = (obj["url"] as? String) ?? chk.url
-                    if rdy == "complete" && (wantPath.isEmpty || p == wantPath || finalURL == url) {
-                        readySatisfied = true
-                        break
-                    }
-                }
-                Thread.sleep(forTimeInterval: 0.2)
-            }
+            let wr = try waitForTabReady(
+                tabId: resolvedTabId,
+                windowIndex: windowIndex,
+                tabIndex: tabIndex,
+                targetURL: url,
+                preURL: preURL,
+                initialTitle: finalTitle,
+                initialURL: finalURL,
+                timeoutMs: timeoutMs
+            )
+            readySatisfied = wr.ready
+            finalTitle = wr.title
+            finalURL = wr.url
         }
 
         // Post-redirect gate: catch redirects into internal chrome:// or credential/login pages.
@@ -807,8 +1168,358 @@ public final class ChromeBridge {
             "title": finalTitle,
             "url": finalURL
         ]
+        if let resolvedWinId { out["chrome_window_id"] = resolvedWinId }
         if let resolvedTabId { out["tab_id"] = resolvedTabId }
         return out
+    }
+
+    // MARK: - Safe Tab & Window Closing
+
+    public static func closeTabScript() -> String {
+        #"""
+        on run argv
+            set tIdStr to item 1 of argv
+            set expectedHost to item 2 of argv
+            set checkViewing to (item 3 of argv) is "1"
+            set skipHostCheck to (item 4 of argv) is "1"
+            tell application "Google Chrome"
+                if (count of windows) = 0 then return "ALREADY_CLOSED" & (character id 31) & ""
+                set foundTab to missing value
+                repeat with w in windows
+                    repeat with tItem in tabs of w
+                        if ((id of tItem) as text) = tIdStr then
+                            set foundTab to tItem
+                            exit repeat
+                        end if
+                    end repeat
+                    if foundTab is not missing value then exit repeat
+                end repeat
+                if foundTab is missing value then return "ALREADY_CLOSED" & (character id 31) & ""
+                set curUrl to URL of foundTab
+                set us to character id 31
+                if checkViewing and frontmost then
+                    if ((id of (active tab of front window)) as text) = tIdStr then
+                        return "SKIPPED_USER_VIEWING" & us & curUrl
+                    end if
+                end if
+                if (not skipHostCheck) and expectedHost is not "" then
+                    ignoring case
+                        if (curUrl is not "about:blank") and (curUrl does not contain expectedHost) then
+                            return "SKIPPED_USER_NAVIGATED" & us & curUrl
+                        end if
+                    end ignoring
+                end if
+                try
+                    close foundTab
+                on error
+                end try
+                set stillExists to false
+                repeat with w in windows
+                    repeat with tItem in tabs of w
+                        if ((id of tItem) as text) = tIdStr then
+                            set stillExists to true
+                            exit repeat
+                        end if
+                    end repeat
+                    if stillExists then exit repeat
+                end repeat
+                if stillExists then
+                    return "CLOSE_BLOCKED" & us & curUrl
+                end if
+                return "CLOSED" & us & curUrl
+            end tell
+        end run
+        """#
+    }
+
+    public static func closeTabsBatchScript() -> String {
+        #"""
+        on run argv
+            set rs to character id 30
+            set us to character id 31
+            set outLines to ""
+            tell application "Google Chrome"
+                if (count of windows) = 0 then return ""
+                set isFront to frontmost
+                set frontActiveId to ""
+                if isFront and (count of windows) > 0 then
+                    set frontActiveId to (id of (active tab of front window)) as text
+                end if
+                repeat with pairStr in argv
+                    set AppleScript's text item delimiters to "|"
+                    set parts to text items of (pairStr as text)
+                    set AppleScript's text item delimiters to ""
+                    set tIdStr to item 1 of parts
+                    set expHost to ""
+                    if (count of parts) >= 2 then set expHost to item 2 of parts
+                    set chkViewing to true
+                    if (count of parts) >= 3 and (item 3 of parts) is "0" then set chkViewing to false
+                    set foundTab to missing value
+                    repeat with w in windows
+                        repeat with tItem in tabs of w
+                            if ((id of tItem) as text) = tIdStr then
+                                set foundTab to tItem
+                                exit repeat
+                            end if
+                        end repeat
+                        if foundTab is not missing value then exit repeat
+                    end repeat
+                    set lineOut to ""
+                    if foundTab is missing value then
+                        set lineOut to tIdStr & us & "ALREADY_CLOSED" & us & ""
+                    else
+                        set curUrl to URL of foundTab
+                        if chkViewing and isFront and frontActiveId = tIdStr then
+                            set lineOut to tIdStr & us & "SKIPPED_USER_VIEWING" & us & curUrl
+                        else
+                            set hostOk to true
+                            if expHost is not "" then
+                                ignoring case
+                                    if (curUrl is not "about:blank") and (curUrl does not contain expHost) then
+                                        set hostOk to false
+                                    end if
+                                end ignoring
+                            end if
+                            if not hostOk then
+                                set lineOut to tIdStr & us & "SKIPPED_USER_NAVIGATED" & us & curUrl
+                            else
+                                try
+                                    close foundTab
+                                on error
+                                end try
+                                set stillExists to false
+                                repeat with w in windows
+                                    repeat with tItem in tabs of w
+                                        if ((id of tItem) as text) = tIdStr then
+                                            set stillExists to true
+                                            exit repeat
+                                        end if
+                                    end repeat
+                                    if stillExists then exit repeat
+                                end repeat
+                                if stillExists then
+                                    set lineOut to tIdStr & us & "CLOSE_BLOCKED" & us & curUrl
+                                else
+                                    set lineOut to tIdStr & us & "CLOSED" & us & curUrl
+                                end if
+                            end if
+                        end if
+                    end if
+                    if outLines is "" then
+                        set outLines to lineOut
+                    else
+                        set outLines to outLines & rs & lineOut
+                    end if
+                end repeat
+            end tell
+            return outLines
+        end run
+        """#
+    }
+
+    public func resolveTabId(windowIndex: Int?, tabIndex: Int?) throws -> Int {
+        try ChromeBridge.validatePositiveIndices(windowIndex: windowIndex, tabIndex: tabIndex, tabId: nil)
+        let wIdx = windowIndex ?? 0
+        let tIdx = tabIndex ?? 0
+        let script = #"""
+        on run argv
+            set wIdx to (item 1 of argv) as integer
+            set tIdx to (item 2 of argv) as integer
+            tell application "Google Chrome"
+                if (count of windows) = 0 then error "NO_CHROME_WINDOW"
+                set targetWin to front window
+                if wIdx > 0 then
+                    if wIdx > (count of windows) then error "NO_CHROME_WINDOW"
+                    set targetWin to window wIdx
+                end if
+                if tIdx > 0 then
+                    if tIdx > (count of tabs of targetWin) then error "NO_CHROME_TAB"
+                    set t to tab tIdx of targetWin
+                else
+                    set t to active tab of targetWin
+                end if
+                return (id of t) as text
+            end tell
+        end run
+        """#
+        let res = try runAppleScript(script, args: [String(wIdx), String(tIdx)], timeoutSec: 4.0)
+        if res.exitCode != 0 {
+            throw mapAppleScriptError(res.stderr)
+        }
+        guard let tid = ChromeBridge.parseAppleScriptInt(res.stdout) else {
+            throw CUError(.outOfScope, "Could not resolve Chrome tab_id.")
+        }
+        return tid
+    }
+
+    public func closeTab(
+        tabId: Int,
+        expectedHost: String?,
+        checkUserViewing: Bool,
+        skipHostCheck: Bool = false
+    ) throws -> (status: String, url: String) {
+        try ChromeBridge.validatePositiveIndices(windowIndex: nil, tabIndex: nil, tabId: tabId)
+        let res = try runAppleScript(
+            ChromeBridge.closeTabScript(),
+            args: [String(tabId), expectedHost ?? "", checkUserViewing ? "1" : "0", skipHostCheck ? "1" : "0"],
+            timeoutSec: 4.0
+        )
+        if res.exitCode != 0 {
+            throw mapAppleScriptError(res.stderr)
+        }
+        let parts = res.stdout.trimmingCharacters(in: CharacterSet(charactersIn: "\r\n"))
+            .split(separator: Character(UnicodeScalar(31)), maxSplits: 1, omittingEmptySubsequences: false)
+            .map(String.init)
+        let status = parts.first ?? "CLOSED"
+        let url = parts.count > 1 ? parts[1] : ""
+        return (status, url)
+    }
+
+    public func closeOwnedTabsBatch(
+        _ tabs: [(tabId: Int, expectedHost: String)],
+        checkUserViewing: Bool = true,
+        timeoutSec: Double = 2.0
+    ) throws -> [(tabId: Int, status: String, url: String)] {
+        guard !tabs.isEmpty else { return [] }
+        let chkFlag = checkUserViewing ? "1" : "0"
+        let args = tabs.map { "\($0.tabId)|\($0.expectedHost)|\(chkFlag)" }
+        let res = try runAppleScript(ChromeBridge.closeTabsBatchScript(), args: args, timeoutSec: timeoutSec)
+        if res.exitCode != 0 {
+            throw mapAppleScriptError(res.stderr)
+        }
+        let raw = res.stdout.trimmingCharacters(in: CharacterSet(charactersIn: "\r\n"))
+        guard !raw.isEmpty else { return [] }
+        let records = raw.split(separator: Character(UnicodeScalar(30)), omittingEmptySubsequences: true)
+        var out: [(tabId: Int, status: String, url: String)] = []
+        for rec in records {
+            let parts = rec.split(separator: Character(UnicodeScalar(31)), maxSplits: 2, omittingEmptySubsequences: false).map(String.init)
+            guard parts.count >= 2, let tid = ChromeBridge.parseAppleScriptInt(parts[0]) else { continue }
+            let status = parts[1]
+            let url = parts.count > 2 ? parts[2] : ""
+            out.append((tid, status, url))
+        }
+        return out
+    }
+
+    public func closeWindow(
+        chromeWindowId: Int,
+        ownedTabIds: Set<Int>,
+        allowUnowned: Bool,
+        force: Bool = false
+    ) throws -> [String: Any] {
+        guard chromeWindowId > 0 else {
+            throw CUError(.invalidParams, "chrome_window_id must be >= 1.")
+        }
+        if allowUnowned {
+            let script = #"""
+            on run argv
+                set winIdStr to item 1 of argv
+                tell application "Google Chrome"
+                    set foundWin to missing value
+                    repeat with w in windows
+                        if ((id of w) as text) = winIdStr then
+                            set foundWin to w
+                            exit repeat
+                        end if
+                    end repeat
+                    if foundWin is missing value then return "ALREADY_CLOSED"
+                    try
+                        close foundWin
+                    on error
+                    end try
+                    repeat with w in windows
+                        if ((id of w) as text) = winIdStr then return "CLOSE_BLOCKED"
+                    end repeat
+                    return "WINDOW_CLOSED"
+                end tell
+            end run
+            """#
+            let res = try runAppleScript(script, args: [String(chromeWindowId)], timeoutSec: 4.0)
+            if res.exitCode != 0 {
+                throw mapAppleScriptError(res.stderr)
+            }
+            let st = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            return [
+                "ok": st != "CLOSE_BLOCKED",
+                "action": "close_window",
+                "chrome_window_id": chromeWindowId,
+                "window_closed": st == "WINDOW_CLOSED" || st == "ALREADY_CLOSED",
+                "reason": st.lowercased(),
+                "closed_tab_ids": [] as [Int],
+                "kept_user_tab_count": 0
+            ]
+        }
+
+        // Safe provenance mode: inspect all tabs in chromeWindowId; close ONLY owned tabs so user-added sibling tabs survive!
+        let listScript = #"""
+        on run argv
+            set winIdStr to item 1 of argv
+            tell application "Google Chrome"
+                set foundWin to missing value
+                repeat with w in windows
+                    if ((id of w) as text) = winIdStr then
+                        set foundWin to w
+                        exit repeat
+                    end if
+                end repeat
+                if foundWin is missing value then return "ALREADY_CLOSED"
+                set tIds to id of tabs of foundWin
+                set outStr to ""
+                repeat with tid in tIds
+                    if outStr is "" then
+                        set outStr to (tid as text)
+                    else
+                        set outStr to outStr & "," & (tid as text)
+                    end if
+                end repeat
+                return outStr
+            end tell
+        end run
+        """#
+        let listRes = try runAppleScript(listScript, args: [String(chromeWindowId)], timeoutSec: 4.0)
+        if listRes.exitCode != 0 {
+            throw mapAppleScriptError(listRes.stderr)
+        }
+        let rawList = listRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        if rawList == "ALREADY_CLOSED" {
+            return [
+                "ok": true,
+                "action": "close_window",
+                "chrome_window_id": chromeWindowId,
+                "window_closed": true,
+                "reason": "already_closed",
+                "closed_tab_ids": [] as [Int],
+                "kept_user_tab_count": 0
+            ]
+        }
+        let windowTabIds = rawList.split(separator: ",").compactMap { ChromeBridge.parseAppleScriptInt(String($0)) }
+        let ownedInWindow = windowTabIds.filter { ownedTabIds.contains($0) }
+        let unownedCount = windowTabIds.count - ownedInWindow.count
+        if ownedInWindow.isEmpty && unownedCount > 0 {
+            throw CUError(.outOfScope, "Chrome window \(chromeWindowId) contains only unowned user tabs. Pass allow_unowned: true to close it.")
+        }
+
+        let batch = try closeOwnedTabsBatch(ownedInWindow.map { ($0, "") }, checkUserViewing: !force, timeoutSec: 3.0)
+        let closedIds = batch.filter { $0.status == "CLOSED" || $0.status == "ALREADY_CLOSED" }.map(\.tabId)
+        let viewingIds = batch.filter { $0.status == "SKIPPED_USER_VIEWING" }.map(\.tabId)
+        let blockedIds = batch.filter { $0.status == "CLOSE_BLOCKED" }.map(\.tabId)
+        let anyNotClosed = !viewingIds.isEmpty || !blockedIds.isEmpty
+        let windowClosed = (unownedCount == 0 && !anyNotClosed)
+        let reason: String = {
+            if !viewingIds.isEmpty { return "user_viewing" }
+            if !blockedIds.isEmpty { return "close_blocked" }
+            if unownedCount > 0 { return "window_kept_user_tabs" }
+            return "window_closed"
+        }()
+        return [
+            "ok": !anyNotClosed,
+            "action": "close_window",
+            "chrome_window_id": chromeWindowId,
+            "window_closed": windowClosed,
+            "reason": reason,
+            "closed_tab_ids": closedIds,
+            "kept_user_tab_count": unownedCount
+        ]
     }
 
     public func domSnapshot(
@@ -914,19 +1625,24 @@ public final class ChromeBridge {
         let execResult = try executeAtomicJS(js, windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId, expectedUrlContains: expectedUrlContains)
         guard let data = execResult.payload.data(using: .utf8),
               var parsed = JSONCodec.parseObject(data) else {
-            return [
+            var fallback: [String: Any] = [
                 "ok": true,
                 "action": "dom_snapshot",
                 "title": execResult.title,
                 "url": execResult.url,
                 "raw": execResult.payload
             ]
+            if let tid = execResult.tabId { fallback["tab_id"] = tid }
+            if let wid = execResult.chromeWindowId { fallback["chrome_window_id"] = wid }
+            return fallback
         }
         if (parsed["error"] as? String) == "BLOCKED_SCHEME" {
             throw CUError(.deniedApp, "Blocked restricted URL scheme inside Chrome DOM snapshot.")
         }
         parsed["ok"] = true
         parsed["action"] = "dom_snapshot"
+        if let tid = execResult.tabId { parsed["tab_id"] = tid }
+        if let wid = execResult.chromeWindowId { parsed["chrome_window_id"] = wid }
         return parsed
     }
 
@@ -1033,19 +1749,24 @@ public final class ChromeBridge {
         let execResult = try executeAtomicJS(js, windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId, expectedUrlContains: expectedUrlContains)
         guard let data = execResult.payload.data(using: .utf8),
               var parsed = JSONCodec.parseObject(data) else {
-            return [
+            var fallback: [String: Any] = [
                 "ok": true,
                 "action": "extract_page",
                 "title": execResult.title,
                 "url": execResult.url,
                 "raw": execResult.payload
             ]
+            if let tid = execResult.tabId { fallback["tab_id"] = tid }
+            if let wid = execResult.chromeWindowId { fallback["chrome_window_id"] = wid }
+            return fallback
         }
         if (parsed["error"] as? String) == "BLOCKED_SCHEME" {
             throw CUError(.deniedApp, "Blocked restricted URL scheme inside extract_page.")
         }
         parsed["ok"] = true
         parsed["action"] = "extract_page"
+        if let tid = execResult.tabId { parsed["tab_id"] = tid }
+        if let wid = execResult.chromeWindowId { parsed["chrome_window_id"] = wid }
         return parsed
     }
 
@@ -1107,6 +1828,8 @@ public final class ChromeBridge {
         parsed["action"] = "eval"
         parsed["url"] = execResult.url
         parsed["title"] = execResult.title
+        if let tid = execResult.tabId { parsed["tab_id"] = tid }
+        if let wid = execResult.chromeWindowId { parsed["chrome_window_id"] = wid }
         return parsed
     }
 
@@ -1206,7 +1929,7 @@ public final class ChromeBridge {
                 end ignoring
                 set jsOut to execute t javascript jsCode
                 if jsOut is missing value then set jsOut to ""
-                return "OK" & us & ttl & us & u & us & jsOut
+                return "OK" & us & ttl & us & u & us & ((id of targetWin) as text) & us & ((id of t) as text) & us & jsOut
             end tell
         end run
         """
@@ -1219,7 +1942,7 @@ public final class ChromeBridge {
         tabId: Int? = nil,
         expectedUrlContains: String? = nil,
         timeoutSec: Double = 15.0
-    ) throws -> (title: String, url: String, payload: String) {
+    ) throws -> (title: String, url: String, payload: String, chromeWindowId: Int?, tabId: Int?) {
         let tmpURL = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("agy-cu-upload-\(UUID().uuidString).js")
         guard let jsData = js.data(using: .utf8),
@@ -1242,16 +1965,21 @@ public final class ChromeBridge {
         if res.exitCode != 0 {
             throw mapAppleScriptError(res.stderr)
         }
-        let parts = res.stdout.trimmingCharacters(in: CharacterSet(charactersIn: "\r\n"))
-            .split(separator: Character(UnicodeScalar(31)), maxSplits: 3, omittingEmptySubsequences: false)
+        let rawOut = res.stdout.trimmingCharacters(in: CharacterSet(charactersIn: "\r\n"))
+        let usChar = Character(UnicodeScalar(31))
+        let isOK = rawOut.hasPrefix("OK\(usChar)")
+        let parts = rawOut
+            .split(separator: usChar, maxSplits: isOK ? 5 : 3, omittingEmptySubsequences: false)
             .map(String.init)
-        guard parts.count >= 4 else {
+        guard parts.count >= (isOK ? 6 : 4) else {
             throw CUError(.actionFailed, "Unexpected response format from Chrome Apple Event.")
         }
         let status = parts[0]
         let title = parts[1]
         let url = parts[2]
-        let payload = parts[3]
+        let chromeWinId = isOK ? ChromeBridge.parseAppleScriptInt(parts[3]) : nil
+        let resolvedTabId = isOK ? ChromeBridge.parseAppleScriptInt(parts[4]) : nil
+        let payload = isOK ? parts[5] : parts[3]
 
         if status == "EXPECTED_URL_MISMATCH" {
             throw CUError(.outOfScope, "Resolved Chrome tab URL '\(url)' did not match expected_url_contains '\(payload)'.")
@@ -1263,7 +1991,7 @@ public final class ChromeBridge {
             throw CUError(.needsHuman, "Target Chrome tab '\(title)' looks sensitive (\(payload)); paused for human review.")
         }
         try enforceTabSafety(title: title, url: url)
-        return (title, url, payload)
+        return (title, url, payload, chromeWinId, resolvedTabId)
     }
 
     /// Populate a local `<input type="file">` (or drag-and-drop dropzone via `dropSelector`) inside a Chrome tab
@@ -1503,6 +2231,8 @@ public final class ChromeBridge {
         parsed["action"] = "upload_file"
         parsed["url"] = execResult.url
         parsed["title"] = execResult.title
+        if let tid = execResult.tabId { parsed["tab_id"] = tid }
+        if let wid = execResult.chromeWindowId { parsed["chrome_window_id"] = wid }
         return parsed
     }
 
@@ -1557,8 +2287,12 @@ public final class ChromeBridge {
             AXUIElementSetMessagingTimeout(win, 0.25)
             var sheetsObj: AnyObject?
             if AXUIElementCopyAttributeValue(win, "AXSheets" as CFString, &sheetsObj) == .success,
-               let sheets = sheetsObj as? [AXUIElement], let firstSheet = sheets.first {
-                return titleOf(firstSheet) ?? "open"
+               let sheets = sheetsObj as? [AXUIElement] {
+                if let firstSheet = sheets.first {
+                    return titleOf(firstSheet) ?? "open"
+                }
+                // Chrome explicitly returned zero open sheets; skip expensive child/grandchild walk.
+                continue
             }
             var childrenObj: AnyObject?
             guard AXUIElementCopyAttributeValue(win, kAXChildrenAttribute as CFString, &childrenObj) == .success,
@@ -1642,7 +2376,7 @@ public final class ChromeBridge {
                 end ignoring
                 set jsOut to execute t javascript jsCode
                 if jsOut is missing value then set jsOut to ""
-                return "OK" & us & ttl & us & u & us & jsOut
+                return "OK" & us & ttl & us & u & us & ((id of targetWin) as text) & us & ((id of t) as text) & us & jsOut
             end tell
         end run
         """
@@ -1656,7 +2390,7 @@ public final class ChromeBridge {
         tabIndex: Int? = nil,
         tabId: Int? = nil,
         expectedUrlContains: String? = nil
-    ) throws -> (title: String, url: String, payload: String) {
+    ) throws -> (title: String, url: String, payload: String, chromeWindowId: Int?, tabId: Int?) {
         let wIdx = max(0, windowIndex ?? 0)
         let tIdx = max(0, tabIndex ?? 0)
         let tId = max(0, tabId ?? 0)
@@ -1669,16 +2403,21 @@ public final class ChromeBridge {
         if res.exitCode != 0 {
             throw mapAppleScriptError(res.stderr)
         }
-        let parts = res.stdout.trimmingCharacters(in: CharacterSet(charactersIn: "\r\n"))
-            .split(separator: Character(UnicodeScalar(31)), maxSplits: 3, omittingEmptySubsequences: false)
+        let rawOut = res.stdout.trimmingCharacters(in: CharacterSet(charactersIn: "\r\n"))
+        let usChar = Character(UnicodeScalar(31))
+        let isOK = rawOut.hasPrefix("OK\(usChar)")
+        let parts = rawOut
+            .split(separator: usChar, maxSplits: isOK ? 5 : 3, omittingEmptySubsequences: false)
             .map(String.init)
-        guard parts.count >= 4 else {
+        guard parts.count >= (isOK ? 6 : 4) else {
             throw CUError(.actionFailed, "Unexpected response format from Chrome Apple Event.")
         }
         let status = parts[0]
         let title = parts[1]
         let url = parts[2]
-        let payload = parts[3]
+        let chromeWinId = isOK ? ChromeBridge.parseAppleScriptInt(parts[3]) : nil
+        let resolvedTabId = isOK ? ChromeBridge.parseAppleScriptInt(parts[4]) : nil
+        let payload = isOK ? parts[5] : parts[3]
 
         if status == "EXPECTED_URL_MISMATCH" {
             throw CUError(.outOfScope, "Resolved Chrome tab URL '\(url)' did not match expected_url_contains '\(payload)'.")
@@ -1690,7 +2429,7 @@ public final class ChromeBridge {
             throw CUError(.needsHuman, "Target Chrome tab '\(title)' looks sensitive (\(payload)); paused for human review.")
         }
         try enforceTabSafety(title: title, url: url)
-        return (title, url, payload)
+        return (title, url, payload, chromeWinId, resolvedTabId)
     }
 
     private func mapAppleScriptError(_ stderr: String) -> CUError {

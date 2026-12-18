@@ -465,9 +465,12 @@ public final class SecurityPolicy: @unchecked Sendable {
     public static func destructiveActionReason(label: String?, keyCombo: String?) -> String? {
         if let combo = keyCombo?.lowercased().replacingOccurrences(of: " ", with: ""), !combo.isEmpty {
             let parts = Set(combo.split(separator: "+").map(String.init))
-            if (parts.contains("cmd") || parts.contains("command")) &&
-                (parts.contains("delete") || parts.contains("backspace") || parts.contains("forwarddelete")) {
+            let hasCmd = parts.contains("cmd") || parts.contains("command")
+            if hasCmd && (parts.contains("delete") || parts.contains("backspace") || parts.contains("forwarddelete")) {
                 return "Key combo '\(keyCombo ?? combo)' can permanently delete selected items."
+            }
+            if hasCmd && parts.contains("q") {
+                return "Key combo '\(keyCombo ?? combo)' quits the application and risks discarding unsaved work; use cu_apps(action:'close') instead."
             }
         }
 
@@ -478,6 +481,7 @@ public final class SecurityPolicy: @unchecked Sendable {
         let destructivePhrases = [
             "empty trash", "delete permanently", "delete account", "delete file",
             "delete folder", "delete project", "delete all", "remove permanently",
+            "don't save", "dont save",
             "erase", "wipe", "format disk", "factory reset",
             "pay now", "place order", "confirm payment", "complete purchase",
             "purchase", "checkout", "wire transfer", "send money",

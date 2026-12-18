@@ -113,6 +113,7 @@ public final class CUSession {
     private let runner: ActionRunner
     private let chromeBridge = ChromeBridge()
     private let foregroundLock: ForegroundLock
+    public let ownedResources = OwnedResources()
 
     private var scopedWindowId: CGWindowID?
     private var scopedPid: pid_t?
@@ -120,16 +121,18 @@ public final class CUSession {
     private var scopedAppName: String?
     private var scopedAXWindow: AXUIElement?
     private var scopedBackground: Bool = false
+    private var scopedWebOnly: Bool = false
 
     private let stateLock = NSLock()
+    private let cleanupLock = NSLock()
+    private var cleanupCompleted = false
     private var epoch: Int = 0
     private var lastSnapshot: AXSnapshot?
     private var imageTransforms: [String: ImageTransform] = [:]
     private var sessionCapturePaths: [String] = []
     private var watchdogTripped: Bool = false
     private var sessionReleasedByHardKill: Bool = false
-    private var enhancedUIPids: Set<pid_t> = []
-    private var manualAccessibilityAlreadyEnabledPids: Set<pid_t> = []
+    private var originalAXFlagsByPid: [pid_t: (enhanced: Bool, manual: Bool)] = [:]
 
     public init(
         policy: SecurityPolicy = SecurityPolicy(),
@@ -164,15 +167,38 @@ public final class CUSession {
     }
 
     deinit {
-        shutdownCleanup()
+        shutdownCleanup(closeEphemeralTabs: false)
     }
 
-    /// Deterministically releases locks, restores AXEnhancedUserInterface, deletes captures, and stops background threads.
-    public func shutdownCleanup() {
+    /// Deterministically and idempotently releases locks, restores AXEnhancedUserInterface/AXManualAccessibility,
+    /// deletes captures, stops background threads, and optionally sweeps unpinned ephemeral Chrome tabs on clean EOF.
+    public func shutdownCleanup(closeEphemeralTabs: Bool = false) {
+        cleanupLock.lock()
+        if cleanupCompleted {
+            cleanupLock.unlock()
+            return
+        }
+        cleanupCompleted = true
+        cleanupLock.unlock()
+
+        let hardKilled = sessionReleasedByHardKill || input.watchdog.isHardKilled
+        let ephemeralTabs = (closeEphemeralTabs && !hardKilled)
+            ? ownedResources.ephemeralUnpinnedChromeTabs()
+            : []
+
         StoragePaths.deleteFiles(sessionCapturePaths)
-        clearScope()
+        clearScope(markHardKilled: hardKilled)
         eventObserver.stop()
         input.watchdog.stopTap()
+
+        if !ephemeralTabs.isEmpty {
+            let pairs = ephemeralTabs.map { ($0.tabId, ChromeBridge.normalizedHost(for: $0.lastAgentURL)) }
+            if let results = try? chromeBridge.closeOwnedTabsBatch(pairs, timeoutSec: 1.0) {
+                for r in results where r.status == "CLOSED" || r.status == "ALREADY_CLOSED" {
+                    ownedResources.removeChromeTab(tabId: r.tabId)
+                }
+            }
+        }
     }
 
     // MARK: - Tool Dispatch
@@ -221,15 +247,19 @@ public final class CUSession {
             case "cu_file_pick":
                 return try handleFilePick(args)
             case "cu_release":
-                return handleRelease(args)
+                return try await handleRelease(args)
             default:
                 throw CUError(.invalidParams, "Unknown tool '\(name)'.")
             }
         } catch let err as CUError {
             if err.code == .userTookOver {
                 watchdogTripped = true
+                ownedResources.pinAll(reason: "USER_TOOK_OVER")
             } else if err.code == .sessionReleased {
+                ownedResources.pinAll(reason: "SESSION_RELEASED")
                 clearScope(markHardKilled: true)
+            } else if err.code == .needsHuman || err.code == .confirmRequired {
+                ownedResources.pinAll(reason: err.code.rawValue)
             }
             audit.record(
                 tool: name,
@@ -278,7 +308,9 @@ public final class CUSession {
             "event_tap_active": input.watchdog.tapActive,
             "ax_observer_active": eventObserver.isRunning,
             "cached_images": imageTransforms.count,
-            "cached_plans": planCache.count()
+            "cached_plans": planCache.count(),
+            "owned_chrome_tabs": ownedResources.chromeTabCount(),
+            "owned_apps": ownedResources.appCount()
         ]
         if let wid = scopedWindowId { sessionInfo["window_id"] = Int(wid) }
         if let bid = scopedBundleId { sessionInfo["bundle_id"] = bid }
@@ -325,8 +357,12 @@ public final class CUSession {
         }
 
         if action == "open" {
+            try checkKillLatch(for: "cu_apps(open)")
+            input.watchdog.armKillOnly()
             let bundleId = (args["bundle_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let appName = (args["app_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let background = (args["background"] as? Bool) ?? false
+            let ephemeral = (args["ephemeral"] as? Bool) ?? false
 
             var appURL: URL?
             if let bid = bundleId, !bid.isEmpty {
@@ -367,29 +403,59 @@ public final class CUSession {
                 throw err
             }
 
-            try foregroundLock.acquire()
+            if !background {
+                try foregroundLock.acquire()
+            }
             defer {
-                if scopedWindowId == nil {
+                if !background && scopedWindowId == nil {
                     foregroundLock.release()
                 }
             }
+
+            let preRunningApps: [NSRunningApplication] = {
+                if !resolvedBundleId.isEmpty {
+                    return NSRunningApplication.runningApplications(withBundleIdentifier: resolvedBundleId).filter { !$0.isTerminated }
+                }
+                return NSWorkspace.shared.runningApplications.filter {
+                    !$0.isTerminated && ($0.localizedName?.lowercased() == resolvedName.lowercased())
+                }
+            }()
+            let wasAlreadyRunning = !preRunningApps.isEmpty
+            var preExistingWinIds = Set<CGWindowID>()
+            for running in preRunningApps {
+                preExistingWinIds.formUnion(ax.allWindowIds(forPid: running.processIdentifier))
+            }
+
             let cfg = NSWorkspace.OpenConfiguration()
-            cfg.activates = true
+            cfg.activates = !background
+            cfg.addsToRecentItems = !background
             let launched = try await NSWorkspace.shared.openApplication(at: resolvedURL, configuration: cfg)
 
             var matchedWindows: [WindowDescriptor] = []
-            let deadline = Date().addingTimeInterval(4.0)
+            let maxPollSec: TimeInterval = (launched.activationPolicy == .regular) ? 4.0 : 0.6
+            let deadline = Date().addingTimeInterval(maxPollSec)
             while Date() < deadline {
-                let wins = ax.listWindows(policy: policy).filter {
-                    $0.pid == launched.processIdentifier ||
-                    (!resolvedBundleId.isEmpty && $0.bundleId.lowercased() == resolvedBundleId.lowercased())
-                }
+                let wins = ax.listWindows(policy: policy, filterPid: launched.processIdentifier)
                 if !wins.isEmpty {
                     matchedWindows = wins
                     break
                 }
                 try? await Task.sleep(nanoseconds: 50_000_000)
             }
+
+            var postLaunchIds = ax.allWindowIds(forPid: launched.processIdentifier)
+            postLaunchIds.formUnion(matchedWindows.map(\.windowId))
+            let newlyCreatedIds = postLaunchIds.subtracting(preExistingWinIds)
+            ownedResources.recordAppLaunch(
+                pid: launched.processIdentifier,
+                bundleId: resolvedBundleId,
+                appName: resolvedName,
+                launchDate: launched.launchDate,
+                wasAlreadyRunning: wasAlreadyRunning,
+                preExistingWindowIds: preExistingWinIds,
+                ownedWindowIds: newlyCreatedIds,
+                ephemeral: ephemeral
+            )
 
             audit.record(tool: "cu_apps", windowId: matchedWindows.first?.windowId, bundleId: resolvedBundleId, ok: true, method: "open", targetSummary: resolvedName)
             return ToolResponse(payload: [
@@ -398,11 +464,37 @@ public final class CUSession {
                 "bundle_id": resolvedBundleId,
                 "app_name": resolvedName,
                 "pid": Int(launched.processIdentifier),
+                "background": background,
+                "ephemeral": ephemeral,
+                "was_already_running": wasAlreadyRunning,
+                "owned_window_ids": newlyCreatedIds.map { Int($0) }.sorted(),
                 "windows": matchedWindows.map { $0.toDict() }
             ])
         }
 
-        throw CUError(.invalidParams, "Unsupported cu_apps action '\(action)'. Expected 'list' or 'open'.")
+        if action == "close" {
+            try checkKillLatch(for: "cu_apps(close)")
+            let bundleId = (args["bundle_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let pidParam = try parseStrictInt(args["pid"]).map { pid_t($0) }
+            let winParam = try parseStrictInt(args["window_id"]).map { CGWindowID($0) }
+            let scopeMode = ((args["scope"] as? String) ?? "auto").lowercased()
+            guard ["auto", "window", "app"].contains(scopeMode) else {
+                throw CUError(.invalidParams, "cu_apps(action:'close') scope must be 'auto', 'window', or 'app'.")
+            }
+            let allowUnowned = (args["allow_unowned"] as? Bool) ?? false
+
+            let res = try await closeAppSafely(
+                bundleId: bundleId,
+                pid: pidParam,
+                windowId: winParam,
+                scopeMode: scopeMode,
+                allowUnowned: allowUnowned
+            )
+            audit.record(tool: "cu_apps", windowId: winParam, bundleId: bundleId, ok: true, method: "close", targetSummary: scopeMode)
+            return ToolResponse(payload: res)
+        }
+
+        throw CUError(.invalidParams, "Unsupported cu_apps action '\(action)'. Expected 'list', 'open', or 'close'.")
     }
 
     private func handleScope(_ args: [String: Any]) throws -> ToolResponse {
@@ -424,6 +516,10 @@ public final class CUSession {
             foregroundLock.release()
         }
 
+        if let prevPid = scopedPid, prevPid != desc.pid {
+            restoreEnhancedUI(excludingPid: desc.pid)
+        }
+
         let newEpoch = bumpEpoch()
         scopedWindowId = desc.windowId
         scopedPid = desc.pid
@@ -431,8 +527,10 @@ public final class CUSession {
         scopedAppName = desc.appName
         scopedAXWindow = resolved.axWindow
         scopedBackground = background
+        scopedWebOnly = false
         watchdogTripped = false
         sessionReleasedByHardKill = false
+        ownedResources.addOwnedWindow(pid: desc.pid, windowId: desc.windowId)
         input.watchdog.arm(
             coexist: background,
             scopedWindowId: desc.windowId,
@@ -464,7 +562,8 @@ public final class CUSession {
             axWindow: resolved.axWindow,
             epoch: newEpoch,
             maxNodes: 200,
-            enableEnhancedUI: isBrowser
+            enableEnhancedUI: isBrowser,
+            isBrowser: isBrowser
         )
         if let sensitive = SecurityPolicy.sensitiveWindowReason(title: snap.windowTitle, url: snap.urlHint) {
             clearScope()
@@ -495,7 +594,8 @@ public final class CUSession {
         if let widNum = (args["window_id"] as? NSNumber)?.uint32Value {
             let wid = CGWindowID(widNum)
             if scopedWindowId != wid {
-                _ = try handleScope(["window_id": widNum, "focus": false, "background": true])
+                let keepBg = scopedWindowId != nil ? scopedBackground : true
+                _ = try handleScope(["window_id": widNum, "focus": false, "background": keepBg])
             }
         }
         let scope = try requireActiveScope()
@@ -512,11 +612,13 @@ public final class CUSession {
         let inlineImage = (args["inline_image"] as? Bool) ?? true
         let enableEnhancedUI = (args["enable_enhanced_ui"] as? Bool) ?? false
         let webOnly = (args["web_only"] as? Bool) ?? false
+        let isBrowser = AXEngine.isBrowserOrElectron(scope.descriptor.bundleId)
+        scopedWebOnly = webOnly
 
-        if (enableEnhancedUI || webOnly) && AXEngine.isBrowserOrElectron(scope.descriptor.bundleId) {
+        if enableEnhancedUI || (webOnly && isBrowser) {
             trackAndEnableEnhancedUI(pid: scope.descriptor.pid)
         }
-        if webOnly && AXEngine.isBrowserOrElectron(scope.descriptor.bundleId) {
+        if webOnly && isBrowser {
             _ = ax.hydrateWebArea(pid: scope.descriptor.pid, axWindow: scope.axWindow, timeoutMs: 350)
         }
 
@@ -530,7 +632,8 @@ public final class CUSession {
             maxNodes: maxNodes,
             verbose: verbose,
             enableEnhancedUI: enableEnhancedUI,
-            webOnly: webOnly
+            webOnly: webOnly,
+            isBrowser: isBrowser
         )
         if let sensitive = SecurityPolicy.sensitiveWindowReason(title: snap.windowTitle, url: snap.urlHint) {
             throw CUError(.needsHuman, sensitive, details: ["window_id": Int(scope.descriptor.windowId)])
@@ -645,13 +748,19 @@ public final class CUSession {
             imageTransforms: imageTransforms,
             epochProvider: { [weak self] in self?.currentEpoch() ?? initialEpoch },
             epochBumper: { [weak self] in self?.bumpEpoch() ?? (initialEpoch + 1) },
-            background: scopedBackground
+            background: scopedBackground,
+            webOnly: scopedWebOnly
         )
         lastSnapshot = res.finalSnapshot
         if res.hardKilled || input.watchdog.isHardKilled {
+            ownedResources.pinAll(reason: "SESSION_RELEASED")
             clearScope(markHardKilled: true)
         } else if (res.payload["error_code"] as? String) == CUErrorCode.userTookOver.rawValue {
             watchdogTripped = true
+            ownedResources.pinAll(reason: "USER_TOOK_OVER")
+        } else if (res.payload["error_code"] as? String) == CUErrorCode.needsHuman.rawValue ||
+                  (res.payload["error_code"] as? String) == CUErrorCode.confirmRequired.rawValue {
+            ownedResources.pinAll(reason: (res.payload["error_code"] as? String) ?? "NEEDS_HUMAN")
         } else if (res.payload["error_code"] as? String) == CUErrorCode.focusEscapedToDeniedApp.rawValue {
             clearScope()
         }
@@ -689,15 +798,15 @@ public final class CUSession {
             }
             resolvedTarget = "\(ref) (\(node.bestLabel.isEmpty ? node.role : node.bestLabel))"
 
-            let canTryAXPress = preferAX && button == .left && count == 1 && modFlags.isEmpty && node.actions.contains("AXPress")
-            if canTryAXPress && ax.performPress(axEl) {
-                method = "ax_press"
+            if preferAX && button == .left && count == 1 && modFlags.isEmpty,
+               let axMethod = ax.performPrimaryAXAction(axEl, availableActions: node.actions) {
+                method = axMethod
                 input.watchdog.markSyntheticEvent()
             } else {
                 try requireForegroundAccess(for: "cu_click CGEvent fallback")
                 let pt = node.frame.center
                 try validatePointInWindow(pt, windowFrame: scope.descriptor.frame)
-                input.focusAppAndWindow(pid: scope.descriptor.pid, axWindow: scope.axWindow)
+                try input.ensureFocusedForHID(pid: scope.descriptor.pid, axWindow: scope.axWindow)
                 try input.click(at: pt, button: button, count: count, modifiers: modFlags, restoreCursor: true)
                 method = "cgevent_at_ref"
             }
@@ -706,7 +815,7 @@ public final class CUSession {
             let pt = try resolvePixelTarget(args: args, prefix: "", scope: scope)
             try validatePointInWindow(pt, windowFrame: scope.descriptor.frame)
             resolvedTarget = "point(\(Int(pt.x.rounded())),\(Int(pt.y.rounded())))"
-            input.focusAppAndWindow(pid: scope.descriptor.pid, axWindow: scope.axWindow)
+            try input.ensureFocusedForHID(pid: scope.descriptor.pid, axWindow: scope.axWindow)
             try input.click(at: pt, button: button, count: count, modifiers: modFlags, restoreCursor: true)
             method = "cgevent_pixel"
         }
@@ -770,24 +879,41 @@ public final class CUSession {
         let resolvedTarget = targetNode.map { "\($0.ref) (\($0.bestLabel.isEmpty ? $0.role : $0.bestLabel))" } ?? "focused_window"
         var method = mode
 
+        var bgFocused = false
         if isBg {
             if let el = targetAX {
-                _ = ax.performFocus(el)
+                bgFocused = ax.performFocus(el) || ax.isElementFocused(el)
             }
         } else if let node = targetNode, let el = targetAX {
             let focused = ax.performFocus(el)
             if !focused && node.frame.width >= 4 && node.frame.height >= 4 {
-                input.focusAppAndWindow(pid: scope.descriptor.pid, axWindow: scope.axWindow)
+                try input.ensureFocusedForHID(pid: scope.descriptor.pid, axWindow: scope.axWindow)
                 try input.click(at: node.frame.center, button: .left, count: 1, modifiers: [], restoreCursor: true)
             } else {
-                input.focusAppAndWindow(pid: scope.descriptor.pid, axWindow: scope.axWindow)
+                try input.ensureFocusedForHID(pid: scope.descriptor.pid, axWindow: scope.axWindow)
             }
         } else {
-            input.focusAppAndWindow(pid: scope.descriptor.pid, axWindow: scope.axWindow)
+            try input.ensureFocusedForHID(pid: scope.descriptor.pid, axWindow: scope.axWindow)
         }
 
-        if clearFirst {
+        // In auto mode, try verified AXSetValue atomically first even when clear_first is true.
+        var usedAutoSetValue = false
+        if mode == "auto", let el = targetAX {
+            var settable = DarwinBoolean(false)
+            if AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable) == .success, settable.boolValue {
+                if ax.performSetValue(el, text: text),
+                   let currentVal = ax.readValue(el), currentVal == text {
+                    usedAutoSetValue = true
+                    method = "ax_set_value"
+                }
+            }
+        }
+
+        if !usedAutoSetValue && clearFirst {
             if isBg {
+                guard bgFocused else {
+                    throw CUError(.actionFailed, "Background clear_first refused: target element did not accept AX focus.")
+                }
                 try input.sendKeyComboBackground(pid: scope.descriptor.pid, combo: "cmd+a")
                 usleep(12_000)
                 try input.sendKeyComboBackground(pid: scope.descriptor.pid, combo: "delete")
@@ -800,40 +926,28 @@ public final class CUSession {
             }
         }
 
-        switch mode {
-        case "set_value":
-            guard let el = targetAX else {
-                throw CUError(.invalidParams, "mode='set_value' requires a valid 'ref' (or focused AX element).")
-            }
-            guard ax.performSetValue(el, text: text) else {
-                throw CUError(.actionFailed, "AXSetValue failed on \(resolvedTarget).")
-            }
-            method = "ax_set_value"
-        case "keys":
-            if isBg {
-                try input.typeUnicodeTextBackground(pid: scope.descriptor.pid, text)
-                method = "post_to_pid_keys"
-            } else {
-                try input.typeUnicodeText(text)
-                method = "cgevent_keys"
-            }
-        case "paste":
-            try input.pasteTextPreservingClipboard(text)
-            method = "paste_clipboard_restored"
-        case "auto":
-            var usedSetValue = false
-            if let el = targetAX, !clearFirst {
-                var settable = DarwinBoolean(false)
-                if AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable) == .success, settable.boolValue {
-                    if ax.performSetValue(el, text: text) {
-                        if let currentVal = ax.readValue(el), currentVal == text {
-                            usedSetValue = true
-                            method = "ax_set_value"
-                        }
-                    }
+        if !usedAutoSetValue {
+            switch mode {
+            case "set_value":
+                guard let el = targetAX else {
+                    throw CUError(.invalidParams, "mode='set_value' requires a valid 'ref' (or focused AX element).")
                 }
-            }
-            if !usedSetValue {
+                guard ax.performSetValue(el, text: text) else {
+                    throw CUError(.actionFailed, "AXSetValue failed on \(resolvedTarget).")
+                }
+                method = "ax_set_value"
+            case "keys":
+                if isBg {
+                    try input.typeUnicodeTextBackground(pid: scope.descriptor.pid, text)
+                    method = "post_to_pid_keys"
+                } else {
+                    try input.typeUnicodeText(text)
+                    method = "cgevent_keys"
+                }
+            case "paste":
+                try input.pasteTextPreservingClipboard(text)
+                method = "paste_clipboard_restored"
+            case "auto":
                 if isBg {
                     try input.typeUnicodeTextBackground(pid: scope.descriptor.pid, text)
                     method = "post_to_pid_keys"
@@ -847,9 +961,9 @@ public final class CUSession {
                         method = "cgevent_keys"
                     }
                 }
+            default:
+                throw CUError(.invalidParams, "Invalid type mode '\(mode)'. Expected auto, set_value, keys, or paste.")
             }
-        default:
-            throw CUError(.invalidParams, "Invalid type mode '\(mode)'. Expected auto, set_value, keys, or paste.")
         }
 
         let obsWait = waitViaObserver(since: obsSeq, timeoutMs: 15)
@@ -893,7 +1007,7 @@ public final class CUSession {
             method = "post_to_pid_key"
         } else {
             try foregroundLock.acquire()
-            input.focusAppAndWindow(pid: scope.descriptor.pid, axWindow: scope.axWindow)
+            try input.ensureFocusedForHID(pid: scope.descriptor.pid, axWindow: scope.axWindow)
             try input.pressKeyCombo(combo, repeatCount: repeatCount)
             method = "cgevent_key"
         }
@@ -949,7 +1063,7 @@ public final class CUSession {
             method = "post_to_pid_scroll"
         } else {
             try foregroundLock.acquire()
-            input.focusAppAndWindow(pid: scope.descriptor.pid, axWindow: scope.axWindow)
+            try input.ensureFocusedForHID(pid: scope.descriptor.pid, axWindow: scope.axWindow)
             try input.scroll(at: point, dx: dx, dy: dy, restoreCursor: true)
             method = "cgevent_scroll"
         }
@@ -998,7 +1112,7 @@ public final class CUSession {
         try validatePointInWindow(toPt, windowFrame: scope.descriptor.frame)
 
         try requireForegroundAccess(for: "cu_drag")
-        input.focusAppAndWindow(pid: scope.descriptor.pid, axWindow: scope.axWindow)
+        try input.ensureFocusedForHID(pid: scope.descriptor.pid, axWindow: scope.axWindow)
         try input.drag(from: fromPt, to: toPt, durationMs: durationMs, restoreCursor: true)
 
         let obsWait = waitViaObserver(since: obsSeq, timeoutMs: 15)
@@ -1037,6 +1151,7 @@ public final class CUSession {
         var lastIdleDiffSnap: AXSnapshot?
         var idleSince: Date?
 
+        let isBrowser = AXEngine.isBrowserOrElectron(scope.descriptor.bundleId)
         while true {
             try input.watchdog.checkForUserTakeover()
             let seqBefore = eventObserver.currentSequence()
@@ -1046,7 +1161,9 @@ public final class CUSession {
                 pid: scope.descriptor.pid,
                 axWindow: scope.axWindow,
                 epoch: newEpoch,
-                maxNodes: 200
+                maxNodes: 200,
+                webOnly: scopedWebOnly,
+                isBrowser: isBrowser
             )
             lastSnapshot = snap
 
@@ -1138,23 +1255,336 @@ public final class CUSession {
         }
     }
 
-    private func handleRelease(_ args: [String: Any]) -> ToolResponse {
+    private func handleRelease(_ args: [String: Any]) async throws -> ToolResponse {
         let wid = scopedWindowId
         let bid = scopedBundleId
         let reason = (args["reason"] as? String) ?? "session_complete"
+        let closeChrome = (args["close_chrome"] as? Bool) ?? true
+        let closeAppsParam = args["close_apps"] as? Bool
+
+        let wasHardKilled = sessionReleasedByHardKill || input.watchdog.isHardKilled
         let deletedCount = sessionCapturePaths.count
         StoragePaths.deleteFiles(sessionCapturePaths)
-        clearScope()
+
+        var closedTabIds: [Int] = []
+        var skippedTabs: [[String: Any]] = []
+        var closedApps: [[String: Any]] = []
+        var closedWindowIds: [Int] = []
+        var skippedApps: [[String: Any]] = []
+
+        if wasHardKilled {
+            for t in ownedResources.allOwnedChromeTabs() {
+                skippedTabs.append(["tab_id": t.tabId, "url": t.lastAgentURL, "reason": "session_hard_killed"])
+            }
+            for a in ownedResources.allOwnedApps() {
+                skippedApps.append(["bundle_id": a.bundleId, "pid": Int(a.pid), "reason": "session_hard_killed"])
+            }
+        } else {
+            if closeChrome {
+                let allTabs = ownedResources.allOwnedChromeTabs()
+                let toClose = allTabs.filter { $0.ephemeral && $0.pinnedReason == nil }
+                for t in allTabs where !t.ephemeral || t.pinnedReason != nil {
+                    skippedTabs.append([
+                        "tab_id": t.tabId,
+                        "url": t.lastAgentURL,
+                        "reason": t.pinnedReason ?? "keep_open"
+                    ])
+                }
+                if !toClose.isEmpty {
+                    let pairs = toClose.map { ($0.tabId, ChromeBridge.normalizedHost(for: $0.lastAgentURL)) }
+                    if let results = try? chromeBridge.closeOwnedTabsBatch(pairs, timeoutSec: 2.5) {
+                        for res in results {
+                            switch res.status {
+                            case "CLOSED", "ALREADY_CLOSED":
+                                ownedResources.removeChromeTab(tabId: res.tabId)
+                                closedTabIds.append(res.tabId)
+                            case "SKIPPED_USER_VIEWING":
+                                ownedResources.pinChromeTab(tabId: res.tabId, reason: "user_viewing")
+                                skippedTabs.append(["tab_id": res.tabId, "url": res.url, "reason": "user_viewing"])
+                            case "SKIPPED_USER_NAVIGATED":
+                                ownedResources.pinChromeTab(tabId: res.tabId, reason: "user_navigated")
+                                skippedTabs.append(["tab_id": res.tabId, "url": res.url, "reason": "user_navigated"])
+                            default:
+                                ownedResources.pinChromeTab(tabId: res.tabId, reason: "close_blocked")
+                                skippedTabs.append(["tab_id": res.tabId, "url": res.url, "reason": "close_blocked"])
+                            }
+                        }
+                    } else {
+                        for t in toClose {
+                            skippedTabs.append(["tab_id": t.tabId, "url": t.lastAgentURL, "reason": "chrome_unavailable"])
+                        }
+                    }
+                }
+            } else {
+                for t in ownedResources.allOwnedChromeTabs() {
+                    skippedTabs.append(["tab_id": t.tabId, "url": t.lastAgentURL, "reason": "close_chrome_false"])
+                }
+            }
+
+            if closeAppsParam != false {
+                let ephemeralOnly = (closeAppsParam == nil)
+                let candidates = ownedResources.unpinnedApps(ephemeralOnly: ephemeralOnly)
+                for rec in candidates {
+                    do {
+                        let res = try await closeAppSafely(
+                            bundleId: rec.bundleId,
+                            pid: rec.pid,
+                            windowId: nil,
+                            scopeMode: "auto",
+                            allowUnowned: false
+                        )
+                        if (res["closed_app"] as? Bool) == true {
+                            closedApps.append(["bundle_id": rec.bundleId, "pid": Int(rec.pid)])
+                        }
+                        if let wids = res["closed_window_ids"] as? [Int] {
+                            closedWindowIds.append(contentsOf: wids)
+                        }
+                        if (res["closed_app"] as? Bool) != true && ((res["closed_window_ids"] as? [Int])?.isEmpty ?? true) {
+                            skippedApps.append([
+                                "bundle_id": rec.bundleId,
+                                "pid": Int(rec.pid),
+                                "reason": (res["reason"] as? String) ?? "kept_open"
+                            ])
+                        }
+                    } catch let err as CUError {
+                        skippedApps.append([
+                            "bundle_id": rec.bundleId,
+                            "pid": Int(rec.pid),
+                            "reason": err.code.rawValue.lowercased(),
+                            "message": err.message
+                        ])
+                    }
+                }
+            }
+        }
+
+        clearScope(markHardKilled: false)
         audit.record(tool: "cu_release", windowId: wid, bundleId: bid, ok: true, method: "release", targetSummary: reason)
         return ToolResponse(payload: [
             "ok": true,
             "released": true,
             "reason": reason,
-            "deleted_captures": deletedCount
+            "deleted_captures": deletedCount,
+            "closed_tab_ids": closedTabIds,
+            "skipped_tabs": skippedTabs,
+            "closed_apps": closedApps,
+            "closed_window_ids": closedWindowIds,
+            "skipped_apps": skippedApps
         ])
     }
 
     // MARK: - Internal Invariants & Helpers
+
+    private func checkKillLatch(for actionName: String) throws {
+        if sessionReleasedByHardKill || input.watchdog.isHardKilled {
+            ownedResources.pinAll(reason: "SESSION_RELEASED")
+            clearScope(markHardKilled: true)
+            throw CUError(
+                .sessionReleased,
+                "Session was released by double-Escape hard kill (\(actionName) blocked). Call cu_release or cu_scope to start a new session."
+            )
+        }
+        try input.watchdog.checkForUserTakeover()
+    }
+
+    private func closeAppSafely(
+        bundleId: String?,
+        pid: pid_t?,
+        windowId: CGWindowID?,
+        scopeMode: String,
+        allowUnowned: Bool
+    ) async throws -> [String: Any] {
+        var record: OwnedAppRecord? = nil
+        if let wid = windowId {
+            record = ownedResources.ownedApp(containingWindowId: wid)
+        }
+        if record == nil, let pid {
+            record = ownedResources.ownedApp(pid: pid)
+        }
+        if record == nil, let bid = bundleId, !bid.isEmpty {
+            record = ownedResources.ownedApp(bundleId: bid)
+        }
+
+        let targetApp: NSRunningApplication? = {
+            if let pid {
+                return NSRunningApplication(processIdentifier: pid)
+            }
+            if let rec = record {
+                return NSRunningApplication(processIdentifier: rec.pid)
+            }
+            if let bid = bundleId, !bid.isEmpty {
+                return NSRunningApplication.runningApplications(withBundleIdentifier: bid).first(where: { !$0.isTerminated })
+            }
+            return nil
+        }()
+
+        let resolvedBundleId = targetApp?.bundleIdentifier ?? record?.bundleId ?? bundleId ?? ""
+        let resolvedName = targetApp?.localizedName ?? record?.appName ?? resolvedBundleId
+        let resolvedPid = targetApp?.processIdentifier ?? record?.pid ?? pid ?? 0
+        let exePath = resolvedPid > 0 ? SecurityPolicy.executablePath(for: resolvedPid) : nil
+
+        if !resolvedBundleId.isEmpty || exePath != nil {
+            if case .failure(let err) = policy.authorizeApp(
+                pid: resolvedPid,
+                bundleId: resolvedBundleId,
+                appName: resolvedName,
+                executablePath: exePath,
+                checkAncestry: resolvedPid > 0
+            ) {
+                throw err
+            }
+        }
+
+        if record == nil && !allowUnowned {
+            throw CUError(
+                .outOfScope,
+                "App/window '\(resolvedBundleId.isEmpty ? "pid=\(resolvedPid)" : resolvedBundleId)' was not opened by this session. Pass allow_unowned: true to close it explicitly."
+            )
+        }
+
+        guard let app = targetApp, !app.isTerminated else {
+            if let rec = record {
+                ownedResources.removeApp(pid: rec.pid)
+            }
+            return [
+                "ok": true,
+                "action": "close",
+                "bundle_id": resolvedBundleId,
+                "closed_app": false,
+                "closed_window_ids": [] as [Int],
+                "reason": "already_terminated"
+            ]
+        }
+
+        if let rec = record, let recDate = rec.launchDate, let curDate = app.launchDate, abs(recDate.timeIntervalSince(curDate)) > 1.0 {
+            ownedResources.removeApp(pid: rec.pid)
+            throw CUError(.outOfScope, "Tracked PID \(app.processIdentifier) was recycled by another process; refusing to terminate.")
+        }
+
+        let allLiveWinIds = ax.allWindowIds(forPid: app.processIdentifier)
+        let axWins = ax.axWindowsById(forPid: app.processIdentifier)
+        let ownedIds = record?.ownedWindowIds ?? []
+        let targetWinIds: [CGWindowID] = {
+            if let wid = windowId { return [wid] }
+            if let rec = record { return Array(rec.ownedWindowIds).filter { allLiveWinIds.contains($0) }.sorted() }
+            return Array(allLiveWinIds).sorted()
+        }()
+        let unownedWinIds = allLiveWinIds.subtracting(ownedIds)
+
+        // Unsaved work / open sheet guard across all target windows
+        for wid in targetWinIds {
+            if let winEl = axWins[wid] {
+                if ax.isWindowDocumentEdited(winEl) || ax.findOpenSheet(in: winEl) != nil {
+                    ownedResources.pinAll(reason: "unsaved_changes")
+                    throw CUError(
+                        .confirmRequired,
+                        "Window \(wid) of '\(resolvedName)' has unsaved changes or an open sheet; refusing to close.",
+                        details: ["window_id": Int(wid), "bundle_id": resolvedBundleId]
+                    )
+                }
+            }
+        }
+
+        let shouldCloseWindowOnly: Bool = {
+            if scopeMode == "window" || windowId != nil { return true }
+            if scopeMode == "app" { return false }
+            if let rec = record {
+                return rec.wasAlreadyRunning || !unownedWinIds.isEmpty
+            }
+            return false
+        }()
+
+        if shouldCloseWindowOnly {
+            var closedWids: [Int] = []
+            for wid in targetWinIds {
+                guard let winEl = axWins[wid] else { continue }
+                if ax.closeWindowGracefully(winEl) {
+                    // Poll briefly (up to 300ms) for a newly popped Save confirmation sheet
+                    let sheetDeadline = Date().addingTimeInterval(0.30)
+                    var poppedSheet = false
+                    while Date() < sheetDeadline {
+                        if ax.findOpenSheet(in: winEl) != nil {
+                            poppedSheet = true
+                            break
+                        }
+                        if !ax.allWindowIds(forPid: app.processIdentifier).contains(wid) {
+                            break
+                        }
+                        try? await Task.sleep(nanoseconds: 50_000_000)
+                    }
+                    if poppedSheet {
+                        ownedResources.pinAll(reason: "unsaved_changes")
+                        throw CUError(.needsHuman, "Closing window \(wid) of '\(resolvedName)' opened a Save/confirmation sheet; paused for human.")
+                    }
+                    closedWids.append(Int(wid))
+                    ownedResources.removeOwnedWindow(pid: app.processIdentifier, windowId: wid)
+                    if scopedWindowId == wid {
+                        clearScope(markHardKilled: false)
+                    }
+                }
+            }
+            return [
+                "ok": true,
+                "action": "close",
+                "bundle_id": resolvedBundleId,
+                "pid": Int(app.processIdentifier),
+                "closed_app": false,
+                "closed_window_ids": closedWids,
+                "reason": !unownedWinIds.isEmpty ? "kept_app_user_windows" : (record?.wasAlreadyRunning == true ? "kept_preexisting_app" : "window_closed")
+            ]
+        }
+
+        // App-level graceful termination: check ALL live windows for dirty state first!
+        for (wid, winEl) in axWins {
+            if ax.isWindowDocumentEdited(winEl) || ax.findOpenSheet(in: winEl) != nil {
+                ownedResources.pinAll(reason: "unsaved_changes")
+                throw CUError(
+                    .confirmRequired,
+                    "Window \(wid) of '\(resolvedName)' has unsaved changes or an open sheet; refusing to quit.",
+                    details: ["window_id": Int(wid), "bundle_id": resolvedBundleId]
+                )
+            }
+        }
+        if record != nil && !unownedWinIds.isEmpty && scopeMode == "auto" {
+            return [
+                "ok": true,
+                "action": "close",
+                "bundle_id": resolvedBundleId,
+                "pid": Int(app.processIdentifier),
+                "closed_app": false,
+                "closed_window_ids": [] as [Int],
+                "reason": "user_opened_window"
+            ]
+        }
+
+        _ = app.terminate()
+        let termDeadline = Date().addingTimeInterval(1.0)
+        while Date() < termDeadline {
+            if app.isTerminated {
+                ownedResources.removeApp(pid: app.processIdentifier)
+                if scopedPid == app.processIdentifier {
+                    clearScope(markHardKilled: false)
+                }
+                return [
+                    "ok": true,
+                    "action": "close",
+                    "bundle_id": resolvedBundleId,
+                    "pid": Int(app.processIdentifier),
+                    "closed_app": true,
+                    "closed_window_ids": targetWinIds.map { Int($0) },
+                    "reason": "terminated"
+                ]
+            }
+            for (_, winEl) in ax.axWindowsById(forPid: app.processIdentifier) {
+                if ax.findOpenSheet(in: winEl) != nil {
+                    ownedResources.pinAll(reason: "unsaved_changes")
+                    throw CUError(.needsHuman, "Quitting '\(resolvedName)' opened a Save/confirmation sheet; paused for human.")
+                }
+            }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        throw CUError(.needsHuman, "'\(resolvedName)' did not terminate within 1.0s (it may have unsaved state or a confirmation dialog).")
+    }
 
     private func currentEpoch() -> Int {
         stateLock.lock()
@@ -1173,14 +1603,26 @@ public final class CUSession {
 
     private func trackAndEnableEnhancedUI(pid: pid_t) {
         let appEl = AXUIElementCreateApplication(pid)
-        if !ax.boolAttribute(pid, attr: "AXEnhancedUserInterface") {
-            enhancedUIPids.insert(pid)
-        }
-        if ax.boolAttribute(pid, attr: "AXManualAccessibility") {
-            manualAccessibilityAlreadyEnabledPids.insert(pid)
+        if originalAXFlagsByPid[pid] == nil {
+            let enh = ax.boolAttribute(pid, attr: "AXEnhancedUserInterface")
+            let man = ax.boolAttribute(pid, attr: "AXManualAccessibility")
+            originalAXFlagsByPid[pid] = (enhanced: enh, manual: man)
         }
         AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
         AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+    }
+
+    private func restoreEnhancedUI(excludingPid: pid_t? = nil) {
+        for (pid, orig) in originalAXFlagsByPid where pid != excludingPid {
+            let appEl = AXUIElementCreateApplication(pid)
+            AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, orig.enhanced ? kCFBooleanTrue : kCFBooleanFalse)
+            AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, orig.manual ? kCFBooleanTrue : kCFBooleanFalse)
+        }
+        if let excludingPid {
+            originalAXFlagsByPid = originalAXFlagsByPid.filter { $0.key == excludingPid }
+        } else {
+            originalAXFlagsByPid.removeAll()
+        }
     }
 
     private func requireForegroundAccess(for actionName: String) throws {
@@ -1202,27 +1644,21 @@ public final class CUSession {
         scopedAppName = nil
         scopedAXWindow = nil
         scopedBackground = false
+        scopedWebOnly = false
         lastSnapshot = nil
         imageTransforms.removeAll()
         sessionCapturePaths.removeAll()
         watchdogTripped = false
         sessionReleasedByHardKill = markHardKilled
-        for pid in enhancedUIPids {
-            let appEl = AXUIElementCreateApplication(pid)
-            AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanFalse)
-            if !manualAccessibilityAlreadyEnabledPids.contains(pid) {
-                AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanFalse)
-            }
-        }
-        enhancedUIPids.removeAll()
-        manualAccessibilityAlreadyEnabledPids.removeAll()
-        input.watchdog.reset()
+        restoreEnhancedUI()
+        input.watchdog.reset(preserveHardKill: markHardKilled)
     }
 
     private func requireActiveScope() throws -> (descriptor: WindowDescriptor, axWindow: AXUIElement) {
         if sessionReleasedByHardKill || input.watchdog.isHardKilled {
+            ownedResources.pinAll(reason: "SESSION_RELEASED")
             clearScope(markHardKilled: true)
-            throw CUError(.sessionReleased, "Session was released by double-Escape hard kill. Call cu_scope to start a new session.")
+            throw CUError(.sessionReleased, "Session was released by double-Escape hard kill. Call cu_release or cu_scope to start a new session.")
         }
         if watchdogTripped {
             throw CUError(.userTookOver, "Session paused after human takeover. Call cu_scope to resume.")
@@ -1230,12 +1666,17 @@ public final class CUSession {
         guard let wid = scopedWindowId, let pid = scopedPid, let axWin = scopedAXWindow else {
             throw CUError(.outOfScope, "No window is currently scoped. Call cu_apps(action:'list') then cu_scope first.")
         }
-        let desc = try ax.refreshWindowDescriptor(windowId: wid, pid: pid, axWindow: axWin, policy: policy)
-        input.watchdog.updateScopedFrame(desc.frame)
-        if let sensitive = SecurityPolicy.sensitiveWindowReason(title: desc.title, url: lastSnapshot?.urlHint) {
-            throw CUError(.needsHuman, sensitive, details: ["window_id": Int(desc.windowId)])
+        do {
+            let desc = try ax.refreshWindowDescriptor(windowId: wid, pid: pid, axWindow: axWin, policy: policy)
+            input.watchdog.updateScopedFrame(desc.frame)
+            if let sensitive = SecurityPolicy.sensitiveWindowReason(title: desc.title, url: lastSnapshot?.urlHint) {
+                throw CUError(.needsHuman, sensitive, details: ["window_id": Int(desc.windowId)])
+            }
+            return (desc, axWin)
+        } catch let err as CUError where err.code == .outOfScope {
+            clearScope()
+            throw err
         }
-        return (desc, axWin)
     }
 
     private func ensureSnapshot(for scope: (descriptor: WindowDescriptor, axWindow: AXUIElement)) -> AXSnapshot {
@@ -1243,12 +1684,15 @@ public final class CUSession {
             return snap
         }
         let newEpoch = bumpEpoch()
+        let isBrowser = AXEngine.isBrowserOrElectron(scope.descriptor.bundleId)
         let snap = ax.captureSnapshot(
             windowId: scope.descriptor.windowId,
             pid: scope.descriptor.pid,
             axWindow: scope.axWindow,
             epoch: newEpoch,
-            maxNodes: 200
+            maxNodes: 200,
+            webOnly: scopedWebOnly,
+            isBrowser: isBrowser
         )
         lastSnapshot = snap
         return snap
@@ -1257,6 +1701,9 @@ public final class CUSession {
     private func resolveRef(_ ref: String, in snap: AXSnapshot) throws -> (node: AXNodeInfo, el: AXUIElement) {
         guard let el = snap.elementsByRef[ref], let node = snap.nodes.first(where: { $0.ref == ref }) else {
             throw CUError(.staleRef, "Unknown or stale ref '\(ref)' at epoch \(snap.epoch). Run cu_observe(mode:'ax') to refresh refs.")
+        }
+        guard ax.isElementAlive(el) else {
+            throw CUError(.staleRef, "Target element '\(ref)' from epoch \(snap.epoch) is no longer live. Run cu_observe(mode:'ax') to refresh refs.")
         }
         return (node, el)
     }
@@ -1329,16 +1776,14 @@ public final class CUSession {
     }
 
     private func handleChrome(_ args: [String: Any]) throws -> ToolResponse {
-        try input.watchdog.checkForUserTakeover()
-
-        if let activeBundle = scopedBundleId, activeBundle.lowercased() != "com.google.chrome" {
-            throw CUError(.outOfScope, "Session is scoped to '\(activeBundle)'. Release or scope Chrome before calling cu_chrome.")
-        }
+        try checkKillLatch(for: "cu_chrome")
+        input.watchdog.armKillOnly()
 
         let action = ((args["action"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let wIdx = try parseStrictInt(args["window_index"])
         let tIdx = try parseStrictInt(args["tab_index"])
-        let tabId = try parseStrictInt(args["tab_id"])
+        let explicitTabId = try parseStrictInt(args["tab_id"])
+        let chromeWinIdParam = try parseStrictInt(args["chrome_window_id"])
         let expectedUrlContains = args["expected_url_contains"] as? String
         if let wIdx, wIdx < 1 {
             throw CUError(.invalidParams, "cu_chrome window_index must be >= 1 (got \(wIdx)).")
@@ -1346,12 +1791,36 @@ public final class CUSession {
         if let tIdx, tIdx < 1 {
             throw CUError(.invalidParams, "cu_chrome tab_index must be >= 1 (got \(tIdx)).")
         }
-        if let tabId, tabId < 1 {
-            throw CUError(.invalidParams, "cu_chrome tab_id must be >= 1 (got \(tabId)).")
+        if let explicitTabId, explicitTabId < 1 {
+            throw CUError(.invalidParams, "cu_chrome tab_id must be >= 1 (got \(explicitTabId)).")
+        }
+        if let chromeWinIdParam, chromeWinIdParam < 1 {
+            throw CUError(.invalidParams, "cu_chrome chrome_window_id must be >= 1 (got \(chromeWinIdParam)).")
         }
 
-        let bg = (args["background"] as? Bool) ?? (action == "new_tab" ? true : false)
-        let isForegroundChrome = (action == "focus_tab" || action == "new_tab") && !bg
+        // Allow Chrome actions carrying tab_id (or tabs/close_tab/close_window) even while scoped to another app so agents don't call cu_release mid-job.
+        let carriesExplicitTarget = explicitTabId != nil || chromeWinIdParam != nil || action == "tabs" || action == "close_tab" || action == "close_window"
+        if !carriesExplicitTarget, let activeBundle = scopedBundleId, activeBundle.lowercased() != "com.google.chrome" {
+            throw CUError(.outOfScope, "Session is scoped to '\(activeBundle)'. Pass tab_id explicitly or release scope before targeting default Chrome tabs.")
+        }
+
+        // Default to most recent owned tab for mutating/inspecting actions if no tab_id/window_index/tab_index was passed, avoiding user active-tab hijacks.
+        let tabTargetedActions: Set<String> = ["navigate", "dom_snapshot", "extract_page", "eval", "upload_file"]
+        let tabId: Int? = {
+            if let explicitTabId { return explicitTabId }
+            if wIdx == nil && tIdx == nil && tabTargetedActions.contains(action) {
+                return ownedResources.mostRecentOwnedTabId()
+            }
+            return nil
+        }()
+
+        let bg: Bool = {
+            if let b = args["background"] as? Bool { return b }
+            if action == "new_tab" || action == "new_window" { return true }
+            if action == "focus_tab" { return scopedBackground }
+            return false
+        }()
+        let isForegroundChrome = (action == "focus_tab" || action == "new_tab" || action == "new_window") && !bg
         let hadForegroundScope = (scopedWindowId != nil && !scopedBackground)
         if isForegroundChrome {
             try requireForegroundAccess(for: "cu_chrome(\(action), background: false)")
@@ -1379,7 +1848,7 @@ public final class CUSession {
             if action != "tabs", let sheetTitle = modalSheetTitle {
                 throw CUError(
                     .modalSheetOpen,
-                    "Google Chrome has an open macOS modal sheet ('\(sheetTitle)') which blocks Apple Events. Call cu_file_pick(path) or dismiss the sheet via cu_observe(web_only: false) first.",
+                    "Google Chrome has an open macOS modal sheet ('\(sheetTitle)') which blocks Apple Events. Wait or ask the human if this dialog belongs to them, or call cu_file_pick(path) / cu_observe(web_only: false) first.",
                     details: ["sheet_title": sheetTitle]
                 )
             }
@@ -1401,6 +1870,11 @@ public final class CUSession {
             }
         }
 
+        let keepOpenParam = args["keep_open"] as? Bool
+        let ephemeral = (args["ephemeral"] as? Bool) ?? (keepOpenParam.map { !$0 } ?? true)
+        let allowUnowned = (args["allow_unowned"] as? Bool) ?? false
+        let forceClose = (args["force"] as? Bool) ?? false
+
         var out: [String: Any]
         switch action {
         case "tabs":
@@ -1417,7 +1891,37 @@ public final class CUSession {
             }
             let waitReady = (args["wait_ready"] as? Bool) ?? false
             let timeoutMs = try parseStrictInt(args["timeout_ms"]) ?? 8000
-            out = try chromeBridge.newTab(url: url, windowIndex: wIdx, background: bg, waitReady: waitReady, timeoutMs: timeoutMs)
+            let prefWin = (wIdx == nil && bg) ? ownedResources.preferredOwnedChromeWindowId() : nil
+            out = try chromeBridge.newTab(url: url, windowIndex: wIdx, background: bg, waitReady: waitReady, timeoutMs: timeoutMs, preferredWindowId: prefWin)
+            if let tid = out["tab_id"] as? Int {
+                ownedResources.recordChromeTab(
+                    tabId: tid,
+                    chromeWindowId: out["chrome_window_id"] as? Int,
+                    createdWindow: (out["created_window"] as? Bool) ?? false,
+                    initialURL: (out["url"] as? String) ?? url,
+                    ephemeral: ephemeral
+                )
+            }
+            out["owned"] = true
+            out["ephemeral"] = ephemeral
+        case "new_window":
+            guard let url = args["url"] as? String else {
+                throw CUError(.invalidParams, "cu_chrome(action:'new_window') requires url.")
+            }
+            let waitReady = (args["wait_ready"] as? Bool) ?? false
+            let timeoutMs = try parseStrictInt(args["timeout_ms"]) ?? 8000
+            out = try chromeBridge.newWindow(url: url, background: bg, waitReady: waitReady, timeoutMs: timeoutMs)
+            if let tid = out["tab_id"] as? Int {
+                ownedResources.recordChromeTab(
+                    tabId: tid,
+                    chromeWindowId: out["chrome_window_id"] as? Int,
+                    createdWindow: true,
+                    initialURL: (out["url"] as? String) ?? url,
+                    ephemeral: ephemeral
+                )
+            }
+            out["owned"] = true
+            out["ephemeral"] = ephemeral
         case "navigate":
             guard let url = args["url"] as? String else {
                 throw CUError(.invalidParams, "cu_chrome(action:'navigate') requires url.")
@@ -1425,16 +1929,28 @@ public final class CUSession {
             let waitReady = (args["wait_ready"] as? Bool) ?? false
             let timeoutMs = try parseStrictInt(args["timeout_ms"]) ?? 8000
             out = try chromeBridge.navigate(url: url, windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains, waitReady: waitReady, timeoutMs: timeoutMs)
+            if let tid = out["tab_id"] as? Int, let finalURL = out["url"] as? String {
+                ownedResources.updateChromeTabURL(tabId: tid, url: finalURL)
+            }
         case "dom_snapshot":
             let maxEls = try parseStrictInt(args["max_elements"]) ?? 120
             out = try chromeBridge.domSnapshot(maxElements: maxEls, windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains)
+            if let tid = out["tab_id"] as? Int, let finalURL = out["url"] as? String {
+                ownedResources.updateChromeTabURL(tabId: tid, url: finalURL)
+            }
         case "extract_page":
             out = try chromeBridge.extractPage(windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains)
+            if let tid = out["tab_id"] as? Int, let finalURL = out["url"] as? String {
+                ownedResources.updateChromeTabURL(tabId: tid, url: finalURL)
+            }
         case "eval":
             guard let js = args["js"] as? String else {
                 throw CUError(.invalidParams, "cu_chrome(action:'eval') requires js.")
             }
             out = try chromeBridge.evalJS(js, windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains)
+            if let tid = out["tab_id"] as? Int, let finalURL = out["url"] as? String {
+                ownedResources.updateChromeTabURL(tabId: tid, url: finalURL)
+            }
         case "upload_file":
             guard let path = args["path"] as? String else {
                 throw CUError(.invalidParams, "cu_chrome(action:'upload_file') requires path.")
@@ -1452,8 +1968,60 @@ public final class CUSession {
                 tabId: tabId,
                 expectedUrlContains: expectedUrlContains
             )
+            if let tid = out["tab_id"] as? Int, let finalURL = out["url"] as? String {
+                ownedResources.updateChromeTabURL(tabId: tid, url: finalURL)
+            }
+        case "close_tab":
+            let targetTid: Int
+            if let explicitTabId {
+                targetTid = explicitTabId
+            } else if wIdx != nil || tIdx != nil {
+                targetTid = try chromeBridge.resolveTabId(windowIndex: wIdx, tabIndex: tIdx)
+            } else {
+                throw CUError(.invalidParams, "cu_chrome(action:'close_tab') requires tab_id (or window_index/tab_index).")
+            }
+            let ownedEntry = ownedResources.ownedChromeTab(targetTid)
+            if ownedEntry == nil && !allowUnowned {
+                throw CUError(.outOfScope, "Chrome tab \(targetTid) was not opened by this session. Pass allow_unowned: true to close it explicitly.")
+            }
+            let expectedHost = ownedEntry.map { ChromeBridge.normalizedHost(for: $0.lastAgentURL) }
+            let closeRes = try chromeBridge.closeTab(
+                tabId: targetTid,
+                expectedHost: expectedHost,
+                checkUserViewing: !forceClose,
+                skipHostCheck: forceClose || allowUnowned
+            )
+            let isClosed = (closeRes.status == "CLOSED" || closeRes.status == "ALREADY_CLOSED")
+            if isClosed {
+                ownedResources.removeChromeTab(tabId: targetTid)
+            } else if closeRes.status == "SKIPPED_USER_VIEWING" || closeRes.status == "SKIPPED_USER_NAVIGATED" {
+                ownedResources.pinChromeTab(tabId: targetTid, reason: closeRes.status.lowercased())
+            }
+            out = [
+                "ok": isClosed,
+                "action": "close_tab",
+                "tab_id": targetTid,
+                "closed": isClosed,
+                "reason": closeRes.status.lowercased(),
+                "url": closeRes.url
+            ]
+        case "close_window":
+            guard let targetWinId = chromeWinIdParam else {
+                throw CUError(.invalidParams, "cu_chrome(action:'close_window') requires chrome_window_id.")
+            }
+            let ownedInWin = ownedResources.ownedTabs(inWindowId: targetWinId)
+            if ownedInWin.isEmpty && !allowUnowned {
+                throw CUError(.outOfScope, "Chrome window \(targetWinId) has no session-owned tabs. Pass allow_unowned: true to close it explicitly.")
+            }
+            let ownedSet = Set(ownedInWin.map(\.tabId))
+            out = try chromeBridge.closeWindow(chromeWindowId: targetWinId, ownedTabIds: ownedSet, allowUnowned: allowUnowned, force: forceClose)
+            if let closedIds = out["closed_tab_ids"] as? [Int] {
+                for tid in closedIds {
+                    ownedResources.removeChromeTab(tabId: tid)
+                }
+            }
         default:
-            throw CUError(.invalidParams, "Unsupported cu_chrome action '\(action)'. Expected tabs|focus_tab|new_tab|navigate|dom_snapshot|extract_page|eval|upload_file.")
+            throw CUError(.invalidParams, "Unsupported cu_chrome action '\(action)'. Expected tabs|focus_tab|new_tab|new_window|navigate|dom_snapshot|extract_page|eval|upload_file|close_tab|close_window.")
         }
 
         if isForegroundChrome {
@@ -1700,7 +2268,9 @@ public final class CUSession {
             pid: scope.descriptor.pid,
             axWindow: scope.axWindow,
             epoch: epochAfter,
-            maxNodes: 200
+            maxNodes: 200,
+            webOnly: scopedWebOnly,
+            isBrowser: AXEngine.isBrowserOrElectron(scope.descriptor.bundleId)
         )
         let axDur = axT0.duration(to: clock.now)
         let axMs = Double(axDur.components.seconds) * 1000.0 + Double(axDur.components.attoseconds) / 1e15

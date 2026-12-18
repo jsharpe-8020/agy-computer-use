@@ -11,7 +11,10 @@ Durable facts, one line each, with the evidence that established them.
 
 - `ChromeBridge.evalWrapperJS` wraps caller JS inside `(() => { return ( <js> ); })()`, so uninvoked arrows `() => ...` return a function object that `JSON.stringify` drops; pass expressions or invoked IIFEs `(() => { ... })()` (evidence: `ChromeBridge.swift:910-916`).
 - `ForegroundLock` tests must use `/private/tmp` (macOS `/tmp` is a symlink rejected by `O_NOFOLLOW` parent checks), and unscoped or failing foreground `cu_chrome` / `cu_apps(open)` calls must release `foregroundLock` in `defer` (evidence: `Session.swift:370-375,1350-1358`, `0a9d2fd`).
-- Running `swift run --package-path <repo> -c release agy-cu-tests` from outside the repo fails 1 test because `plugin/plugin.json` resolves against CWD (evidence: `Sources/agy-cu-tests/main.swift:1055`).
+- Running `swift run --package-path <repo> -c release agy-cu-tests` from outside the repo now passes (`165/165`) after switching `plugin/plugin.json` resolution from CWD to `#filePath` (evidence: `Sources/agy-cu-tests/main.swift`, verified from `/tmp`).
+- Chrome `make new window` places the new window at `index 1` (`front window`) even without `activate`; pushing `newWin` to `index = count of windows` when existing windows exist keeps it behind the user's active window and prevents `SKIPPED_USER_VIEWING` false positives when Chrome is frontmost (evidence: live `osascript` & `smoke_v24.py` on Chrome v2.4.0).
+- In HIServices Accessibility headers on macOS SDK (`AXAttributeConstants.h`), window modified state is `kAXEditedAttribute` (`"AXEdited"`), not `kAXDocumentEditedAttribute` (evidence: v2.4.0 release build fix in `AXEngine.swift`).
+- Blocking on `readLine()` in a CLI stdio loop starves `RunLoop.main` and `NSWorkspace` notifications; `EventTapWatchdog` uses `AXEngine.liveFrontmostApp()` (50ms cache) outside locks, and `main.swift` handles `SIGPIPE` + `SIGHUP` + EOF cleanup deterministically (evidence: `EventTapWatchdog.swift`, `main.swift`, v2.4.0).
 
 ## What worked / what did not
 
