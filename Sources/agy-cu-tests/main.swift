@@ -1262,6 +1262,111 @@ private func runV24LifecycleAndHardeningTests() async {
         concurrentSess.shutdownCleanup(closeEphemeralTabs: false)
     }
     check(true, "CUSession.shutdownCleanup is thread-safe and idempotent under concurrent calls")
+
+    // 7. Debrief adversarial review regression checks (Findings #1-#5)
+    let appleScripts: [(String, String)] = [
+        ("focusTab(bg:false)", ChromeBridge.focusTabScript(background: false)),
+        ("focusTab(bg:true)", ChromeBridge.focusTabScript(background: true)),
+        ("newTab(bg:false)", ChromeBridge.newTabScript(background: false)),
+        ("newTab(bg:true)", ChromeBridge.newTabScript(background: true)),
+        ("newWindow(bg:false)", ChromeBridge.newWindowScript(background: false)),
+        ("newWindow(bg:true)", ChromeBridge.newWindowScript(background: true)),
+        ("atomicJS", ChromeBridge.atomicJSScript()),
+        ("atomicJSFile", ChromeBridge.atomicJSFileScript()),
+        ("closeTab", ChromeBridge.closeTabScript()),
+        ("closeTabsBatch", ChromeBridge.closeTabsBatchScript())
+    ]
+    var allCompiled = true
+    var failedScriptName = ""
+    for (name, src) in appleScripts {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/osacompile")
+        p.arguments = ["-o", "/dev/null", "-"]
+        let inPipe = Pipe()
+        let errPipe = Pipe()
+        p.standardInput = inPipe
+        p.standardError = errPipe
+        do {
+            try p.run()
+            if let data = src.data(using: .utf8) {
+                inPipe.fileHandleForWriting.write(data)
+            }
+            inPipe.fileHandleForWriting.closeFile()
+            p.waitUntilExit()
+            if p.terminationStatus != 0 {
+                allCompiled = false
+                failedScriptName = name
+                break
+            }
+        } catch {
+            allCompiled = false
+            failedScriptName = name
+            break
+        }
+    }
+    check(allCompiled, "All ChromeBridge AppleScripts compile cleanly via osacompile (failed: \(failedScriptName))")
+
+    check(SecurityPolicy.destructiveActionReason(label: "Don\u{2019}t Save", keyCombo: nil) != nil, "destructiveActionReason blocks AppKit curly-apostrophe Don't Save")
+    check(SecurityPolicy.destructiveActionReason(label: nil, keyCombo: "meta+q") != nil, "destructiveActionReason blocks meta+q")
+    check(SecurityPolicy.destructiveActionReason(label: nil, keyCombo: "super+q") != nil, "destructiveActionReason blocks super+q")
+    check(SecurityPolicy.destructiveActionReason(label: nil, keyCombo: "meta+delete") != nil, "destructiveActionReason blocks meta+delete")
+
+    check(ChromeBridge.parseAppleScriptInt("9223372036854775808") == nil, "parseAppleScriptInt rejects 2^63 overflow without trapping")
+    let ajs = ChromeBridge.atomicJSScript()
+    let afjs = ChromeBridge.atomicJSFileScript()
+    check(
+        ajs.contains("set AppleScript's text item delimiters to us") &&
+        afjs.contains("set AppleScript's text item delimiters to us") &&
+        ajs.contains("return \"OK\" & us & ((id of targetWin) as text) & us & ((id of t) as text) & us & u & us & ttl & us & jsOut"),
+        "atomicJS/atomicJSFile sanitize delimiter bytes in title and emit trusted IDs/URL first"
+    )
+
+    let sharedRec = OwnedAppRecord(
+        pid: 4242,
+        bundleId: "com.apple.TextEdit",
+        appName: "TextEdit",
+        launchDate: nil,
+        wasAlreadyRunning: true,
+        preExistingWindowIds: [100],
+        ownedWindowIds: [200],
+        ephemeral: true
+    )
+    var appBlocked = false
+    do {
+        _ = try CUSession.verifyAppCloseOwnership(record: sharedRec, windowId: nil, scopeMode: "app", allowUnowned: false, liveWindowIds: [100, 200], resolvedLabel: "TextEdit")
+    } catch let err as CUError {
+        appBlocked = (err.code == .outOfScope)
+    } catch {}
+    check(appBlocked, "cu_apps(close, scope:'app') refuses terminating pre-existing app without allow_unowned")
+
+    var preWinBlocked = false
+    do {
+        _ = try CUSession.verifyAppCloseOwnership(record: sharedRec, windowId: 100, scopeMode: "window", allowUnowned: false, liveWindowIds: [100, 200], resolvedLabel: "TextEdit")
+    } catch let err as CUError {
+        preWinBlocked = (err.code == .outOfScope)
+    } catch {}
+    check(preWinBlocked, "cu_apps(close, window_id) refuses pre-existing unowned window without allow_unowned")
+
+    let ownedWinPlan = try? CUSession.verifyAppCloseOwnership(record: sharedRec, windowId: 200, scopeMode: "window", allowUnowned: false, liveWindowIds: [100, 200], resolvedLabel: "TextEdit")
+    check(ownedWinPlan?.targetWinIds == [200] && ownedWinPlan?.shouldCloseWindowOnly == true, "cu_apps(close) permits closing strictly session-owned window")
+
+    let freshRec = OwnedAppRecord(
+        pid: 4343,
+        bundleId: "com.apple.calculator",
+        appName: "Calculator",
+        launchDate: nil,
+        wasAlreadyRunning: false,
+        preExistingWindowIds: [],
+        ownedWindowIds: [300],
+        ephemeral: true
+    )
+    var userAddedWinBlocked = false
+    do {
+        _ = try CUSession.verifyAppCloseOwnership(record: freshRec, windowId: nil, scopeMode: "app", allowUnowned: false, liveWindowIds: [300, 301], resolvedLabel: "Calculator")
+    } catch let err as CUError {
+        userAddedWinBlocked = (err.code == .outOfScope)
+    } catch {}
+    check(userAddedWinBlocked, "cu_apps(close, scope:'app') refuses terminating app with user-opened windows without allow_unowned")
 }
 
 @main

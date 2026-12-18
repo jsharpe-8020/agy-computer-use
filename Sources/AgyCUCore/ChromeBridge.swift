@@ -312,10 +312,11 @@ public final class ChromeBridge {
         if let dec = Decimal(string: trimmed) {
             let ns = NSDecimalNumber(decimal: dec)
             let d = ns.doubleValue
-            if d.isFinite && d >= Double(Int.min) && d <= Double(Int.max) {
+            // Double(Int.max) rounds up to 2^63 (9223372036854775808.0), so Int(exactly:) prevents trap on 2^63.
+            if d.isFinite && d >= -9223372036854775808.0 && d < 9223372036854775808.0 {
                 let rounded = d.rounded()
-                if abs(d - rounded) < 0.001 {
-                    return Int(rounded)
+                if abs(d - rounded) < 0.001, let exact = Int(exactly: rounded) {
+                    return exact
                 }
             }
         }
@@ -530,7 +531,7 @@ public final class ChromeBridge {
                             if (u contains badPat) or (ttl contains badPat) then
                                 return "PRECHECK_SENSITIVE" & us & ttl & us & u & us & badPat
                             end if
-                        end ignoring
+                        end repeat
                     end ignoring
                     set active tab index of targetWin to targetTabIdx
                     set index of targetWin to 1
@@ -1404,6 +1405,7 @@ public final class ChromeBridge {
     public func closeWindow(
         chromeWindowId: Int,
         ownedTabIds: Set<Int>,
+        expectedHostByTabId: [Int: String] = [:],
         allowUnowned: Bool,
         force: Bool = false
     ) throws -> [String: Any] {
@@ -1499,15 +1501,28 @@ public final class ChromeBridge {
             throw CUError(.outOfScope, "Chrome window \(chromeWindowId) contains only unowned user tabs. Pass allow_unowned: true to close it.")
         }
 
-        let batch = try closeOwnedTabsBatch(ownedInWindow.map { ($0, "") }, checkUserViewing: !force, timeoutSec: 3.0)
+        let batchPairs = ownedInWindow.map { ($0, force ? "" : (expectedHostByTabId[$0] ?? "")) }
+        let batch = try closeOwnedTabsBatch(batchPairs, checkUserViewing: !force, timeoutSec: 3.0)
         let closedIds = batch.filter { $0.status == "CLOSED" || $0.status == "ALREADY_CLOSED" }.map(\.tabId)
-        let viewingIds = batch.filter { $0.status == "SKIPPED_USER_VIEWING" }.map(\.tabId)
-        let blockedIds = batch.filter { $0.status == "CLOSE_BLOCKED" }.map(\.tabId)
-        let anyNotClosed = !viewingIds.isEmpty || !blockedIds.isEmpty
+        let viewingTabs = batch.filter { $0.status == "SKIPPED_USER_VIEWING" }
+        let navigatedTabs = batch.filter { $0.status == "SKIPPED_USER_NAVIGATED" }
+        let blockedTabs = batch.filter { $0.status == "CLOSE_BLOCKED" }
+        let anyNotClosed = !viewingTabs.isEmpty || !navigatedTabs.isEmpty || !blockedTabs.isEmpty
+        var skippedDetails: [[String: Any]] = []
+        for t in viewingTabs {
+            skippedDetails.append(["tab_id": t.tabId, "url": t.url, "reason": "user_viewing"])
+        }
+        for t in navigatedTabs {
+            skippedDetails.append(["tab_id": t.tabId, "url": t.url, "reason": "user_navigated"])
+        }
+        for t in blockedTabs {
+            skippedDetails.append(["tab_id": t.tabId, "url": t.url, "reason": "close_blocked"])
+        }
         let windowClosed = (unownedCount == 0 && !anyNotClosed)
         let reason: String = {
-            if !viewingIds.isEmpty { return "user_viewing" }
-            if !blockedIds.isEmpty { return "close_blocked" }
+            if !viewingTabs.isEmpty { return "user_viewing" }
+            if !navigatedTabs.isEmpty { return "user_navigated" }
+            if !blockedTabs.isEmpty { return "close_blocked" }
             if unownedCount > 0 { return "window_kept_user_tabs" }
             return "window_closed"
         }()
@@ -1518,6 +1533,7 @@ public final class ChromeBridge {
             "window_closed": windowClosed,
             "reason": reason,
             "closed_tab_ids": closedIds,
+            "skipped_tabs": skippedDetails,
             "kept_user_tab_count": unownedCount
         ]
     }
@@ -1907,29 +1923,34 @@ public final class ChromeBridge {
                     end if
                 end if
                 set u to URL of t
-                set ttl to title of t
+                set rawTtl to title of t
                 set us to character id 31
+                set AppleScript's text item delimiters to us
+                set ttlParts to text items of rawTtl
+                set AppleScript's text item delimiters to " "
+                set ttl to ttlParts as text
+                set AppleScript's text item delimiters to ""
                 if expNeedle is not "" then
                     ignoring case
                         if u does not contain expNeedle then
-                            return "EXPECTED_URL_MISMATCH" & us & ttl & us & u & us & expNeedle
+                            return "EXPECTED_URL_MISMATCH" & us & u & us & expNeedle & us & ttl
                         end if
                     end ignoring
                 end if
                 ignoring case
                     set isHttp to (u starts with "http://") or (u starts with "https://")
                     if not isHttp then
-                        return "PRECHECK_BLOCKED" & us & ttl & us & u & us & "NON_HTTP_SCHEME"
+                        return "PRECHECK_BLOCKED" & us & u & us & "NON_HTTP_SCHEME" & us & ttl
                     end if
                     repeat with badPat in \(badList)
                         if (u contains badPat) or (ttl contains badPat) then
-                            return "PRECHECK_SENSITIVE" & us & ttl & us & u & us & badPat
+                            return "PRECHECK_SENSITIVE" & us & u & us & badPat & us & ttl
                         end if
                     end repeat
                 end ignoring
                 set jsOut to execute t javascript jsCode
                 if jsOut is missing value then set jsOut to ""
-                return "OK" & us & ttl & us & u & us & ((id of targetWin) as text) & us & ((id of t) as text) & us & jsOut
+                return "OK" & us & ((id of targetWin) as text) & us & ((id of t) as text) & us & u & us & ttl & us & jsOut
             end tell
         end run
         """
@@ -1975,11 +1996,11 @@ public final class ChromeBridge {
             throw CUError(.actionFailed, "Unexpected response format from Chrome Apple Event.")
         }
         let status = parts[0]
-        let title = parts[1]
-        let url = parts[2]
-        let chromeWinId = isOK ? ChromeBridge.parseAppleScriptInt(parts[3]) : nil
-        let resolvedTabId = isOK ? ChromeBridge.parseAppleScriptInt(parts[4]) : nil
-        let payload = isOK ? parts[5] : parts[3]
+        let chromeWinId = isOK ? ChromeBridge.parseAppleScriptInt(parts[1]) : nil
+        let resolvedTabId = isOK ? ChromeBridge.parseAppleScriptInt(parts[2]) : nil
+        let url = isOK ? parts[3] : parts[1]
+        let title = isOK ? parts[4] : parts[3]
+        let payload = isOK ? parts[5] : parts[2]
 
         if status == "EXPECTED_URL_MISMATCH" {
             throw CUError(.outOfScope, "Resolved Chrome tab URL '\(url)' did not match expected_url_contains '\(payload)'.")
@@ -2354,29 +2375,34 @@ public final class ChromeBridge {
                     end if
                 end if
                 set u to URL of t
-                set ttl to title of t
+                set rawTtl to title of t
                 set us to character id 31
+                set AppleScript's text item delimiters to us
+                set ttlParts to text items of rawTtl
+                set AppleScript's text item delimiters to " "
+                set ttl to ttlParts as text
+                set AppleScript's text item delimiters to ""
                 if expNeedle is not "" then
                     ignoring case
                         if u does not contain expNeedle then
-                            return "EXPECTED_URL_MISMATCH" & us & ttl & us & u & us & expNeedle
+                            return "EXPECTED_URL_MISMATCH" & us & u & us & expNeedle & us & ttl
                         end if
                     end ignoring
                 end if
                 ignoring case
                     set isHttp to (u starts with "http://") or (u starts with "https://")
                     if not isHttp then
-                        return "PRECHECK_BLOCKED" & us & ttl & us & u & us & "NON_HTTP_SCHEME"
+                        return "PRECHECK_BLOCKED" & us & u & us & "NON_HTTP_SCHEME" & us & ttl
                     end if
                     repeat with badPat in \(badList)
                         if (u contains badPat) or (ttl contains badPat) then
-                            return "PRECHECK_SENSITIVE" & us & ttl & us & u & us & badPat
+                            return "PRECHECK_SENSITIVE" & us & u & us & badPat & us & ttl
                         end if
                     end repeat
                 end ignoring
                 set jsOut to execute t javascript jsCode
                 if jsOut is missing value then set jsOut to ""
-                return "OK" & us & ttl & us & u & us & ((id of targetWin) as text) & us & ((id of t) as text) & us & jsOut
+                return "OK" & us & ((id of targetWin) as text) & us & ((id of t) as text) & us & u & us & ttl & us & jsOut
             end tell
         end run
         """
@@ -2413,11 +2439,11 @@ public final class ChromeBridge {
             throw CUError(.actionFailed, "Unexpected response format from Chrome Apple Event.")
         }
         let status = parts[0]
-        let title = parts[1]
-        let url = parts[2]
-        let chromeWinId = isOK ? ChromeBridge.parseAppleScriptInt(parts[3]) : nil
-        let resolvedTabId = isOK ? ChromeBridge.parseAppleScriptInt(parts[4]) : nil
-        let payload = isOK ? parts[5] : parts[3]
+        let chromeWinId = isOK ? ChromeBridge.parseAppleScriptInt(parts[1]) : nil
+        let resolvedTabId = isOK ? ChromeBridge.parseAppleScriptInt(parts[2]) : nil
+        let url = isOK ? parts[3] : parts[1]
+        let title = isOK ? parts[4] : parts[3]
+        let payload = isOK ? parts[5] : parts[2]
 
         if status == "EXPECTED_URL_MISMATCH" {
             throw CUError(.outOfScope, "Resolved Chrome tab URL '\(url)' did not match expected_url_contains '\(payload)'.")

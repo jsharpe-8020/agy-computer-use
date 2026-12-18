@@ -181,12 +181,16 @@ public final class CUSession {
         cleanupCompleted = true
         cleanupLock.unlock()
 
+        stateLock.lock()
         let hardKilled = sessionReleasedByHardKill || input.watchdog.isHardKilled
+        let pathsToDelete = sessionCapturePaths
+        stateLock.unlock()
+
         let ephemeralTabs = (closeEphemeralTabs && !hardKilled)
             ? ownedResources.ephemeralUnpinnedChromeTabs()
             : []
 
-        StoragePaths.deleteFiles(sessionCapturePaths)
+        StoragePaths.deleteFiles(pathsToDelete)
         clearScope(markHardKilled: hardKilled)
         eventObserver.stop()
         input.watchdog.stopTap()
@@ -696,8 +700,10 @@ public final class CUSession {
                 grid: grid,
                 secretRects: snap.secretRects
             )
-            imageTransforms[cap.imageId] = cap.transform
-            sessionCapturePaths.append(cap.imagePath)
+            stateLock.withLock {
+                imageTransforms[cap.imageId] = cap.transform
+                sessionCapturePaths.append(cap.imagePath)
+            }
 
             payload["image"] = [
                 "image_id": cap.imageId,
@@ -1256,15 +1262,15 @@ public final class CUSession {
     }
 
     private func handleRelease(_ args: [String: Any]) async throws -> ToolResponse {
-        let wid = scopedWindowId
-        let bid = scopedBundleId
         let reason = (args["reason"] as? String) ?? "session_complete"
         let closeChrome = (args["close_chrome"] as? Bool) ?? true
         let closeAppsParam = args["close_apps"] as? Bool
 
-        let wasHardKilled = sessionReleasedByHardKill || input.watchdog.isHardKilled
-        let deletedCount = sessionCapturePaths.count
-        StoragePaths.deleteFiles(sessionCapturePaths)
+        let (wid, bid, wasHardKilled, pathsToDelete) = stateLock.withLock {
+            (scopedWindowId, scopedBundleId, sessionReleasedByHardKill || input.watchdog.isHardKilled, sessionCapturePaths)
+        }
+        let deletedCount = pathsToDelete.count
+        StoragePaths.deleteFiles(pathsToDelete)
 
         var closedTabIds: [Int] = []
         var skippedTabs: [[String: Any]] = []
@@ -1387,6 +1393,58 @@ public final class CUSession {
         try input.watchdog.checkForUserTakeover()
     }
 
+    /// Deterministic ownership check for `cu_apps(close)` before closing windows or terminating an app.
+    public static func verifyAppCloseOwnership(
+        record: OwnedAppRecord?,
+        windowId: CGWindowID?,
+        scopeMode: String,
+        allowUnowned: Bool,
+        liveWindowIds: Set<CGWindowID>,
+        resolvedLabel: String
+    ) throws -> (targetWinIds: [CGWindowID], unownedWinIds: Set<CGWindowID>, shouldCloseWindowOnly: Bool) {
+        let ownedIds = record?.ownedWindowIds ?? []
+        let unownedWinIds = liveWindowIds.subtracting(ownedIds)
+
+        if !allowUnowned {
+            guard let rec = record else {
+                throw CUError(
+                    .outOfScope,
+                    "App/window '\(resolvedLabel)' was not opened by this session. Pass allow_unowned: true to close it explicitly."
+                )
+            }
+            if let wid = windowId {
+                guard rec.ownedWindowIds.contains(wid) && !rec.preExistingWindowIds.contains(wid) else {
+                    throw CUError(
+                        .outOfScope,
+                        "Window \(wid) of '\(resolvedLabel)' was not opened by this session. Pass allow_unowned: true to close it explicitly."
+                    )
+                }
+            } else if scopeMode == "app" && (rec.wasAlreadyRunning || !unownedWinIds.isEmpty) {
+                throw CUError(
+                    .outOfScope,
+                    "App '\(resolvedLabel)' was already running before this session or has user-opened windows. Use scope:'window' or pass allow_unowned: true to quit the whole app."
+                )
+            }
+        }
+
+        let targetWinIds: [CGWindowID] = {
+            if let wid = windowId { return [wid] }
+            if let rec = record { return Array(rec.ownedWindowIds).filter { liveWindowIds.contains($0) }.sorted() }
+            return Array(liveWindowIds).sorted()
+        }()
+
+        let shouldCloseWindowOnly: Bool = {
+            if scopeMode == "window" || windowId != nil { return true }
+            if scopeMode == "app" { return false }
+            if let rec = record {
+                return rec.wasAlreadyRunning || !unownedWinIds.isEmpty
+            }
+            return false
+        }()
+
+        return (targetWinIds, unownedWinIds, shouldCloseWindowOnly)
+    }
+
     private func closeAppSafely(
         bundleId: String?,
         pid: pid_t?,
@@ -1405,8 +1463,13 @@ public final class CUSession {
             record = ownedResources.ownedApp(bundleId: bid)
         }
 
+        var resolvedLookupPid = pid
+        if resolvedLookupPid == nil, record == nil, let wid = windowId, allowUnowned {
+            resolvedLookupPid = ax.listWindows(policy: policy, filterPid: nil).first(where: { $0.windowId == wid })?.pid
+        }
+
         let targetApp: NSRunningApplication? = {
-            if let pid {
+            if let pid = resolvedLookupPid {
                 return NSRunningApplication(processIdentifier: pid)
             }
             if let rec = record {
@@ -1420,7 +1483,8 @@ public final class CUSession {
 
         let resolvedBundleId = targetApp?.bundleIdentifier ?? record?.bundleId ?? bundleId ?? ""
         let resolvedName = targetApp?.localizedName ?? record?.appName ?? resolvedBundleId
-        let resolvedPid = targetApp?.processIdentifier ?? record?.pid ?? pid ?? 0
+        let resolvedPid = targetApp?.processIdentifier ?? record?.pid ?? resolvedLookupPid ?? 0
+        let resolvedLabel = resolvedBundleId.isEmpty ? "pid=\(resolvedPid)" : resolvedBundleId
         let exePath = resolvedPid > 0 ? SecurityPolicy.executablePath(for: resolvedPid) : nil
 
         if !resolvedBundleId.isEmpty || exePath != nil {
@@ -1435,12 +1499,15 @@ public final class CUSession {
             }
         }
 
-        if record == nil && !allowUnowned {
-            throw CUError(
-                .outOfScope,
-                "App/window '\(resolvedBundleId.isEmpty ? "pid=\(resolvedPid)" : resolvedBundleId)' was not opened by this session. Pass allow_unowned: true to close it explicitly."
-            )
-        }
+        let preCheck = try Self.verifyAppCloseOwnership(
+            record: record,
+            windowId: windowId,
+            scopeMode: scopeMode,
+            allowUnowned: allowUnowned,
+            liveWindowIds: record?.ownedWindowIds ?? [],
+            resolvedLabel: resolvedLabel
+        )
+        _ = preCheck
 
         guard let app = targetApp, !app.isTerminated else {
             if let rec = record {
@@ -1463,13 +1530,17 @@ public final class CUSession {
 
         let allLiveWinIds = ax.allWindowIds(forPid: app.processIdentifier)
         let axWins = ax.axWindowsById(forPid: app.processIdentifier)
-        let ownedIds = record?.ownedWindowIds ?? []
-        let targetWinIds: [CGWindowID] = {
-            if let wid = windowId { return [wid] }
-            if let rec = record { return Array(rec.ownedWindowIds).filter { allLiveWinIds.contains($0) }.sorted() }
-            return Array(allLiveWinIds).sorted()
-        }()
-        let unownedWinIds = allLiveWinIds.subtracting(ownedIds)
+        let plan = try Self.verifyAppCloseOwnership(
+            record: record,
+            windowId: windowId,
+            scopeMode: scopeMode,
+            allowUnowned: allowUnowned,
+            liveWindowIds: allLiveWinIds,
+            resolvedLabel: resolvedLabel
+        )
+        let targetWinIds = plan.targetWinIds
+        let unownedWinIds = plan.unownedWinIds
+        let shouldCloseWindowOnly = plan.shouldCloseWindowOnly
 
         // Unsaved work / open sheet guard across all target windows
         for wid in targetWinIds {
@@ -1484,15 +1555,6 @@ public final class CUSession {
                 }
             }
         }
-
-        let shouldCloseWindowOnly: Bool = {
-            if scopeMode == "window" || windowId != nil { return true }
-            if scopeMode == "app" { return false }
-            if let rec = record {
-                return rec.wasAlreadyRunning || !unownedWinIds.isEmpty
-            }
-            return false
-        }()
 
         if shouldCloseWindowOnly {
             var closedWids: [Int] = []
@@ -1603,25 +1665,36 @@ public final class CUSession {
 
     private func trackAndEnableEnhancedUI(pid: pid_t) {
         let appEl = AXUIElementCreateApplication(pid)
-        if originalAXFlagsByPid[pid] == nil {
+        stateLock.lock()
+        let needsRead = (originalAXFlagsByPid[pid] == nil)
+        stateLock.unlock()
+        if needsRead {
             let enh = ax.boolAttribute(pid, attr: "AXEnhancedUserInterface")
             let man = ax.boolAttribute(pid, attr: "AXManualAccessibility")
-            originalAXFlagsByPid[pid] = (enhanced: enh, manual: man)
+            stateLock.lock()
+            if originalAXFlagsByPid[pid] == nil {
+                originalAXFlagsByPid[pid] = (enhanced: enh, manual: man)
+            }
+            stateLock.unlock()
         }
         AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
         AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
     }
 
     private func restoreEnhancedUI(excludingPid: pid_t? = nil) {
-        for (pid, orig) in originalAXFlagsByPid where pid != excludingPid {
-            let appEl = AXUIElementCreateApplication(pid)
-            AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, orig.enhanced ? kCFBooleanTrue : kCFBooleanFalse)
-            AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, orig.manual ? kCFBooleanTrue : kCFBooleanFalse)
-        }
+        stateLock.lock()
+        let toRestore = originalAXFlagsByPid.filter { $0.key != excludingPid }
         if let excludingPid {
             originalAXFlagsByPid = originalAXFlagsByPid.filter { $0.key == excludingPid }
         } else {
             originalAXFlagsByPid.removeAll()
+        }
+        stateLock.unlock()
+
+        for (pid, orig) in toRestore {
+            let appEl = AXUIElementCreateApplication(pid)
+            AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, orig.enhanced ? kCFBooleanTrue : kCFBooleanFalse)
+            AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, orig.manual ? kCFBooleanTrue : kCFBooleanFalse)
         }
     }
 
@@ -1638,6 +1711,7 @@ public final class CUSession {
     private func clearScope(markHardKilled: Bool = false) {
         foregroundLock.release()
         eventObserver.stop()
+        stateLock.lock()
         scopedWindowId = nil
         scopedPid = nil
         scopedBundleId = nil
@@ -1650,6 +1724,7 @@ public final class CUSession {
         sessionCapturePaths.removeAll()
         watchdogTripped = false
         sessionReleasedByHardKill = markHardKilled
+        stateLock.unlock()
         restoreEnhancedUI()
         input.watchdog.reset(preserveHardKill: markHardKilled)
     }
@@ -2014,10 +2089,27 @@ public final class CUSession {
                 throw CUError(.outOfScope, "Chrome window \(targetWinId) has no session-owned tabs. Pass allow_unowned: true to close it explicitly.")
             }
             let ownedSet = Set(ownedInWin.map(\.tabId))
-            out = try chromeBridge.closeWindow(chromeWindowId: targetWinId, ownedTabIds: ownedSet, allowUnowned: allowUnowned, force: forceClose)
+            let hostByTabId: [Int: String] = Dictionary(uniqueKeysWithValues: ownedInWin.map {
+                ($0.tabId, ChromeBridge.normalizedHost(for: $0.lastAgentURL))
+            })
+            out = try chromeBridge.closeWindow(
+                chromeWindowId: targetWinId,
+                ownedTabIds: ownedSet,
+                expectedHostByTabId: hostByTabId,
+                allowUnowned: allowUnowned,
+                force: forceClose
+            )
             if let closedIds = out["closed_tab_ids"] as? [Int] {
                 for tid in closedIds {
                     ownedResources.removeChromeTab(tabId: tid)
+                }
+            }
+            if let skipped = out["skipped_tabs"] as? [[String: Any]] {
+                for item in skipped {
+                    if let tid = item["tab_id"] as? Int,
+                       let rsn = item["reason"] as? String {
+                        ownedResources.pinChromeTab(tabId: tid, reason: rsn)
+                    }
                 }
             }
         default:

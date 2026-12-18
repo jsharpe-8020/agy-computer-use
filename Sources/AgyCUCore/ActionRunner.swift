@@ -209,6 +209,8 @@ public final class ActionRunner {
                             windowId: windowId,
                             pid: pid,
                             axWindow: axWindow,
+                            webOnly: webOnly,
+                            isBrowser: isBrowser,
                             epochBumper: epochBumper
                         )
                         resolvedNode = resolved.node
@@ -640,6 +642,8 @@ public final class ActionRunner {
         windowId: CGWindowID,
         pid: pid_t,
         axWindow: AXUIElement,
+        webOnly: Bool,
+        isBrowser: Bool,
         epochBumper: () -> Int
     ) throws -> (node: AXNodeInfo, el: AXUIElement, updatedSnap: AXSnapshot) {
         if isFirstMutation && ax.isElementAlive(initialEl) {
@@ -654,7 +658,7 @@ public final class ActionRunner {
 
         // Element was destroyed/rebuilt mid-batch (D2): re-resolve semantically on a fresh snapshot
         let newEpoch = epochBumper()
-        let freshSnap = ax.captureSnapshot(windowId: windowId, pid: pid, axWindow: axWindow, epoch: newEpoch, maxNodes: 200, webOnly: false, isBrowser: AXEngine.isBrowserOrElectron(currentSnap.urlHint ?? ""))
+        let freshSnap = ax.captureSnapshot(windowId: windowId, pid: pid, axWindow: axWindow, epoch: newEpoch, maxNodes: 200, webOnly: webOnly, isBrowser: isBrowser)
         if let matchedEntry = freshSnap.elementsByRef.first(where: { CFEqual($0.value, initialEl) }),
            let matchedNode = freshSnap.nodes.first(where: { $0.ref == matchedEntry.key }) {
             return (matchedNode, matchedEntry.value, freshSnap)

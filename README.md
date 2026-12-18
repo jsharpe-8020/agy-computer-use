@@ -102,7 +102,7 @@ Measured on Apple Silicon (`arm64`, macOS `27.2.0`, 12 CPUs, Dell U4919DW `5120x
 - **Calculator (9-op arithmetic):** Passed in `171 ms`, AX readback `val="45"`.
 - **TextEdit (Unicode + emoji + multi-line clipboard restore):** Passed (`"Carmack + Dean 🚀 λ=42\nLine two ✓"`), clipboard SHA-256 intact.
 - **Claude Held-Out Faults ([`benchmarks/claude_heldout_faults.json`](benchmarks/claude_heldout_faults.json)):** **13/13 passed** (`D1`, `D2a`, `D2b`, `D3`, `D4`, `D5`, `S1`–`S7`) — SHA-256 `79486930e0ee3134631a2cc2284b2ee7bd03b034ce5fe305628bb3c81bc270f8`.
-- **Unit Test Suite (`agy-cu-tests`):** **140/140 passed, 0 failed**.
+- **Unit Test Suite (`agy-cu-tests`):** **170+ native checks pass, 0 failed** (`make test`).
 
 ### Background Coexistence Mode ("Two-Player Mac", `background: true`)
 
@@ -111,7 +111,7 @@ Measured on Apple Silicon (`arm64`, macOS `27.2.0`, 12 CPUs, Dell U4919DW `5120x
 ### Chrome Tier 1 (`web_only` AXWebArea) & Tier 2 (`cu_chrome` Bridge) & Native Uploads (`cu_file_pick`)
 
 - **Tier 1 (`AXEnhancedUserInterface` auto-hydration + `web_only: true`):** Automatically hydrates Chromium/Electron `AXWebArea` content on `cu_scope` (`web_area_hydrated: true`, `141` initial nodes, `679 ms`) and jumps directly into the live DOM sub-tree with `cu_observe(mode: "ax", web_only: true)` (`80` web nodes from `228` visited, `web_root_found: true`, **`43 ms`**) while preserving early URL-based sensitive-window checks (`AXURL` + address bar) and restoring enhanced-UI attributes on `cu_release`.
-- **Tier 2 (`cu_chrome` Bridge, v2.3):** Direct Apple Events + CDP (`127.0.0.1:9222`) bridge with JavaScriptCore expression-syntax validation (including hardened `validateJavaScript` / CDP URL blocking and `JS_EXCEPTION` catching), single-Apple-Event atomic safety prechecks, post-redirect URL validation, open **Shadow DOM** + iframe traversal, persistent `tab_id` + `expected_url_contains` routing across background tabs, `new_tab(background: true)`, **zero-focus `upload_file`** (populates `<input type="file">` via `DataTransfer`, native `files` setter, and React `_valueTracker` reset without opening `NSOpenPanel` or stealing window focus), full cross-process foreground locking across all HID paths (`~/.cache/agy-cu/foreground.lock` with `O_NOFOLLOW`), and `<20 ms` **`MODAL_SHEET_OPEN`** fast-fail when an `NSOpenPanel` sheet blocks Chrome Apple Events.
+- **Tier 2 (`cu_chrome` Bridge, v2.4):** Direct Apple Events + CDP (`127.0.0.1:9222`) bridge with JavaScriptCore expression-syntax validation, single-Apple-Event atomic safety prechecks, post-redirect URL validation, open **Shadow DOM** + iframe traversal, persistent `tab_id` + `expected_url_contains` auto-targeting across background tabs, strict session-owned cleanup (`new_tab` / `new_window` default `ephemeral: true`, swept on `cu_release` / clean EOF unless pinned by user interaction or handoff, plus `close_tab` / `close_window`), **zero-focus `upload_file`** (without `NSOpenPanel` or stealing window focus), full cross-process foreground locking across all HID paths (`~/.cache/agy-cu/foreground.lock` with `O_NOFOLLOW`), and `<20 ms` **`MODAL_SHEET_OPEN`** fast-fail.
 - **Native File Picker Fallback (`cu_file_pick`):** For native macOS apps outside Chrome, focuses open `AXSheet` dialogs directly, drives Finder **Go to Folder (`cmd+shift+g`)** with sensitive-path blocking (`.ssh`, `.aws`, `.env`, keys), and confirms `Open` without fragile column scrolling.
 
 ---
@@ -121,7 +121,7 @@ Measured on Apple Silicon (`arm64`, macOS `27.2.0`, 12 CPUs, Dell U4919DW `5120x
 | Tool | Purpose |
 |---|---|
 | `cu_status` | Inspect Accessibility / Screen Recording TCC state, displays, and session health |
-| `cu_apps` | List visible authorized windows (`list`) or launch allowlisted apps (`open`) |
+| `cu_apps` | List visible authorized windows (`list`), launch/reuse apps (`open`, optional `ephemeral`/`background`), or close session-opened apps/windows safely (`close`) |
 | `cu_scope` | Bind session to one window (`focus` or `background: true` coexist), arm watchdog + observer |
 | `cu_observe` | Capture bounded AX tree (`ax`, optional `web_only`), ScreenCaptureKit image (`image`), `ocr`, or `both` |
 | `cu_click` | Click by AX `ref` or image coordinates (`left`/`right`/`middle`, modifiers) |
@@ -131,9 +131,9 @@ Measured on Apple Silicon (`arm64`, macOS `27.2.0`, 12 CPUs, Dell U4919DW `5120x
 | `cu_drag` | Coordinate or ref-to-ref drag |
 | `cu_wait` | Event/poll wait for text, ref appear/disappear, title change, or UI settle |
 | `cu_run` | Transactional batched UI micro-program with `expect` predicates & `PlanCache` |
-| `cu_chrome` | Direct Chrome bridge (`tabs`, `focus_tab`, `new_tab`, `navigate`, `extract_page`, `dom_snapshot`, `eval`, zero-focus `upload_file` via persistent `tab_id` + `expected_url_contains` or `window_index`/`tab_index`) |
+| `cu_chrome` | Direct Chrome bridge (`tabs`, `focus_tab`, `new_tab`, `new_window`, `navigate`, `extract_page`, `dom_snapshot`, `eval`, `upload_file`, `close_tab`, `close_window`) |
 | `cu_file_pick` | Fallback native-app `NSOpenPanel` file upload via sheet-focused Go to Folder (`cmd+shift+g`) + `Open` confirmation |
-| `cu_release` | Unscope window, disarm watchdog, restore session state & enhanced-UI attributes |
+| `cu_release` | Unscope window, disarm watchdog, sweep unpinned ephemeral Chrome tabs / ephemeral apps, restore enhanced-UI attributes |
 
 ---
 
@@ -146,7 +146,7 @@ Measured on Apple Silicon (`arm64`, macOS `27.2.0`, 12 CPUs, Dell U4919DW `5120x
 ## Build, Test & Install
 
 ```bash
-make test         # Build release binary and run 140 native tests (CommandLineTools compatible)
+make test         # Build release binary and run native unit tests (CommandLineTools compatible)
 make bench-quick  # Fast verification including real Calculator/TextEdit and 13/13 held-out faults
 make install      # Atomic stage, ad-hoc sign, install binary + plugin + auto-routing skill, dedupe MCP config
 ```
