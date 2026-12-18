@@ -12,7 +12,7 @@ Updated 2026-12-17. Read with `NEXT-STEPS.md` and `LEARNINGS.md` in this folder.
 | v2.4.0 Chrome lifecycle repro | `debrief/repros/smoke-v24-chrome-lifecycle.py` | Non-intrusive live MCP stdio smoke check (`new_tab`, auto-target `eval`, `cu_release`, `new_window`, `close_window`, EOF sweep) |
 | Launch repro & demo deliverables | `/Users/johnsharpe/Work/debrief/repros/verify-agy-cu-launch-2026-12-17.py`, `/Users/johnsharpe/Work/launch-agy-cu/quad-demo/` | Logged-out public verifier and 4-window quad-demo assets |
 | Learning proposal artifact | `/Users/johnsharpe/.gemini/antigravity-cli/brain/6517484f-1c6e-415e-94ed-596fafd2ad4d/learning_proposal.md` | Pending founder decision on skill updates; not saved inside this repo |
-| Backup zip archive | `/Users/johnsharpe/Backups/agy-computer-use/agy-computer-use-20261217-1659-28a4af4.zip` | Prior snapshot; updated after this commit below |
+| Backup zip archive | `/Users/johnsharpe/Backups/agy-computer-use/agy-computer-use-20261217-1937-86fabce.zip` | Offline archive (`1341 KB`, `44` files at `86fabce`, `--no-drive`) |
 
 ## Run and verify
 
