@@ -11,7 +11,7 @@ Updated 2026-12-17. Read with `NEXT-STEPS.md` and `LEARNINGS.md` in this folder.
 | Antigravity plugin & auto-routing skill | `plugin/plugin.json`, `plugin/skills/computer-use/SKILL.md`, `scripts/install.sh` | Installs v2.3.0 binary to `~/.gemini/config/plugins/computer-use/` |
 | Launch repro & demo deliverables | `/Users/johnsharpe/Work/debrief/repros/verify-agy-cu-launch-2026-12-17.py`, `/Users/johnsharpe/Work/launch-agy-cu/quad-demo/` | Logged-out public verifier and 4-window quad-demo assets |
 | Learning proposal artifact | `/Users/johnsharpe/.gemini/antigravity-cli/brain/6517484f-1c6e-415e-94ed-596fafd2ad4d/learning_proposal.md` | Pending founder decision on skill updates; not saved inside this repo |
-| Backup zip archive | pending backup step | Offline archive written by `backup_zip.py` |
+| Backup zip archive | `/Users/johnsharpe/Backups/agy-computer-use/agy-computer-use-20261217-1659-28a4af4.zip` | Offline archive (`1275 KB`, `41` files at `28a4af4`, `--no-drive`) |
 
 ## Run and verify
 
