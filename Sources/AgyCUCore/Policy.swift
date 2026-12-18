@@ -63,7 +63,10 @@ public final class SecurityPolicy: @unchecked Sendable {
         "com.apple.systemsettings",
         "com.apple.loginwindow",
         "com.apple.securityagent",
-        "com.apple.coreservices.uiagent"
+        "com.apple.coreservices.uiagent",
+        // Communication apps
+        "com.apple.mail",
+        "com.apple.mobilesms"
     ]
 
     /// Hard-denied executable names/paths (lowercase basenames or path fragments).
@@ -95,6 +98,8 @@ public final class SecurityPolicy: @unchecked Sendable {
         "/keeper",
         "/system settings.app/",
         "/system preferences.app/",
+        "/mail.app/",
+        "/messages.app/",
         "securityagent",
         "loginwindow"
     ]
@@ -339,6 +344,7 @@ public final class SecurityPolicy: @unchecked Sendable {
         "agy-cu/policy.json",
         ".credentials.json",
         ".aws/credentials",
+        ".env",
         "id_rsa",
         "verify you are human",
         "i am not a robot",
@@ -362,6 +368,7 @@ public final class SecurityPolicy: @unchecked Sendable {
         guard !combined.isEmpty else { return nil }
 
         let passwordManagerSignals = [
+            "accounts.google",
             "chrome://settings/passwords",
             "chrome://password-manager",
             "edge://wallet",
@@ -389,8 +396,7 @@ public final class SecurityPolicy: @unchecked Sendable {
             return "Window references protected credential/policy file ('\(sig)')."
         }
         // Match standalone `.env` / `.env.<mode>` tokens while avoiding false positives like `dev.envision.io` or `.env.example`.
-        if combined.range(of: #"(?<![a-z0-9])\.env(?!(?:ision|\.example|\.sample|\.template))[a-z0-9._-]*"#, options: .regularExpression) != nil &&
-           !combined.contains(".env.example") && !combined.contains(".env.sample") {
+        if combined.range(of: #"(?<![a-z0-9])\.env(?!(?:ision|\.example|\.sample|\.template))[a-z0-9._-]*"#, options: .regularExpression) != nil {
             return "Window references protected credential/policy file ('.env')."
         }
 

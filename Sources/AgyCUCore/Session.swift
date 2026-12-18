@@ -368,6 +368,11 @@ public final class CUSession {
             }
 
             try foregroundLock.acquire()
+            defer {
+                if scopedWindowId == nil {
+                    foregroundLock.release()
+                }
+            }
             let cfg = NSWorkspace.OpenConfiguration()
             cfg.activates = true
             let launched = try await NSWorkspace.shared.openApplication(at: resolvedURL, configuration: cfg)
@@ -1347,8 +1352,14 @@ public final class CUSession {
 
         let bg = (args["background"] as? Bool) ?? (action == "new_tab" ? true : false)
         let isForegroundChrome = (action == "focus_tab" || action == "new_tab") && !bg
+        let hadForegroundScope = (scopedWindowId != nil && !scopedBackground)
         if isForegroundChrome {
             try requireForegroundAccess(for: "cu_chrome(\(action), background: false)")
+        }
+        defer {
+            if isForegroundChrome && !hadForegroundScope && scopedWindowId == nil {
+                foregroundLock.release()
+            }
         }
 
         let chromeProc = resolveChromeProcess()

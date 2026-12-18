@@ -69,6 +69,138 @@ public final class ChromeBridge {
 
     // MARK: - Fail-Closed Security Validators
 
+    private static func isCDPLoopbackHost(_ rawHost: String) -> Bool {
+        var host = rawHost
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        while host.hasSuffix(".") {
+            host.removeLast()
+        }
+        if host.hasPrefix("[") && host.hasSuffix("]") && host.count >= 2 {
+            host = String(host.dropFirst().dropLast())
+        }
+        if host == "localhost" || host == "0.0.0.0" || host == "::1" || host == "::" {
+            return true
+        }
+        if host.hasPrefix("127.") {
+            return true
+        }
+        if host.hasPrefix("::ffff:") || host.hasPrefix("0:0:0:0:0:ffff:") {
+            let suffix = host.components(separatedBy: ":").last ?? ""
+            return suffix.hasPrefix("127.") || suffix == "0.0.0.0" || suffix.hasPrefix("7f")
+        }
+        return false
+    }
+
+    private static func unescapeJSSequences(_ input: String) -> String {
+        var out = ""
+        out.reserveCapacity(input.count)
+        let scalars = Array(input.unicodeScalars)
+        var i = 0
+        while i < scalars.count {
+            if scalars[i] == "\\", i + 1 < scalars.count {
+                let next = scalars[i + 1]
+                if next == "u", i + 2 < scalars.count {
+                    if scalars[i + 2] == "{" {
+                        var j = i + 3
+                        var hex = ""
+                        while j < scalars.count && scalars[j] != "}" && hex.count <= 6 {
+                            hex.unicodeScalars.append(scalars[j])
+                            j += 1
+                        }
+                        if j < scalars.count && scalars[j] == "}", let code = UInt32(hex, radix: 16), let us = UnicodeScalar(code) {
+                            out.unicodeScalars.append(us)
+                            i = j + 1
+                            continue
+                        }
+                    } else if i + 5 < scalars.count {
+                        let hex = String(String.UnicodeScalarView(scalars[(i + 2)...(i + 5)]))
+                        if let code = UInt32(hex, radix: 16), let us = UnicodeScalar(code) {
+                            out.unicodeScalars.append(us)
+                            i += 6
+                            continue
+                        }
+                    }
+                } else if next == "x", i + 3 < scalars.count {
+                    let hex = String(String.UnicodeScalarView(scalars[(i + 2)...(i + 3)]))
+                    if let code = UInt32(hex, radix: 16), let us = UnicodeScalar(code) {
+                        out.unicodeScalars.append(us)
+                        i += 4
+                        continue
+                    }
+                }
+            }
+            out.unicodeScalars.append(scalars[i])
+            i += 1
+        }
+        return out
+    }
+
+    private static func stripJSComments(_ input: String) -> String {
+        var out = ""
+        out.reserveCapacity(input.count)
+        let chars = Array(input)
+        var i = 0
+        var quote: Character? = nil
+        var escaped = false
+        while i < chars.count {
+            let c = chars[i]
+            if let q = quote {
+                out.append(c)
+                if escaped {
+                    escaped = false
+                } else if c == "\\" {
+                    escaped = true
+                } else if c == q {
+                    quote = nil
+                }
+                i += 1
+                continue
+            }
+            if c == "'" || c == "\"" || c == "`" {
+                quote = c
+                out.append(c)
+                i += 1
+                continue
+            }
+            if c == "/", i + 1 < chars.count {
+                let n = chars[i + 1]
+                if n == "*" {
+                    i += 2
+                    while i + 1 < chars.count && !(chars[i] == "*" && chars[i + 1] == "/") {
+                        i += 1
+                    }
+                    i = min(i + 2, chars.count)
+                    continue
+                }
+                if n == "/" {
+                    i += 2
+                    while i < chars.count && chars[i] != "\n" && chars[i] != "\r" {
+                        i += 1
+                    }
+                    continue
+                }
+            }
+            out.append(c)
+            i += 1
+        }
+        return out
+    }
+
+    private static func foldJSStringConcatenations(_ input: String) -> String {
+        var cur = input
+        for q in ["\"", "'", "`"] {
+            let pattern = "\(q)([^\(q)\\\\]*)\(q)\\s*\\+\\s*\(q)([^\(q)\\\\]*)\(q)"
+            while let regex = try? NSRegularExpression(pattern: pattern) {
+                let range = NSRange(cur.startIndex..<cur.endIndex, in: cur)
+                let replaced = regex.stringByReplacingMatches(in: cur, options: [], range: range, withTemplate: "\(q)$1$2\(q)")
+                if replaced == cur { break }
+                cur = replaced
+            }
+        }
+        return cur
+    }
+
     /// Validate any target or active tab URL before inspecting DOM, executing JS, focusing, or navigating.
     public static func validateTargetURL(_ rawURL: String) -> Result<Void, CUError> {
         let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -79,12 +211,16 @@ public final class ChromeBridge {
         for scheme in blockedURLSchemes where lower.hasPrefix(scheme) {
             return .failure(CUError(.deniedApp, "Blocked Chrome internal/restricted URL scheme: \(scheme)"))
         }
-        if let parsed = URL(string: trimmed), let host = parsed.host?.lowercased(), let port = parsed.port,
-           port == 9222 && (host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]") {
+        if let parsed = URL(string: trimmed), let host = parsed.host, let port = parsed.port,
+           port == 9222 && isCDPLoopbackHost(host) {
             return .failure(CUError(.deniedApp, "Blocked Chrome CDP remote-debugging endpoint URL."))
         }
-        if lower.contains("127.0.0.1:9222") || lower.contains("localhost:9222") || lower.contains("[::1]:9222") {
-            return .failure(CUError(.deniedApp, "Blocked Chrome CDP remote-debugging endpoint URL."))
+        if let range = lower.range(of: #"://([^/?#]+):9222(?=[/?#]|$)"#, options: .regularExpression) {
+            let authority = String(lower[range].dropFirst(3).dropLast(5))
+            let hostPart = authority.components(separatedBy: "@").last ?? authority
+            if isCDPLoopbackHost(hostPart) {
+                return .failure(CUError(.deniedApp, "Blocked Chrome CDP remote-debugging endpoint URL."))
+            }
         }
         if let sensitive = SecurityPolicy.sensitiveWindowReason(title: "", url: trimmed) {
             return .failure(CUError(.needsHuman, sensitive))
@@ -111,20 +247,31 @@ public final class ChromeBridge {
         guard trimmed.utf8.count <= 32_768 else {
             return .failure(CUError(.invalidParams, "JavaScript snippet exceeds 32,768 byte limit."))
         }
-        let lower = trimmed.lowercased()
+        let unescaped = unescapeJSSequences(trimmed)
+        let uncommented = stripJSComments(unescaped)
+        let folded = foldJSStringConcatenations(uncommented)
+        let lower = folded.lowercased()
         // Normalize whitespace and optional chaining (`document ?. cookie`, `window [`) before token matching.
         let compact = lower
             .replacingOccurrences(of: "?.", with: ".")
             .components(separatedBy: .whitespacesAndNewlines)
             .joined()
+        let rawCompact = trimmed.lowercased()
+            .replacingOccurrences(of: "?.", with: ".")
+            .components(separatedBy: .whitespacesAndNewlines)
+            .joined()
         for token in forbiddenJSTokens {
             let compactToken = token.replacingOccurrences(of: " ", with: "")
-            if lower.contains(token) || compact.contains(compactToken) {
+            if lower.contains(token) || compact.contains(compactToken) || rawCompact.contains(compactToken) {
                 return .failure(CUError(.deniedApp, "Blocked restricted JavaScript token '\(token)' in cu_chrome eval."))
             }
         }
-        if lower.range(of: #"(?:\{|,)\s*cookie\s*(?::|\}|,)"#, options: .regularExpression) != nil {
-            return .failure(CUError(.deniedApp, "Blocked restricted JavaScript destructuring of 'cookie' in cu_chrome eval."))
+        if lower.range(of: #"(?:\{|,)\s*cookie\s*(?::|=|\}|,)"#, options: .regularExpression) != nil ||
+           lower.range(of: #"["'`]cookie["'`]"#, options: .regularExpression) != nil {
+            return .failure(CUError(.deniedApp, "Blocked restricted JavaScript access/destructuring of 'cookie' in cu_chrome eval."))
+        }
+        if lower.range(of: #"(?:^|[^a-z0-9_$.])(?:fetch|eval)\s*\(|(?:,|\[|\()\s*(?:fetch|eval)\s*(?:\)|\]|,)"#, options: .regularExpression) != nil {
+            return .failure(CUError(.deniedApp, "Blocked restricted indirect call to fetch/eval in cu_chrome eval."))
         }
 
         // Parse as a single strict arrow-expression in JavaScriptCore without executing it,
@@ -156,10 +303,14 @@ public final class ChromeBridge {
     }
 
     private static func chromeSensitiveAppleScriptList() -> String {
-        let items = SecurityPolicy.chromeSensitiveSignals.map { sig in
-            let esc = sig.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-            return "\"\(esc)\""
-        }
+        // AppleScript `contains` lacks negative-lookahead regex, so keep `.env` word-boundary enforcement in Swift `validateTargetURL`
+        // while preserving `.env` in `SecurityPolicy.chromeSensitiveSignals` for full catalog parity.
+        let items = SecurityPolicy.chromeSensitiveSignals
+            .filter { $0 != ".env" }
+            .map { sig in
+                let esc = sig.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+                return "\"\(esc)\""
+            }
         return "{\(items.joined(separator: ", "))}"
     }
 

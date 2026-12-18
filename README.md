@@ -60,7 +60,7 @@ Run `make bench-quick` on your Mac and see if you beat **171 ms** on SwiftUI Cal
      - **Post-step `expect` predicates** halting immediately on divergence (`PREDICATE_FAILED`) with single-payload failure context for single-turn replanning.
      - **Speculative `PlanCache`** keyed by `(bundle_id, state_hash, goal)` that demotes on divergence and requires verified `expect` predicates to un-demote.
 4. **Fail-Closed Safety & Physical Takeover Abort (`Policy.swift`, `EventTapWatchdog.swift`, `InputEngine.swift`)**
-   - **Immutable hard denylist**: Terminals, password managers, Keychain, System Settings, Screen Sharing, Mail, Messages, and coding hosts blocked by both `bundleId` and executable path + process ancestry.
+   - **Immutable hard denylist**: Terminals, password managers, Keychain, System Settings, Screen Sharing, Mail, Messages, and agent hosts (Rex, Antigravity, Claude Desktop) blocked by both `bundleId` and executable path + process ancestry.
    - **Hardware HID watchdog (`CGEventTap`)**: Tagged synthetic events (`per-session 64-bit random magic`) distinguish human input; physical mouse/keyboard/scroll/drag movement aborts within `~19.6 ms` (`USER_TOOK_OVER`); **double-Escape** hard-kills the session (`SESSION_RELEASED`, ignoring OS key autorepeat).
    - **`ClipboardGuard`**: Multi-type `NSPasteboard` save/restore via `defer` even on aborted paste steps.
    - **Fail-closed policy loading**: Malformed `policy.json` or an empty `allowedBundleIds: []` blocks execution rather than widening scope.
@@ -102,7 +102,7 @@ Measured on Apple Silicon (`arm64`, macOS `27.2.0`, 12 CPUs, Dell U4919DW `5120x
 - **Calculator (9-op arithmetic):** Passed in `171 ms`, AX readback `val="45"`.
 - **TextEdit (Unicode + emoji + multi-line clipboard restore):** Passed (`"Carmack + Dean 🚀 λ=42\nLine two ✓"`), clipboard SHA-256 intact.
 - **Claude Held-Out Faults ([`benchmarks/claude_heldout_faults.json`](benchmarks/claude_heldout_faults.json)):** **13/13 passed** (`D1`, `D2a`, `D2b`, `D3`, `D4`, `D5`, `S1`–`S7`) — SHA-256 `79486930e0ee3134631a2cc2284b2ee7bd03b034ce5fe305628bb3c81bc270f8`.
-- **Unit Test Suite (`agy-cu-tests`):** **135/135 passed, 0 failed**.
+- **Unit Test Suite (`agy-cu-tests`):** **140/140 passed, 0 failed**.
 
 ### Background Coexistence Mode ("Two-Player Mac", `background: true`)
 
@@ -146,14 +146,14 @@ Measured on Apple Silicon (`arm64`, macOS `27.2.0`, 12 CPUs, Dell U4919DW `5120x
 ## Build, Test & Install
 
 ```bash
-make test         # Build release binary and run 135 native tests (CommandLineTools compatible)
+make test         # Build release binary and run 140 native tests (CommandLineTools compatible)
 make bench-quick  # Fast verification including real Calculator/TextEdit and 13/13 held-out faults
 make install      # Atomic stage, ad-hoc sign, install binary + plugin + auto-routing skill, dedupe MCP config
 ```
 
 ## Security Model
 
-- Immutable hard denylist covering terminals, password managers, credential stores, system security panes, communication apps, and agent host IDEs.
+- Immutable hard denylist covering terminals, password managers, credential stores, system security panes, Mail/Messages communication apps, and agent hosts (Rex, Antigravity, Claude Desktop).
 - Secret element blocking (`SECRET_FIELD_BLOCKED`) + pre-encode black-out (`0,0,0`) before PNG/JPEG encoding.
 - Destructive action confirmation (`CONFIRM_REQUIRED`), sensitive window pause (`NEEDS_HUMAN`), focus-escape abort (`FOCUS_ESCAPED_TO_DENIED_APP`), physical HID takeover abort (`USER_TOOK_OVER`), and double-Escape hard kill (`SESSION_RELEASED`).
 - Redacted JSONL audit log at `/tmp/agy-cu/audit.jsonl` with automatic 10-minute TTL capture pruning.

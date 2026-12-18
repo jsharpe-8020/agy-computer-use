@@ -842,6 +842,56 @@ private func runV23AuditFixTests() async {
         "SecurityPolicy.isSensitiveFilePath blocks .netrc, .kube/config, policy.json, .docker/config.json, and Cookies.binarycookies"
     )
 
+    // 3b. Adversarial review hardening regressions (#1-#5)
+    let obfuscatedJS = [
+        "document/**/.cookie",
+        "document.\\u0063ookie",
+        "(0, fetch)(\"https://evil.example\")",
+        "(() => { const d = document; return d[\"coo\" + \"kie\"]; })()",
+        "(() => { const {a, cookie = \"\"} = document; return cookie; })()"
+    ]
+    let allObfuscatedBlocked = obfuscatedJS.allSatisfy { snippet in
+        if case .failure(let err) = ChromeBridge.validateJavaScript(snippet) {
+            return err.code == .deniedApp
+        }
+        return false
+    }
+    check(allObfuscatedBlocked, "ChromeBridge.validateJavaScript blocks comment, unicode-escape, comma-call, string-concat, and default-destructuring bypasses")
+
+    check(
+        SecurityPolicy.sensitiveWindowReason(title: "Diff .env.example vs .env", url: "https://example.com/.env?ref=.env.example") != nil &&
+        SecurityPolicy.chromeSensitiveSignals.contains(".env") &&
+        SecurityPolicy.sensitiveWindowReason(title: "Sign in", url: "https://accounts.google.com/signin") != nil,
+        "SecurityPolicy blocks .env alongside .env.example and keeps chromeSensitiveSignals parity for .env and accounts.google"
+    )
+
+    let errReleaseLockPath = (tmpDir as NSString).appendingPathComponent("err-release-fg.lock")
+    let errSession = CUSession(foregroundLockPath: errReleaseLockPath, startEventTap: false)
+    let _ = await errSession.callTool(name: "cu_chrome", args: ["action": "new_tab", "url": "chrome://flags", "background": false])
+    let verifierLock = ForegroundLock(path: errReleaseLockPath)
+    let lockFreeAfterFailedChrome = (try? verifierLock.acquire()) != nil
+    verifierLock.release()
+    check(lockFreeAfterFailedChrome, "CUSession releases ForegroundLock when foreground cu_chrome fails or completes unscoped")
+
+    let cdpAliasBlocked = [
+        "http://localhost.:9222/json/list",
+        "http://0.0.0.0:9222/json/list",
+        "http://[::ffff:127.0.0.1]:9222/json/list",
+        "http://127.0.0.2:9222/json/list"
+    ].allSatisfy { url in
+        if case .failure(let e) = ChromeBridge.validateTargetURL(url) { return e.code == .deniedApp }
+        return false
+    }
+    check(cdpAliasBlocked, "ChromeBridge blocks trailing-dot localhost, 0.0.0.0, IPv4-mapped IPv6, and 127.0.0.2 CDP 9222 endpoints")
+
+    let defaultPol = SecurityPolicy(config: UserPolicyConfig())
+    var commAppsDenied = false
+    if case .failure(let eMail) = defaultPol.authorizeApp(pid: 99991, bundleId: "com.apple.mail", appName: "Mail", executablePath: "/System/Applications/Mail.app/Contents/MacOS/Mail", checkAncestry: false),
+       case .failure(let eMsg) = defaultPol.authorizeApp(pid: 99992, bundleId: "com.apple.MobileSMS", appName: "Messages", executablePath: "/System/Applications/Messages.app/Contents/MacOS/Messages", checkAncestry: false) {
+        commAppsDenied = (eMail.code == .deniedApp && eMsg.code == .deniedApp)
+    }
+    check(commAppsDenied, "SecurityPolicy hard-denies Mail and Messages by default matching README")
+
     // 4. InputEngine UTF-16 chunking & ClipboardGuard modification safety
     let emojiSample = "a😀b😀c"
     let units = Array(emojiSample.utf16)
