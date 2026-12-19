@@ -13,7 +13,7 @@ Updated 2026-12-18. Read with `NEXT-STEPS.md` and `LEARNINGS.md` in this folder.
 | DeepSeek CLI wrapper | `/Users/johnsharpe/.local/bin/deepseek` | Interactive multi-turn REPL (`deepseek` / `deepseek chat`), one-shot (`-p`/stdin), and `deepseek web` (loads Keychain `BASETEN_API_KEY`, opens Chrome cleanly) |
 | DeepSeek CLI demo deliverables | `/Users/johnsharpe/work/launch-agy-cu/deepseek-harness-demo/` | `deepseek-agy-cu-demo.mp4` (`8.847s`, `1920x1080`), `poster.png`, `frame_01..04.png`, `index.html`, `drafts/`, `v25_head_to_head.json`, `task_receipts.json`, `published_receipts.json` |
 | Published launch posts (2026-12-18) | X `@8020principal` (`status/2134166675033637291`–`2134167209870282808`), LinkedIn `ugcPost:7539933369736871937` | 5-post X video thread + LinkedIn video post (3 verbatim comments) |
-| Backup zip archive | `/Users/johnsharpe/Backups/agy-computer-use/agy-computer-use-20261218-2340-93a4d72.zip` | Offline archive (`1455 KB`, `49 files` at `93a4d72`, `--no-drive`) |
+| Backup zip archive | `/Users/johnsharpe/Backups/agy-computer-use/agy-computer-use-20261218-2345-85e539b.zip` | Offline archive (`1460 KB`, `50 files` at `85e539b`, `--no-drive`) |
 
 ## Run and verify
 
