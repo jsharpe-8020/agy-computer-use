@@ -23,6 +23,7 @@ let package = Package(
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("CryptoKit"),
                 .linkedFramework("ImageIO"),
+                .linkedFramework("JavaScriptCore"),
                 .linkedFramework("ScreenCaptureKit"),
                 .linkedFramework("UniformTypeIdentifiers"),
                 .linkedFramework("Vision")

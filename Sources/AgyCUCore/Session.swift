@@ -114,6 +114,25 @@ public final class CUSession {
     private let chromeBridge = ChromeBridge()
     private let foregroundLock: ForegroundLock
     public let ownedResources = OwnedResources()
+    private lazy var scriptEngine: ScriptEngine = {
+        ScriptEngine(watchdog: input.watchdog) { [weak self] toolName, toolArgs in
+            guard let self else {
+                return (CUError(.actionFailed, "Session deallocated").toDictionary(), true)
+            }
+            let sem = DispatchSemaphore(value: 0)
+            var out: ToolResponse = ToolResponse(payload: CUError(.actionFailed, "Unresolved").toDictionary(), isError: true)
+            Task.detached { [weak self] in
+                guard let self else {
+                    sem.signal()
+                    return
+                }
+                out = await self.callTool(name: toolName, args: toolArgs)
+                sem.signal()
+            }
+            sem.wait()
+            return (out.payload, out.isError)
+        }
+    }()
 
     private var scopedWindowId: CGWindowID?
     private var scopedPid: pid_t?
@@ -191,6 +210,8 @@ public final class CUSession {
             : []
 
         StoragePaths.deleteFiles(pathsToDelete)
+        input.releaseAllHeldInputs()
+        scriptEngine.reset()
         clearScope(markHardKilled: hardKilled)
         eventObserver.stop()
         input.watchdog.stopTap()
@@ -250,6 +271,10 @@ public final class CUSession {
                 return try handleChrome(args)
             case "cu_file_pick":
                 return try handleFilePick(args)
+            case "cu_script":
+                return try handleScript(args)
+            case "cu_system":
+                return try handleSystem(args)
             case "cu_release":
                 return try await handleRelease(args)
             default:
@@ -616,6 +641,8 @@ public final class CUSession {
         let inlineImage = (args["inline_image"] as? Bool) ?? true
         let enableEnhancedUI = (args["enable_enhanced_ui"] as? Bool) ?? false
         let webOnly = (args["web_only"] as? Bool) ?? false
+        let diffMode = (args["diff"] as? Bool) ?? false
+        let includeMenus = (args["include_menus"] as? Bool) ?? false
         let isBrowser = AXEngine.isBrowserOrElectron(scope.descriptor.bundleId)
         scopedWebOnly = webOnly
 
@@ -626,6 +653,7 @@ public final class CUSession {
             _ = ax.hydrateWebArea(pid: scope.descriptor.pid, axWindow: scope.axWindow, timeoutMs: 350)
         }
 
+        let prevSnap = lastSnapshot
         let newEpoch = bumpEpoch()
         let snap = ax.captureSnapshot(
             windowId: scope.descriptor.windowId,
@@ -637,7 +665,8 @@ public final class CUSession {
             verbose: verbose,
             enableEnhancedUI: enableEnhancedUI,
             webOnly: webOnly,
-            isBrowser: isBrowser
+            isBrowser: isBrowser,
+            includeMenus: includeMenus
         )
         if let sensitive = SecurityPolicy.sensitiveWindowReason(title: snap.windowTitle, url: snap.urlHint) {
             throw CUError(.needsHuman, sensitive, details: ["window_id": Int(scope.descriptor.windowId)])
@@ -656,15 +685,26 @@ public final class CUSession {
             "focus_ref": snap.focusRef as Any,
             "secret_fields_redacted": snap.secretCount,
             "web_only": webOnly,
-            "web_root_found": snap.webRootFound
+            "web_root_found": snap.webRootFound,
+            "include_menus": includeMenus
         ]
         if let urlHint = snap.urlHint, !urlHint.isEmpty {
             payload["url_hint"] = urlHint
         }
 
         if mode == "ax" || mode == "both" {
-            payload["ax_lines"] = snap.nodes.map { $0.compactLine }
-            payload["ax_count"] = snap.nodes.count
+            if diffMode, let prev = prevSnap, prev.windowId == snap.windowId {
+                let diffLines = AXEngine.diff(before: prev, after: snap, cap: maxNodes)
+                payload["diff_applied"] = true
+                payload["diff_from_epoch"] = prev.epoch
+                payload["ax_diff"] = diffLines
+                payload["ax_diff_count"] = diffLines.count
+                payload["ax_count"] = snap.nodes.count
+            } else {
+                payload["diff_applied"] = false
+                payload["ax_lines"] = snap.nodes.map { $0.compactLine }
+                payload["ax_count"] = snap.nodes.count
+            }
             payload["ax_truncated"] = snap.truncated
             payload["ax_visited"] = snap.visitedCount
         }
@@ -789,6 +829,7 @@ public final class CUSession {
         let modList = (args["mods"] as? [String]) ?? []
         let modFlags = try KeyMap.parseModifiers(modList)
         let preferAX = (args["prefer_ax"] as? Bool) ?? true
+        let dryRun = (args["dry_run"] as? Bool) ?? false
 
         let beforeSnap = ensureSnapshot(for: scope)
         let epochBefore = currentEpoch()
@@ -804,12 +845,35 @@ public final class CUSession {
             }
             resolvedTarget = "\(ref) (\(node.bestLabel.isEmpty ? node.role : node.bestLabel))"
 
-            if preferAX && button == .left && count == 1 && modFlags.isEmpty,
-               let axMethod = ax.performPrimaryAXAction(axEl, availableActions: node.actions) {
+            if dryRun {
+                let tier = SecurityPolicy.classifyRiskTier(tool: "cu_click", label: node.bestLabel)
+                return ToolResponse(payload: [
+                    "ok": true,
+                    "dry_run": true,
+                    "risk_tier": tier.rawValue,
+                    "would_execute": "cu_click",
+                    "target": resolvedTarget,
+                    "method": (args["ax_action"] as? String).map { "ax_action:\($0)" } ?? (preferAX ? "ax_primary_or_cgevent" : "cgevent_at_ref")
+                ])
+            }
+
+            if let requestedAction = (args["ax_action"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !requestedAction.isEmpty {
+                guard let executed = ax.performAction(axEl, named: requestedAction, availableActions: node.actions) else {
+                    throw CUError(
+                        .actionFailed,
+                        "AX action '\(requestedAction)' failed or is unavailable on '\(ref)'. Advertised actions: \(node.actions.joined(separator: ", "))."
+                    )
+                }
+                method = "ax_action:\(executed)"
+                input.watchdog.markSyntheticEvent()
+            } else if preferAX && button == .left && count == 1 && modFlags.isEmpty,
+                      let axMethod = ax.performPrimaryAXAction(axEl, availableActions: node.actions) {
                 method = axMethod
                 input.watchdog.markSyntheticEvent()
             } else {
                 try requireForegroundAccess(for: "cu_click CGEvent fallback")
+                try verifyWindowGeometryUnchanged(scope: scope, beforeSnap: beforeSnap)
                 let pt = node.frame.center
                 try validatePointInWindow(pt, windowFrame: scope.descriptor.frame)
                 try input.ensureFocusedForHID(pid: scope.descriptor.pid, axWindow: scope.axWindow)
@@ -818,12 +882,13 @@ public final class CUSession {
             }
         } else {
             try requireForegroundAccess(for: "cu_click pixel coordinates")
+            try verifyWindowGeometryUnchanged(scope: scope, beforeSnap: beforeSnap)
             let pt = try resolvePixelTarget(args: args, prefix: "", scope: scope)
             try validatePointInWindow(pt, windowFrame: scope.descriptor.frame)
             resolvedTarget = "point(\(Int(pt.x.rounded())),\(Int(pt.y.rounded())))"
             try input.ensureFocusedForHID(pid: scope.descriptor.pid, axWindow: scope.axWindow)
             try input.click(at: pt, button: button, count: count, modifiers: modFlags, restoreCursor: true)
-            method = "cgevent_pixel"
+            method = ((args["relative"] as? Bool) == true) ? "cgevent_relative" : "cgevent_pixel"
         }
 
         let obsWait = waitViaObserver(since: obsSeq, timeoutMs: 12)
@@ -878,6 +943,19 @@ public final class CUSession {
 
         let isBg = scopedBackground
         try InputEngine.validateTypeMode(mode, background: isBg)
+        let dryRun = (args["dry_run"] as? Bool) ?? false
+        if dryRun {
+            let resolvedDry = targetNode.map { "\($0.ref) (\($0.bestLabel.isEmpty ? $0.role : $0.bestLabel))" } ?? "focused_window"
+            return ToolResponse(payload: [
+                "ok": true,
+                "dry_run": true,
+                "risk_tier": SecurityPolicy.ActionRiskTier.change.rawValue,
+                "would_execute": "cu_type",
+                "target": resolvedDry,
+                "char_count": text.count,
+                "mode": mode
+            ])
+        }
         if !isBg {
             try foregroundLock.acquire()
         }
@@ -1002,6 +1080,17 @@ public final class CUSession {
         if let destructive = SecurityPolicy.destructiveActionReason(label: nil, keyCombo: combo) {
             throw CUError(.confirmRequired, destructive, details: ["combo": combo])
         }
+        let dryRun = (args["dry_run"] as? Bool) ?? false
+        if dryRun {
+            return ToolResponse(payload: [
+                "ok": true,
+                "dry_run": true,
+                "risk_tier": SecurityPolicy.classifyRiskTier(tool: "cu_key", keyCombo: combo).rawValue,
+                "would_execute": "cu_key",
+                "combo": combo,
+                "repeat": repeatCount
+            ])
+        }
 
         let beforeSnap = ensureSnapshot(for: scope)
         let epochBefore = currentEpoch()
@@ -1051,9 +1140,9 @@ public final class CUSession {
             let (node, _) = try resolveRef(ref, in: beforeSnap)
             point = node.frame.center
             targetDesc = "\(ref) center"
-        } else if args["image_id"] != nil {
+        } else if args["image_id"] != nil || ((args["relative"] as? Bool) == true) {
             point = try resolvePixelTarget(args: args, prefix: "", scope: scope)
-            targetDesc = "image_point"
+            targetDesc = ((args["relative"] as? Bool) == true) ? "relative_point" : "image_point"
         } else if let xNum = args["x"] as? NSNumber, let yNum = args["y"] as? NSNumber {
             point = CoordinateSpace.globalPoint(x: xNum.doubleValue, y: yNum.doubleValue)
             targetDesc = "global_point(\(Int(point.x)),\(Int(point.y)))"
@@ -1118,6 +1207,7 @@ public final class CUSession {
         try validatePointInWindow(toPt, windowFrame: scope.descriptor.frame)
 
         try requireForegroundAccess(for: "cu_drag")
+        try verifyWindowGeometryUnchanged(scope: scope, beforeSnap: beforeSnap)
         try input.ensureFocusedForHID(pid: scope.descriptor.pid, axWindow: scope.axWindow)
         try input.drag(from: fromPt, to: toPt, durationMs: durationMs, restoreCursor: true)
 
@@ -1261,7 +1351,158 @@ public final class CUSession {
         }
     }
 
+    private static let finalSystemActions: Set<String> = [
+        "log_out", "restart", "shut_down", "sleep_now", "erase"
+    ]
+
+    private func runOsascriptSimple(_ script: String) throws -> String {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        proc.arguments = ["-e", script]
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        try proc.run()
+        proc.waitUntilExit()
+        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        guard proc.terminationStatus == 0 else {
+            let errMsg = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "osascript error"
+            throw CUError(.actionFailed, "cu_system command failed: \(errMsg)")
+        }
+        return String(data: outData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    private func postMediaKey(keyType: Int32) throws {
+        // NX_KEYTYPE_PLAY = 16, NX_KEYTYPE_NEXT = 17, NX_KEYTYPE_PREVIOUS = 18
+        for isDown in [true, false] {
+            let flags = NSEvent.ModifierFlags(rawValue: isDown ? 0x0a00 : 0x0b00)
+            let data1 = Int((keyType << 16) | (isDown ? 0x0a00 : 0x0b00))
+            guard let nsEvent = NSEvent.otherEvent(
+                with: .systemDefined,
+                location: .zero,
+                modifierFlags: flags,
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                subtype: 8,
+                data1: data1,
+                data2: -1
+            ), let cgEvent = nsEvent.cgEvent else {
+                throw CUError(.actionFailed, "Failed to allocate macOS media key event.")
+            }
+            cgEvent.setIntegerValueField(.eventSourceUserData, value: input.watchdog.sessionSyntheticTag)
+            input.watchdog.markSyntheticEvent()
+            cgEvent.post(tap: .cghidEventTap)
+            if isDown { usleep(10_000) }
+        }
+    }
+
+    private func handleSystem(_ args: [String: Any]) throws -> ToolResponse {
+        try checkKillLatch(for: "cu_system")
+        guard let action = (args["action"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !action.isEmpty else {
+            throw CUError(.invalidParams, "cu_system requires 'action'.")
+        }
+        let dryRun = (args["dry_run"] as? Bool) ?? false
+
+        if CUSession.finalSystemActions.contains(action) {
+            throw CUError(
+                .confirmRequired,
+                "System action '\(action)' is classified as final-tier (irreversible or ends your session) and requires explicit human approval.",
+                details: ["action": action, "risk_tier": SecurityPolicy.ActionRiskTier.final.rawValue]
+            )
+        }
+
+        let isLook = (action == "volume_get" || action == "dark_mode_get")
+        let tier: SecurityPolicy.ActionRiskTier = isLook ? .look : .change
+
+        if dryRun {
+            return ToolResponse(payload: [
+                "ok": true,
+                "dry_run": true,
+                "action": action,
+                "risk_tier": tier.rawValue
+            ])
+        }
+
+        var resultText = ""
+        switch action {
+        case "volume_get":
+            resultText = try runOsascriptSimple("output volume of (get volume settings)")
+        case "volume_up":
+            resultText = try runOsascriptSimple("set v to (output volume of (get volume settings)) + 10\nif v > 100 then set v to 100\nset volume output volume v\nreturn v")
+        case "volume_down":
+            resultText = try runOsascriptSimple("set v to (output volume of (get volume settings)) - 10\nif v < 0 then set v to 0\nset volume output volume v\nreturn v")
+        case "volume_set":
+            guard let valStr = args["value"] as? String, let v = Int(valStr), v >= 0, v <= 100 else {
+                throw CUError(.invalidParams, "volume_set requires 'value' integer string in 0..100.")
+            }
+            resultText = try runOsascriptSimple("set volume output volume \(v)\nreturn \(v)")
+        case "mute_toggle":
+            resultText = try runOsascriptSimple("set m to output muted of (get volume settings)\nset volume output muted (not m)\nreturn (not m)")
+        case "dark_mode_get":
+            resultText = try runOsascriptSimple("tell application \"System Events\" to tell appearance preferences to return dark mode")
+        case "dark_mode_toggle":
+            resultText = try runOsascriptSimple("tell application \"System Events\" to tell appearance preferences\nset dark mode to not dark mode\nreturn dark mode\nend tell")
+        case "dark_mode_set":
+            let v = ((args["value"] as? String) ?? "").lowercased()
+            guard v == "on" || v == "off" || v == "true" || v == "false" else {
+                throw CUError(.invalidParams, "dark_mode_set requires value 'on' or 'off'.")
+            }
+            let b = (v == "on" || v == "true") ? "true" : "false"
+            resultText = try runOsascriptSimple("tell application \"System Events\" to tell appearance preferences\nset dark mode to \(b)\nreturn dark mode\nend tell")
+        case "play_pause":
+            try postMediaKey(keyType: 16)
+            resultText = "media_play_pause_sent"
+        case "next_track":
+            try postMediaKey(keyType: 17)
+            resultText = "media_next_sent"
+        case "previous_track":
+            try postMediaKey(keyType: 18)
+            resultText = "media_previous_sent"
+        default:
+            throw CUError(.invalidParams, "Unsupported cu_system action '\(action)'.")
+        }
+
+        audit.record(tool: "cu_system", windowId: nil, bundleId: "com.apple.system", ok: true, method: action, targetSummary: tier.rawValue)
+        return ToolResponse(payload: [
+            "ok": true,
+            "action": action,
+            "risk_tier": tier.rawValue,
+            "value": resultText
+        ])
+    }
+
+    private func handleScript(_ args: [String: Any]) throws -> ToolResponse {
+        guard let code = args["code"] as? String else {
+            throw CUError(.invalidParams, "cu_script requires 'code' string.")
+        }
+        let timeoutMs = (args["timeout_ms"] as? NSNumber)?.intValue ?? 15_000
+        let maxCalls = (args["max_calls"] as? NSNumber)?.intValue ?? 64
+        let resetBefore = (args["reset"] as? Bool) ?? false
+
+        let result = try scriptEngine.execute(
+            code: code,
+            timeoutMs: timeoutMs,
+            maxCalls: maxCalls,
+            resetBefore: resetBefore
+        )
+        audit.record(
+            tool: "cu_script",
+            windowId: scopedWindowId,
+            bundleId: scopedBundleId,
+            ok: true,
+            method: "jsc",
+            targetSummary: "calls=\(result["calls_executed"] ?? 0)"
+        )
+        return ToolResponse(payload: result)
+    }
+
     private func handleRelease(_ args: [String: Any]) async throws -> ToolResponse {
+        input.releaseAllHeldInputs()
+        scriptEngine.reset()
         let reason = (args["reason"] as? String) ?? "session_complete"
         let closeChrome = (args["close_chrome"] as? Bool) ?? true
         let closeAppsParam = args["close_apps"] as? Bool
@@ -1709,6 +1950,7 @@ public final class CUSession {
     }
 
     private func clearScope(markHardKilled: Bool = false) {
+        input.releaseAllHeldInputs()
         foregroundLock.release()
         eventObserver.stop()
         stateLock.lock()
@@ -1783,15 +2025,83 @@ public final class CUSession {
         return (node, el)
     }
 
+    /// Public deterministic check used by tests and pointer input paths to detect live resizes or Stage Manager scaling.
+    public static func validateWindowGeometry(
+        expectedFrame: GlobalRect,
+        liveAXFrame: GlobalRect?,
+        liveServerFrame: GlobalRect?,
+        sizeTolerance: Double = 4.0,
+        serverTolerance: Double = 6.0
+    ) throws {
+        if let axF = liveAXFrame, expectedFrame.width > 0, expectedFrame.height > 0 {
+            if abs(axF.width - expectedFrame.width) > sizeTolerance ||
+                abs(axF.height - expectedFrame.height) > sizeTolerance {
+                throw CUError(
+                    .windowChanged,
+                    "Window size changed from \(Int(expectedFrame.width))x\(Int(expectedFrame.height)) to \(Int(axF.width))x\(Int(axF.height)). Observe fresh state before pointer input."
+                )
+            }
+        }
+        if let axF = liveAXFrame, let srvF = liveServerFrame, axF.width > 0, axF.height > 0, srvF.width > 0, srvF.height > 0 {
+            if abs(axF.width - srvF.width) > serverTolerance ||
+                abs(axF.height - srvF.height) > serverTolerance {
+                throw CUError(
+                    .windowChanged,
+                    "Window AX frame (\(Int(axF.width))x\(Int(axF.height))) disagrees with WindowServer bounds (\(Int(srvF.width))x\(Int(srvF.height))) (e.g. Stage Manager transform). Observe fresh state or use semantic AX actions."
+                )
+            }
+        }
+    }
+
+    private func verifyWindowGeometryUnchanged(
+        scope: (descriptor: WindowDescriptor, axWindow: AXUIElement),
+        beforeSnap: AXSnapshot
+    ) throws {
+        let liveAX = ax.copyFrame(scope.axWindow)
+        let liveSrv = ax.liveWindowServerBounds(scope.descriptor.windowId)
+        try CUSession.validateWindowGeometry(
+            expectedFrame: beforeSnap.windowFrame,
+            liveAXFrame: liveAX,
+            liveServerFrame: liveSrv
+        )
+    }
+
+    /// Map normalized 0..999 thousandths of window bounds to a GlobalPoint without requiring a screenshot image_id.
+    public static func resolveRelativePoint(
+        rx: Double,
+        ry: Double,
+        windowFrame: GlobalRect
+    ) throws -> GlobalPoint {
+        guard windowFrame.width > 0, windowFrame.height > 0 else {
+            throw CUError(.outOfBounds, "Scoped window has zero bounds; cannot resolve relative coordinates.")
+        }
+        guard rx >= 0, rx <= 999, ry >= 0, ry <= 999 else {
+            throw CUError(.outOfBounds, "Relative coordinates must be in 0..999 thousandths (got x=\(rx), y=\(ry)).")
+        }
+        return GlobalPoint(
+            x: windowFrame.x + (rx / 1000.0) * windowFrame.width,
+            y: windowFrame.y + (ry / 1000.0) * windowFrame.height
+        )
+    }
+
     private func resolvePixelTarget(
         args: [String: Any],
         prefix: String,
         scope: (descriptor: WindowDescriptor, axWindow: AXUIElement)
     ) throws -> GlobalPoint {
+        if ((args["relative"] as? Bool) == true),
+           let xNum = args["\(prefix)x"] as? NSNumber,
+           let yNum = args["\(prefix)y"] as? NSNumber {
+            return try CUSession.resolveRelativePoint(
+                rx: xNum.doubleValue,
+                ry: yNum.doubleValue,
+                windowFrame: scope.descriptor.frame
+            )
+        }
         guard let imageId = args["\(prefix)image_id"] as? String,
               let xNum = args["\(prefix)x"] as? NSNumber,
               let yNum = args["\(prefix)y"] as? NSNumber else {
-            throw CUError(.invalidParams, "Provide either '\(prefix)ref' or ('\(prefix)image_id', '\(prefix)x', '\(prefix)y').")
+            throw CUError(.invalidParams, "Provide either '\(prefix)ref', ('\(prefix)x', '\(prefix)y', relative:true), or ('\(prefix)image_id', '\(prefix)x', '\(prefix)y').")
         }
         guard let transform = imageTransforms[imageId] else {
             throw CUError(.staleImage, "Unknown or expired image_id '\(imageId)'. Run cu_observe(mode:'image') first.")

@@ -10,6 +10,88 @@ public enum MouseButtonType: String, Sendable {
     case middle
 }
 
+/// Thread-safe ledger of synthetically held mouse buttons and modifier keys.
+/// Ensures no stuck keys or held mouse buttons survive timeouts, cancels, takeovers, or EOF.
+public final class HeldInputTracker {
+    private let lock = NSLock()
+    private var heldButtons: [MouseButtonType: GlobalPoint] = [:]
+    private var heldModifiers: Set<CGKeyCode> = []
+
+    public init() {}
+
+    public func recordMouseDown(_ button: MouseButtonType, at point: GlobalPoint) {
+        lock.lock()
+        heldButtons[button] = point
+        lock.unlock()
+    }
+
+    public func recordMouseUp(_ button: MouseButtonType) {
+        lock.lock()
+        heldButtons.removeValue(forKey: button)
+        lock.unlock()
+    }
+
+    public func recordModifierDown(_ keyCode: CGKeyCode) {
+        lock.lock()
+        heldModifiers.insert(keyCode)
+        lock.unlock()
+    }
+
+    public func recordModifierUp(_ keyCode: CGKeyCode) {
+        lock.lock()
+        heldModifiers.remove(keyCode)
+        lock.unlock()
+    }
+
+    public func activeCount() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return heldButtons.count + heldModifiers.count
+    }
+
+    @discardableResult
+    public func releaseAll(
+        source: CGEventSource?,
+        watchdog: EventTapWatchdog,
+        postEvents: Bool = true
+    ) -> Int {
+        lock.lock()
+        let buttons = heldButtons
+        let mods = heldModifiers
+        heldButtons.removeAll()
+        heldModifiers.removeAll()
+        lock.unlock()
+
+        let count = buttons.count + mods.count
+        guard postEvents, count > 0 else { return count }
+
+        let fallbackLoc = EventTapWatchdog.liveCursorGlobal().cgPoint
+        for (button, lastPt) in buttons {
+            let (upType, cgButton): (CGEventType, CGMouseButton) = {
+                switch button {
+                case .left: return (.leftMouseUp, .left)
+                case .right: return (.rightMouseUp, .right)
+                case .middle: return (.otherMouseUp, .center)
+                }
+            }()
+            let loc = (lastPt.x == 0 && lastPt.y == 0) ? fallbackLoc : lastPt.cgPoint
+            if let up = CGEvent(mouseEventSource: source, mouseType: upType, mouseCursorPosition: loc, mouseButton: cgButton) {
+                up.setIntegerValueField(.eventSourceUserData, value: watchdog.sessionSyntheticTag)
+                watchdog.markSyntheticEvent()
+                up.post(tap: .cghidEventTap)
+            }
+        }
+        for keyCode in mods {
+            if let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) {
+                up.setIntegerValueField(.eventSourceUserData, value: watchdog.sessionSyntheticTag)
+                watchdog.markSyntheticEvent()
+                up.post(tap: .cghidEventTap)
+            }
+        }
+        return count
+    }
+}
+
 /// Multi-type NSPasteboard snapshot & deterministic restore guard.
 public enum ClipboardGuard {
     public struct Snapshot {
@@ -177,10 +259,16 @@ public enum KeyMap {
 public final class InputEngine {
     private let source: CGEventSource?
     public let watchdog: EventTapWatchdog
+    public let heldInputs = HeldInputTracker()
 
     public init(watchdog: EventTapWatchdog = EventTapWatchdog()) {
         self.source = CGEventSource(stateID: .hidSystemState)
         self.watchdog = watchdog
+    }
+
+    @discardableResult
+    public func releaseAllHeldInputs(postEvents: Bool = true) -> Int {
+        heldInputs.releaseAll(source: source, watchdog: watchdog, postEvents: postEvents)
     }
 
     public func currentCursorGlobal() -> GlobalPoint {
@@ -270,10 +358,12 @@ public final class InputEngine {
                 up.flags = modifiers
             }
             watchdog.markSyntheticEvent(cursor: point)
+            heldInputs.recordMouseDown(button, at: point)
             down.post(tap: .cghidEventTap)
             usleep(6_000)
             watchdog.markSyntheticEvent(cursor: point)
             up.post(tap: .cghidEventTap)
+            heldInputs.recordMouseUp(button)
             if clickIndex < clicks { usleep(20_000) }
         }
 
@@ -324,16 +414,12 @@ public final class InputEngine {
         }
         down.setIntegerValueField(.eventSourceUserData, value: watchdog.sessionSyntheticTag)
         watchdog.markSyntheticEvent(cursor: start)
+        heldInputs.recordMouseDown(.left, at: start)
         down.post(tap: .cghidEventTap)
         var mouseDownActive = true
         defer {
             if mouseDownActive {
-                let endLoc = EventTapWatchdog.liveCursorGlobal().cgPoint
-                if let upFallback = CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: endLoc, mouseButton: .left) {
-                    upFallback.setIntegerValueField(.eventSourceUserData, value: watchdog.sessionSyntheticTag)
-                    watchdog.markSyntheticEvent()
-                    upFallback.post(tap: .cghidEventTap)
-                }
+                heldInputs.releaseAll(source: source, watchdog: watchdog)
             }
         }
         usleep(8_000)
@@ -350,6 +436,7 @@ public final class InputEngine {
             }
             dragEv.setIntegerValueField(.eventSourceUserData, value: watchdog.sessionSyntheticTag)
             watchdog.markSyntheticEvent(cursor: cur)
+            heldInputs.recordMouseDown(.left, at: cur)
             dragEv.post(tap: .cghidEventTap)
             usleep(stepSleepUs)
         }
@@ -360,6 +447,7 @@ public final class InputEngine {
         up.setIntegerValueField(.eventSourceUserData, value: watchdog.sessionSyntheticTag)
         watchdog.markSyntheticEvent(cursor: end)
         up.post(tap: .cghidEventTap)
+        heldInputs.recordMouseUp(.left)
         mouseDownActive = false
 
         if restoreCursor {

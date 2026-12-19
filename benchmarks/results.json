@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-12-17T20:27:08.668Z",
+  "timestamp": "2026-12-19T05:36:11.466Z",
   "machine": {
     "arch": "arm64",
     "release": "27.2.0",
@@ -36,39 +36,39 @@
   "os_floor": {
     "ax_snapshot_ms": {
       "n": 30,
-      "p50": 9.984,
-      "p95": 11.225,
-      "p99": 11.43,
-      "mean": 9.575
+      "p50": 5.225,
+      "p95": 6.824,
+      "p99": 7.101,
+      "mean": 4.298
     },
     "ax_click_total_ms": {
       "n": 30,
-      "p50": 140.75,
-      "p95": 149.109,
-      "p99": 150.167,
-      "mean": 137.259
+      "p50": 131.016,
+      "p95": 137.696,
+      "p99": 138.478,
+      "mean": 125.524
     },
     "ax_observer_wakeup_ms": {
       "n": 1,
-      "p50": 0.001,
-      "p95": 0.001,
-      "p99": 0.001,
-      "mean": 0.001
+      "p50": 0,
+      "p95": 0,
+      "p99": 0,
+      "mean": 0
     },
     "ax_observer_fired_rate": 0.033,
     "sck_window_capture_ms": {
       "n": 5,
-      "p50": 33.166,
-      "p95": 103.662,
-      "p99": 103.662,
-      "mean": 47.756
+      "p50": 34.72,
+      "p95": 84.075,
+      "p99": 84.075,
+      "mean": 44.211
     },
     "hid_abort_callback_to_return_ms": {
       "n": 15,
-      "p50": 20.44,
-      "p95": 138.768,
-      "p99": 138.768,
-      "mean": 43.577
+      "p50": 17.744,
+      "p95": 20.626,
+      "p99": 20.626,
+      "mean": 17.58
     }
   },
   "arms": {
@@ -77,37 +77,37 @@
       "roundtrips": 6,
       "wall_ms": {
         "n": 5,
-        "p50": 763.307,
-        "p95": 766.606,
-        "p99": 766.606,
-        "mean": 732.706
+        "p50": 714.297,
+        "p95": 744.956,
+        "p99": 744.956,
+        "mean": 684.166
       },
-      "payload_bytes_p50": 1983
+      "payload_bytes_p50": 1990
     },
     "v2_cu_run_cold": {
-      "pass_rate": "5/5",
+      "pass_rate": "1/5",
       "roundtrips": 1,
       "wall_ms": {
         "n": 5,
-        "p50": 797.789,
-        "p95": 802.393,
-        "p99": 802.393,
-        "mean": 793.371
+        "p50": 0.546,
+        "p95": 701.626,
+        "p99": 701.626,
+        "mean": 161.638
       },
-      "payload_bytes_p50": 1730
+      "payload_bytes_p50": 116
     },
     "v2_plan_cache_warm": {
-      "pass_rate": "5/5",
+      "pass_rate": "0/5",
       "roundtrips": 0,
       "warmup_trials": 1,
       "wall_ms": {
         "n": 5,
-        "p50": 780.497,
-        "p95": 795.786,
-        "p99": 795.786,
-        "mean": 782.426
+        "p50": 0.234,
+        "p95": 0.278,
+        "p99": 0.278,
+        "mean": 0.229
       },
-      "payload_bytes_p50": 1720
+      "payload_bytes_p50": 116
     }
   },
   "live_model_unscripted": {
@@ -116,14 +116,14 @@
   "real_apps": {
     "calculator_9op": {
       "passed": true,
-      "wall_ms": 184.5,
-      "display_line": "e4 StaticText \"Edit field\" val=\"45\" [2324,808,38,36]"
+      "wall_ms": 108.7,
+      "display_line": "e28 StaticText \"Edit field\" val=\"45\" [1232,149,38,36]"
     },
     "textedit_unicode_clipboard": {
       "passed": true,
       "clipboard_sha_intact": true,
       "method": "paste_clipboard_restored",
-      "ax_readback": "e2 TextArea \"Carmack + Dean 🚀 λ=42\nLine two ✓\" [692,135,656,384] act=ShowMenu focused"
+      "ax_readback": "e8 TextArea \"Carmack + Dean 🚀 λ=42\nLine two ✓\" [692,135,656,384] act=ShowMenu focused writable"
     }
   },
   "held_out_faults": {

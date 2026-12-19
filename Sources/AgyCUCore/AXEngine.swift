@@ -50,6 +50,8 @@ public struct AXNodeInfo: Sendable {
     public let enabled: Bool
     public let focused: Bool
     public let isSecret: Bool
+    public let writable: Bool
+    public let shortcut: String
     public let frame: GlobalRect
     public let actions: [String]
 
@@ -65,6 +67,8 @@ public struct AXNodeInfo: Sendable {
         enabled: Bool,
         focused: Bool,
         isSecret: Bool,
+        writable: Bool = false,
+        shortcut: String = "",
         frame: GlobalRect,
         actions: [String]
     ) {
@@ -79,6 +83,8 @@ public struct AXNodeInfo: Sendable {
         self.enabled = enabled
         self.focused = focused
         self.isSecret = isSecret
+        self.writable = writable
+        self.shortcut = shortcut
         self.frame = frame
         self.actions = actions
     }
@@ -113,6 +119,8 @@ public struct AXNodeInfo: Sendable {
         }
         if !enabled { parts.append("disabled") }
         if focused { parts.append("focused") }
+        if writable && !isSecret { parts.append("writable") }
+        if !shortcut.isEmpty && !isSecret { parts.append("key=\(shortcut)") }
         if isSecret { parts.append("SECRET") }
         return parts.joined(separator: " ")
     }
@@ -128,6 +136,8 @@ public struct AXNodeInfo: Sendable {
             "value": isSecret ? "<REDACTED>" : valueText,
             "enabled": enabled,
             "focused": focused,
+            "writable": writable && !isSecret,
+            "shortcut": isSecret ? "" : shortcut,
             "is_secret": isSecret,
             "frame": frame.toArray(),
             "actions": actions
@@ -444,6 +454,10 @@ public final class AXEngine {
         )
     }
 
+    public func liveWindowServerBounds(_ windowId: CGWindowID) -> GlobalRect? {
+        windowBoundsFromWindowServer(windowId)
+    }
+
     private func windowBoundsFromWindowServer(_ windowId: CGWindowID) -> GlobalRect? {
         let opts: CGWindowListOption = [.optionIncludingWindow]
         guard let list = CGWindowListCopyWindowInfo(opts, windowId) as? [[String: Any]],
@@ -651,6 +665,111 @@ public final class AXEngine {
     }
 
     /// Capture a bounded semantic AX snapshot of the target window (or optional `rootElement` such as an `AXSheet`).
+    private static let writableCheckRoles: Set<String> = [
+        "AXTextField", "AXTextArea", "AXComboBox", "AXSlider",
+        "AXIncrementor", "AXCheckBox", "AXPopUpButton", "AXSearchField"
+    ]
+
+    // OpenDive (fastcu) inspired pruning sets for BFS clip-rect-pruned AX traversal
+    private static let noDescendRoles: Set<String> = [
+        "AXScrollBar", "AXStaticText", "AXTextField", "AXTextArea", "AXImage",
+        "AXSlider", "AXValueIndicator", "AXColumn", "AXComboBox", "AXIncrementor",
+        "AXProgressIndicator", "AXBusyIndicator", "AXRuler", "AXSplitter", "AXGrowArea"
+    ]
+    private static let labelBearingRoles: Set<String> = [
+        "AXButton", "AXLink", "AXCheckBox", "AXRadioButton", "AXDisclosureTriangle"
+    ]
+    private static let clipContainerRoles: Set<String> = [
+        "AXWindow", "AXScrollArea", "AXSheet", "AXDrawer", "AXPopover"
+    ]
+    private static let visibleRowsParents: Set<String> = ["AXTable", "AXOutline"]
+    private static let visibleChildrenParents: Set<String> = ["AXList", "AXBrowser", "AXGrid"]
+
+    public static func shouldPruneDescend(role: String, title: String, description: String) -> Bool {
+        if noDescendRoles.contains(role) { return true }
+        if labelBearingRoles.contains(role) && (!title.isEmpty || !description.isEmpty) {
+            return true
+        }
+        return false
+    }
+
+    public static func intersectClipRect(_ a: GlobalRect?, _ b: GlobalRect?) -> GlobalRect? {
+        guard let a else { return b }
+        guard let b else { return a }
+        let x0 = max(a.x, b.x)
+        let y0 = max(a.y, b.y)
+        let x1 = min(a.maxX, b.maxX)
+        let y1 = min(a.maxY, b.maxY)
+        return GlobalRect(x: x0, y: y0, width: max(0, x1 - x0), height: max(0, y1 - y0))
+    }
+
+    /// Decode macOS AXMenuItem keyboard shortcut attributes (adapted from OpenDive fastcu/mac/shortcuts.py).
+    public static func decodeMenuShortcut(
+        cmdChar: String?,
+        cmdModifiers: Int?,
+        virtualKey: Int?,
+        glyph: Int?
+    ) -> String {
+        let charNames: [String: String] = [
+            " ": "space", "\r": "return", "\n": "return", "\u{03}": "enter", "\t": "tab",
+            "\u{1b}": "esc", "\u{7f}": "delete", "\u{08}": "delete",
+            "←": "left", "→": "right", "↑": "up", "↓": "down",
+            "⇥": "tab", "↩": "return", "⌫": "delete", "⌦": "forward-delete", "⎋": "esc"
+        ]
+        let glyphNames: [Int: String] = [
+            0x02: "tab", 0x03: "tab", 0x04: "enter", 0x09: "space", 0x0A: "forward-delete",
+            0x0B: "return", 0x1B: "esc", 0x62: "home", 0x63: "up", 0x64: "left",
+            0x65: "right", 0x66: "down", 0x68: "pageup", 0x69: "end", 0x6B: "pagedown",
+            0x6F: "f1", 0x70: "f2", 0x71: "f3", 0x72: "f4", 0x73: "f5", 0x74: "f6",
+            0x75: "f7", 0x76: "f8", 0x77: "f9", 0x78: "f10", 0x79: "f11", 0x7A: "f12"
+        ]
+        let vkeyNames: [Int: String] = [
+            36: "return", 48: "tab", 49: "space", 51: "delete", 53: "esc",
+            115: "home", 116: "pageup", 117: "forward-delete", 119: "end", 121: "pagedown",
+            123: "left", 124: "right", 125: "down", 126: "up",
+            122: "f1", 120: "f2", 99: "f3", 118: "f4", 96: "f5", 97: "f6",
+            98: "f7", 100: "f8", 101: "f9", 109: "f10", 103: "f11", 111: "f12"
+        ]
+
+        var keyName = ""
+        if let c = cmdChar, !c.isEmpty {
+            if let mapped = charNames[c] {
+                keyName = mapped
+            } else if let scalar = c.unicodeScalars.first, c.count == 1, scalar.value >= 0xF700 && scalar.value <= 0xF8FF {
+                switch scalar.value {
+                case 0xF700: keyName = "up"
+                case 0xF701: keyName = "down"
+                case 0xF702: keyName = "left"
+                case 0xF703: keyName = "right"
+                case 0xF728: keyName = "forward-delete"
+                case 0xF729: keyName = "home"
+                case 0xF72B: keyName = "end"
+                case 0xF72C: keyName = "pageup"
+                case 0xF72D: keyName = "pagedown"
+                default: break
+                }
+            } else {
+                keyName = c.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            }
+        }
+        if keyName.isEmpty, let g = glyph, let mapped = glyphNames[g] {
+            keyName = mapped
+        }
+        if keyName.isEmpty, let k = virtualKey, let mapped = vkeyNames[k] {
+            keyName = mapped
+        }
+        guard !keyName.isEmpty else { return "" }
+
+        let mods = cmdModifiers ?? 0
+        var parts: [String] = []
+        if (mods & 4) != 0 { parts.append("ctrl") }
+        if (mods & 8) == 0 { parts.append("cmd") }
+        if (mods & 2) != 0 { parts.append("opt") }
+        if (mods & 1) != 0 { parts.append("shift") }
+        parts.append(keyName)
+        return parts.joined(separator: "+")
+    }
+
     public func captureSnapshot(
         windowId: CGWindowID,
         pid: pid_t,
@@ -662,6 +781,7 @@ public final class AXEngine {
         enableEnhancedUI: Bool = false,
         webOnly: Bool = false,
         isBrowser: Bool = false,
+        includeMenus: Bool = false,
         rootElement: AXUIElement? = nil
     ) -> AXSnapshot {
         let appEl = AXUIElementCreateApplication(pid)
@@ -726,14 +846,25 @@ public final class AXEngine {
             kAXSizeAttribute as CFString
         ]
 
-        var stack: [(AXUIElement, Int, String)]
+        var queue: [(AXUIElement, Int, String, GlobalRect?)] = []
         if let customRoot = rootElement {
-            stack = [(customRoot, 1, "sheet")]
+            queue.append((customRoot, 1, "sheet", nil))
         } else {
-            stack = webRoot.map { [($0, 0, "web")] } ?? [(axWindow, 0, "0")]
+            let rootEl = webRoot ?? axWindow
+            let rootTag = webRoot != nil ? "web" : "0"
+            let initClip = (windowFrame.width > 0 && windowFrame.height > 0) ? windowFrame : nil
+            queue.append((rootEl, 0, rootTag, initClip))
+            if includeMenus,
+               let menuBarObj = copyAttribute(appEl, kAXMenuBarAttribute),
+               CFGetTypeID(menuBarObj) == AXUIElementGetTypeID() {
+                queue.append((menuBarObj as! AXUIElement, 1, "menu", nil))
+            }
         }
 
-        while let (el, depth, pathTag) = stack.popLast() {
+        var head = 0
+        while head < queue.count {
+            let (el, depth, pathTag, clipRect) = queue[head]
+            head += 1
             visited += 1
             if visited > maxVisited || nodes.count >= maxNodes {
                 truncated = true
@@ -753,6 +884,13 @@ public final class AXEngine {
             let elFrame = frameFromAttributes(posVal: attrs[kAXPositionAttribute], sizeVal: attrs[kAXSizeAttribute]) ?? GlobalRect(x: 0, y: 0, width: 0, height: 0)
             let mightBeInteractive = AXEngine.interactiveRoles.contains(role) || (!AXEngine.displayRoles.contains(role) && role != "AXGroup" && role != "AXScrollArea" && role != "AXWindow")
             let actions = (mightBeInteractive || verbose) ? copyActionNames(el) : []
+
+            let isMenuNode = pathTag.hasPrefix("menu") || role == "AXMenuBarItem" || role == "AXMenuItem"
+            // Clip-rect pruning: skip offscreen non-menu subtrees cleanly
+            if !isMenuNode, depth > 0, elFrame.width > 0, elFrame.height > 0,
+               let clip = clipRect, !elFrame.intersects(clip) {
+                continue
+            }
 
             if urlHint == nil, role == "AXWebArea" {
                 if let urlObj = copyAttribute(el, kAXURLAttribute) as? URL {
@@ -791,10 +929,10 @@ public final class AXEngine {
             let hasLabel = !title.isEmpty || !desc.isEmpty || (!rawValue.isEmpty && !isSecret)
             let isInteractive = AXEngine.interactiveRoles.contains(role) || !actions.isEmpty
             let isDisplay = AXEngine.displayRoles.contains(role) && hasLabel
-            let onScreen = elFrame.width >= 2 && elFrame.height >= 2 &&
-                (windowFrame.width == 0 || elFrame.intersects(windowFrame))
+            let onScreen = isMenuNode || (elFrame.width >= 2 && elFrame.height >= 2 &&
+                (windowFrame.width == 0 || elFrame.intersects(windowFrame)))
 
-            let includeByKind = depth > 0 && onScreen && (role == kAXSheetRole || (verbose ? (isInteractive || isDisplay || hasLabel) : (isInteractive || isDisplay)))
+            let includeByKind = depth > 0 && onScreen && (role == kAXSheetRole || isMenuNode || (verbose ? (isInteractive || isDisplay || hasLabel) : (isInteractive || isDisplay)))
 
             var matchesQuery = true
             if hasQuery, let q = queryLower {
@@ -805,6 +943,26 @@ public final class AXEngine {
             }
 
             if includeByKind && matchesQuery {
+                var isWritable = false
+                if !isSecret && AXEngine.writableCheckRoles.contains(role) {
+                    var settable: DarwinBoolean = false
+                    if AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable) == .success {
+                        isWritable = settable.boolValue
+                    }
+                }
+                var decodedShortcut = ""
+                if role == "AXMenuItem" {
+                    let cmdChar = copyAttribute(el, "AXMenuItemCmdChar") as? String
+                    let cmdMods = (copyAttribute(el, "AXMenuItemCmdModifiers") as? NSNumber)?.intValue
+                    let vKey = (copyAttribute(el, "AXMenuItemCmdVirtualKey") as? NSNumber)?.intValue
+                    let glyph = (copyAttribute(el, "AXMenuItemCmdGlyph") as? NSNumber)?.intValue
+                    decodedShortcut = AXEngine.decodeMenuShortcut(
+                        cmdChar: cmdChar,
+                        cmdModifiers: cmdMods,
+                        virtualKey: vKey,
+                        glyph: glyph
+                    )
+                }
                 refCounter += 1
                 let ref = "e\(refCounter)"
                 let fp = "\(role)|\(title)|\(desc)|\(pathTag)"
@@ -820,6 +978,8 @@ public final class AXEngine {
                     enabled: enabled,
                     focused: isFocused,
                     isSecret: isSecret,
+                    writable: isWritable,
+                    shortcut: decodedShortcut,
                     frame: elFrame,
                     actions: actions
                 )
@@ -830,11 +990,26 @@ public final class AXEngine {
                 }
             }
 
-            if depth < maxDepth {
-                if let children = copyAttribute(el, kAXChildrenAttribute) as? [AXUIElement], !children.isEmpty {
+            if depth < maxDepth && (isMenuNode || !AXEngine.shouldPruneDescend(role: role, title: title, description: desc)) {
+                let nextClip: GlobalRect? = (!isMenuNode && AXEngine.clipContainerRoles.contains(role) && elFrame.width > 0 && elFrame.height > 0)
+                    ? AXEngine.intersectClipRect(clipRect, elFrame)
+                    : clipRect
+
+                var childrenOpt: [AXUIElement]?
+                if AXEngine.visibleRowsParents.contains(role),
+                   let vis = copyAttribute(el, "AXVisibleRows") as? [AXUIElement], !vis.isEmpty {
+                    childrenOpt = vis
+                } else if AXEngine.visibleChildrenParents.contains(role),
+                          let vis = copyAttribute(el, "AXVisibleChildren") as? [AXUIElement], !vis.isEmpty {
+                    childrenOpt = vis
+                } else {
+                    childrenOpt = copyAttribute(el, kAXChildrenAttribute) as? [AXUIElement]
+                }
+
+                if let children = childrenOpt, !children.isEmpty {
                     let limit = min(children.count, 120)
-                    for idx in stride(from: limit - 1, through: 0, by: -1) {
-                        stack.append((children[idx], depth + 1, "\(pathTag).\(idx)"))
+                    for idx in 0..<limit {
+                        queue.append((children[idx], depth + 1, "\(pathTag).\(idx)", nextClip))
                     }
                 }
             }
@@ -982,6 +1157,31 @@ public final class AXEngine {
         for (action, methodName) in [(kAXPressAction, "ax_press"), (kAXConfirmAction, "ax_confirm"), (kAXPickAction, "ax_pick")] {
             if availableActions.contains(action), AXUIElementPerformAction(el, action as CFString) == .success {
                 return methodName
+            }
+        }
+        return nil
+    }
+
+    /// Invoke a specific advertised Accessibility action (e.g. AXShowMenu, AXIncrement, AXConfirm).
+    public func performAction(_ el: AXUIElement, named rawAction: String, availableActions: [String]) -> String? {
+        let trimmed = rawAction.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+        let withPrefixLower = lower.hasPrefix("ax") ? lower : "ax" + lower
+
+        var candidates: [String] = []
+        if let exact = availableActions.first(where: { $0.lowercased() == lower || $0.lowercased() == withPrefixLower }) {
+            candidates.append(exact)
+        }
+        candidates.append(trimmed)
+        if !trimmed.hasPrefix("AX") {
+            candidates.append("AX" + trimmed)
+        }
+
+        var seen = Set<String>()
+        for candidate in candidates where seen.insert(candidate).inserted {
+            if AXUIElementPerformAction(el, candidate as CFString) == .success {
+                return candidate
             }
         }
         return nil

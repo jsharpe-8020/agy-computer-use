@@ -62,4 +62,4 @@ echo "  1. macOS TCC permissions (Accessibility, Screen Recording, Input Monitor
 echo "     the launching host app (e.g., Antigravity, Rex, Terminal, iTerm2, Ghostty, Cursor, VS Code)."
 echo "  2. In Google Chrome, enable: View -> Developer -> Allow JavaScript from Apple Events."
 echo "  3. Add the 4-line routing rule from docs/AUTO_ROUTING.md so your agent uses agy-cu automatically."
-echo "  4. Restart / open a fresh agent session to load all 14 MCP tools (including cu_chrome & cu_file_pick)."
+echo "  4. Restart / open a fresh agent session to load all 16 MCP tools (including cu_script, cu_system, cu_chrome & cu_file_pick)."

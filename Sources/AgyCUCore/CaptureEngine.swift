@@ -38,10 +38,27 @@ public struct CaptureResult {
 
 /// Window-targeted ScreenCaptureKit capture, secret-rect pixel redaction, grid overlay, and Apple Vision OCR.
 public final class CaptureEngine {
+    private let slotLock = NSLock()
+    private var captureInFlight = false
+
     public init() {}
 
     public func hasScreenRecordingPermission() -> Bool {
         CGPreflightScreenCaptureAccess()
+    }
+
+    public func tryAcquireCaptureSlot() -> Bool {
+        slotLock.lock()
+        defer { slotLock.unlock() }
+        if captureInFlight { return false }
+        captureInFlight = true
+        return true
+    }
+
+    public func releaseCaptureSlot() {
+        slotLock.lock()
+        captureInFlight = false
+        slotLock.unlock()
     }
 
     /// Capture the target window (or an ROI within it), redact secret rects, resize to `maxEdge`, optionally draw grid, and save/encode.
@@ -67,6 +84,13 @@ public final class CaptureEngine {
                 ]
             )
         }
+        guard tryAcquireCaptureSlot() else {
+            throw CUError(
+                .captureBusy,
+                "A ScreenCaptureKit capture is already in progress; retry after it settles."
+            )
+        }
+        defer { releaseCaptureSlot() }
 
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard let scWindow = content.windows.first(where: { $0.windowID == windowId }) else {

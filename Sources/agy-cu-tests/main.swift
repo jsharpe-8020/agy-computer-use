@@ -408,7 +408,7 @@ private func runMCPProtocolTest() async {
 
     let initLine = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}"
     let initResp = await server.handleJSONLine(initLine) ?? ""
-    check(initResp.contains("\"protocolVersion\":\"2024-11-05\"") && initResp.contains("agy-cu") && initResp.contains("2.4.0"), "MCP initialize responds cleanly with v2.4.0")
+    check(initResp.contains("\"protocolVersion\":\"2024-11-05\"") && initResp.contains("agy-cu") && initResp.contains("2.5.0"), "MCP initialize responds cleanly with v2.5.0")
 
     let listLine = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}"
     let listResp = await server.handleJSONLine(listLine) ?? ""
@@ -417,7 +417,7 @@ private func runMCPProtocolTest() async {
        let result = obj["result"] as? [String: Any],
        let tools = result["tools"] as? [[String: Any]] {
         let names = Set(tools.compactMap { $0["name"] as? String })
-        check(tools.count == 14 && names.contains("cu_run") && names.contains("cu_chrome") && names.contains("cu_file_pick"), "MCP tools/list returns all 14 tools including cu_run, cu_chrome, and cu_file_pick (got \(tools.count))")
+        check(tools.count == 16 && names.contains("cu_run") && names.contains("cu_chrome") && names.contains("cu_file_pick") && names.contains("cu_script") && names.contains("cu_system"), "MCP tools/list returns all 16 tools including cu_run, cu_chrome, cu_file_pick, cu_script, and cu_system (got \(tools.count))")
         let scopeSchema = (tools.first(where: { ($0["name"] as? String) == "cu_scope" })?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]
         let chromeProps = ((tools.first(where: { ($0["name"] as? String) == "cu_chrome" })?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]) ?? [:]
         let chromeActionEnum = (chromeProps["action"] as? [String: Any])?["enum"] as? [String] ?? []
@@ -1112,7 +1112,7 @@ private func runV23AuditFixTests() async {
               let obj = JSONCodec.parseObject(data) else { return nil }
         return obj["version"] as? String
     }()
-    check(pluginVer == "2.4.0", "plugin/plugin.json declares version 2.4.0")
+    check(pluginVer == "2.5.0", "plugin/plugin.json declares version 2.5.0")
 }
 
 private func runV24LifecycleAndHardeningTests() async {
@@ -1250,11 +1250,11 @@ private func runV24LifecycleAndHardeningTests() async {
     let appsActions = ((appsProps["action"] as? [String: Any])?["enum"] as? [String]) ?? []
     let releaseProps = ((toolMap["cu_release"]?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]) ?? [:]
     check(
-        MCPServer.serverVersion == "2.4.0" &&
+        MCPServer.serverVersion == "2.5.0" &&
         chromeActions.contains("new_window") && chromeActions.contains("close_tab") && chromeActions.contains("close_window") &&
         appsActions.contains("close") &&
         releaseProps["close_chrome"] != nil && releaseProps["close_apps"] != nil,
-        "MCPServer v2.4.0 tool definitions expose lifecycle actions and release controls"
+        "MCPServer v2.5.0 tool definitions expose lifecycle actions and release controls"
     )
 
     let concurrentSess = CUSession(foregroundLockPath: (tmpDir as NSString).appendingPathComponent("conc-fg.lock"), startEventTap: false)
@@ -1369,6 +1369,211 @@ private func runV24LifecycleAndHardeningTests() async {
     check(userAddedWinBlocked, "cu_apps(close, scope:'app') refuses terminating app with user-opened windows without allow_unowned")
 }
 
+func runV25ScriptAndCarmackTests() async {
+    // 1. Tool schema surface (15 tools)
+    let defs = MCPServer.toolDefinitions
+    let names = Set(defs.compactMap { $0["name"] as? String })
+    check(MCPServer.serverVersion == "2.5.0", "MCPServer.serverVersion bumped to 2.5.0")
+    check(defs.count == 16 && names.contains("cu_script") && names.contains("cu_system"), "MCP exposes 16 tools including cu_script and cu_system")
+    let obsProps = ((defs.first { ($0["name"] as? String) == "cu_observe" }?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]) ?? [:]
+    check(obsProps["diff"] != nil && obsProps["include_menus"] != nil, "cu_observe schema exposes diff and include_menus")
+    let clkProps = ((defs.first { ($0["name"] as? String) == "cu_click" }?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]) ?? [:]
+    check(clkProps["ax_action"] != nil && clkProps["relative"] != nil, "cu_click schema exposes ax_action and relative")
+
+    // 2. cu_script via real CUSession (arithmetic, inspect, state persistence, reset, bridge, recursion, hard denylist, sandbox, syntax, timeout, max_calls)
+    let session = CUSession()
+    let r1 = await session.callTool(name: "cu_script", args: [
+        "code": "globalThis.counter = 41; inspect({ ok: true, note: 'hi' }); return globalThis.counter + 1;"
+    ])
+    check(!r1.isError && (r1.payload["result"] as? NSNumber)?.intValue == 42, "cu_script evaluates arithmetic and top-level return")
+    check((r1.payload["inspected"] as? [Any])?.count == 1, "cu_script captures inspect() outputs")
+
+    let r2 = await session.callTool(name: "cu_script", args: [
+        "code": "globalThis.counter += 10; return globalThis.counter;"
+    ])
+    check(!r2.isError && (r2.payload["result"] as? NSNumber)?.intValue == 51, "cu_script persists globalThis state across calls")
+
+    let rReset = await session.callTool(name: "cu_script", args: [
+        "reset": true,
+        "code": "return typeof globalThis.counter;"
+    ])
+    check(!rReset.isError && (rReset.payload["result"] as? String) == "undefined", "cu_script reset:true clears persistent context")
+
+    let rStatus = await session.callTool(name: "cu_script", args: [
+        "code": "const s = cu.status(); return s.version;"
+    ])
+    check(!rStatus.isError && (rStatus.payload["result"] as? String) == "2.5.0", "cu_script cu.status() bridge returns v2.5.0")
+
+    let rRecurse = await session.callTool(name: "cu_script", args: [
+        "code": "return cu.call('cu_script', { code: 'return 1;' });"
+    ])
+    check(rRecurse.isError && (rRecurse.payload["error_code"] as? String) == CUErrorCode.invalidParams.rawValue, "cu_script blocks recursive cu_script calls")
+
+    let rDenied = await session.callTool(name: "cu_script", args: [
+        "code": "cu.apps({ action: 'open', bundle_id: 'com.apple.systempreferences' }); return 'bypassed';"
+    ])
+    check(rDenied.isError && (rDenied.payload["error_code"] as? String) == CUErrorCode.deniedApp.rawValue, "cu_script enforces immutable hard denylist (DENIED_APP)")
+
+    let rSandbox = await session.callTool(name: "cu_script", args: [
+        "code": "return { req: typeof require, proc: typeof process, fs: typeof fs };"
+    ])
+    let sb = (rSandbox.payload["result"] as? [String: Any]) ?? [:]
+    check(!rSandbox.isError && (sb["req"] as? String) == "undefined" && (sb["proc"] as? String) == "undefined", "cu_script JSC sandbox omits require/process")
+
+    let rSyntax = await session.callTool(name: "cu_script", args: [
+        "code": "const broken = {;"
+    ])
+    check(rSyntax.isError && (rSyntax.payload["error_code"] as? String) == CUErrorCode.scriptError.rawValue, "cu_script maps syntax errors to SCRIPT_ERROR")
+
+    let rMaxCalls = await session.callTool(name: "cu_script", args: [
+        "max_calls": 2,
+        "code": "cu.status(); cu.status(); cu.status(); return 'over';"
+    ])
+    check(rMaxCalls.isError && (rMaxCalls.payload["error_code"] as? String) == CUErrorCode.scriptTimeout.rawValue, "cu_script enforces max_calls budget")
+
+    let rTimeout = await session.callTool(name: "cu_script", args: [
+        "timeout_ms": 150,
+        "code": "while (true) {}"
+    ])
+    check(rTimeout.isError && (rTimeout.payload["error_code"] as? String) == CUErrorCode.scriptTimeout.rawValue, "cu_script times out infinite loop cleanly")
+
+    let rPostTimeout = await session.callTool(name: "cu_script", args: [
+        "code": "return 7 * 7;"
+    ])
+    check(!rPostTimeout.isError && (rPostTimeout.payload["result"] as? NSNumber)?.intValue == 49, "cu_script recovers cleanly after timeout reset")
+
+    // 3. AXNodeInfo writable flag
+    let wNode = AXNodeInfo(
+        ref: "e1", fingerprint: "fp1", role: "AXTextField", subrole: nil,
+        title: "Name", descriptionText: "", valueText: "abc",
+        enabled: true, focused: false, isSecret: false, writable: true,
+        frame: CoordinateSpace.globalRect(x: 0, y: 0, width: 100, height: 24), actions: ["AXPress"]
+    )
+    check(wNode.compactLine.contains("writable") && (wNode.toDict()["writable"] as? Bool) == true, "AXNodeInfo surfaces writable flag in compactLine and toDict")
+
+    let sNode = AXNodeInfo(
+        ref: "e2", fingerprint: "fp2", role: "AXTextField", subrole: "AXSecureTextField",
+        title: "Password", descriptionText: "", valueText: "<REDACTED>",
+        enabled: true, focused: false, isSecret: true, writable: true,
+        frame: CoordinateSpace.globalRect(x: 0, y: 0, width: 100, height: 24), actions: []
+    )
+    check(!sNode.compactLine.contains("writable") && (sNode.toDict()["writable"] as? Bool) == false, "AXNodeInfo suppresses writable flag on secret fields")
+
+    // 4. HeldInputTracker cleanup
+    let tracker = HeldInputTracker()
+    tracker.recordMouseDown(.left, at: CoordinateSpace.globalPoint(x: 10, y: 10))
+    tracker.recordModifierDown(55)
+    check(tracker.activeCount() == 2, "HeldInputTracker tracks held mouse button and modifier")
+    let released = tracker.releaseAll(source: nil, watchdog: EventTapWatchdog(), postEvents: false)
+    check(released == 2 && tracker.activeCount() == 0, "HeldInputTracker releaseAll clears all held inputs")
+
+    // 5. WINDOW_CHANGED geometry guard
+    var noErrorOnTranslate = true
+    do {
+        try CUSession.validateWindowGeometry(
+            expectedFrame: CoordinateSpace.globalRect(x: 10, y: 10, width: 800, height: 600),
+            liveAXFrame: CoordinateSpace.globalRect(x: 200, y: 150, width: 800, height: 600),
+            liveServerFrame: CoordinateSpace.globalRect(x: 200, y: 150, width: 800, height: 600)
+        )
+    } catch { noErrorOnTranslate = false }
+    check(noErrorOnTranslate, "validateWindowGeometry permits pure window translation")
+
+    var resizeBlocked = false
+    do {
+        try CUSession.validateWindowGeometry(
+            expectedFrame: CoordinateSpace.globalRect(x: 10, y: 10, width: 800, height: 600),
+            liveAXFrame: CoordinateSpace.globalRect(x: 10, y: 10, width: 920, height: 600),
+            liveServerFrame: CoordinateSpace.globalRect(x: 10, y: 10, width: 920, height: 600)
+        )
+    } catch let err as CUError { resizeBlocked = (err.code == .windowChanged) } catch {}
+    check(resizeBlocked, "validateWindowGeometry throws WINDOW_CHANGED on window resize")
+
+    var stageMgrBlocked = false
+    do {
+        try CUSession.validateWindowGeometry(
+            expectedFrame: CoordinateSpace.globalRect(x: 10, y: 10, width: 800, height: 600),
+            liveAXFrame: CoordinateSpace.globalRect(x: 10, y: 10, width: 800, height: 600),
+            liveServerFrame: CoordinateSpace.globalRect(x: 10, y: 10, width: 620, height: 465)
+        )
+    } catch let err as CUError { stageMgrBlocked = (err.code == .windowChanged) } catch {}
+    check(stageMgrBlocked, "validateWindowGeometry throws WINDOW_CHANGED on AX vs WindowServer mismatch")
+
+    // 6. Relative 0..999 coordinates
+    let rp = try? CUSession.resolveRelativePoint(rx: 500, ry: 250, windowFrame: CoordinateSpace.globalRect(x: 100, y: 200, width: 800, height: 400))
+    check(rp != nil && abs(rp!.x - 500) < 0.01 && abs(rp!.y - 300) < 0.01, "resolveRelativePoint maps 500,250 to exact window center-top")
+    var relOutOfBounds = false
+    do {
+        _ = try CUSession.resolveRelativePoint(rx: 1000, ry: 50, windowFrame: CoordinateSpace.globalRect(x: 0, y: 0, width: 500, height: 500))
+    } catch let err as CUError { relOutOfBounds = (err.code == .outOfBounds) } catch {}
+    check(relOutOfBounds, "resolveRelativePoint rejects out-of-range coordinates (1000)")
+
+    // 7. CaptureEngine CAPTURE_BUSY single-slot guard
+    let cap = CaptureEngine()
+    check(cap.tryAcquireCaptureSlot(), "CaptureEngine acquires idle slot")
+    check(!cap.tryAcquireCaptureSlot(), "CaptureEngine rejects concurrent slot acquisition (CAPTURE_BUSY)")
+    cap.releaseCaptureSlot()
+    check(cap.tryAcquireCaptureSlot(), "CaptureEngine releases slot cleanly")
+    cap.releaseCaptureSlot()
+}
+
+func runV25OpenDiveFastCUTests() async {
+    // 1. Menu shortcut decoding
+    check(AXEngine.decodeMenuShortcut(cmdChar: "S", cmdModifiers: 0, virtualKey: nil, glyph: nil) == "cmd+s", "decodeMenuShortcut decodes cmd+s")
+    check(AXEngine.decodeMenuShortcut(cmdChar: "N", cmdModifiers: 1, virtualKey: nil, glyph: nil) == "cmd+shift+n", "decodeMenuShortcut decodes cmd+shift+n")
+    check(AXEngine.decodeMenuShortcut(cmdChar: "F", cmdModifiers: 4, virtualKey: nil, glyph: nil) == "ctrl+cmd+f", "decodeMenuShortcut decodes ctrl+cmd+f")
+    check(AXEngine.decodeMenuShortcut(cmdChar: "X", cmdModifiers: 8, virtualKey: nil, glyph: nil) == "x", "decodeMenuShortcut honors no-command bit 8")
+    check(AXEngine.decodeMenuShortcut(cmdChar: nil, cmdModifiers: 0, virtualKey: nil, glyph: 0x64) == "cmd+left", "decodeMenuShortcut decodes Carbon glyph 0x64 to cmd+left")
+    check(AXEngine.decodeMenuShortcut(cmdChar: nil, cmdModifiers: nil, virtualKey: nil, glyph: nil) == "", "decodeMenuShortcut returns empty when absent")
+
+    // 2. AXNodeInfo shortcut emission & secret suppression
+    let mNode = AXNodeInfo(
+        ref: "e3", fingerprint: "fp3", pathTag: "menu.0.1", role: "AXMenuItem", subrole: nil,
+        title: "Save", descriptionText: "", valueText: "", enabled: true, focused: false,
+        isSecret: false, writable: false, shortcut: "cmd+s",
+        frame: CoordinateSpace.globalRect(x: 0, y: 0, width: 100, height: 22), actions: ["AXPress"]
+    )
+    check(mNode.compactLine.contains("key=cmd+s") && (mNode.toDict()["shortcut"] as? String) == "cmd+s", "AXNodeInfo surfaces shortcut key=cmd+s")
+
+    // 3. BFS pruning & clip-rect intersection
+    check(AXEngine.shouldPruneDescend(role: "AXScrollBar", title: "", description: ""), "shouldPruneDescend prunes AXScrollBar")
+    check(AXEngine.shouldPruneDescend(role: "AXButton", title: "Save", description: ""), "shouldPruneDescend prunes labeled AXButton")
+    check(!AXEngine.shouldPruneDescend(role: "AXButton", title: "", description: ""), "shouldPruneDescend keeps unlabeled AXButton for inner label")
+    let clipped = AXEngine.intersectClipRect(
+        CoordinateSpace.globalRect(x: 100, y: 100, width: 400, height: 300),
+        CoordinateSpace.globalRect(x: 200, y: 150, width: 500, height: 200)
+    )
+    check(clipped != nil && clipped!.x == 200 && clipped!.y == 150 && clipped!.width == 300 && clipped!.height == 200, "intersectClipRect computes exact overlapping viewport")
+
+    // 4. Risk tiers (look / change / final)
+    check(SecurityPolicy.classifyRiskTier(tool: "cu_observe") == .look, "classifyRiskTier classifies cu_observe as look")
+    check(SecurityPolicy.classifyRiskTier(tool: "cu_click", label: "Save") == .change, "classifyRiskTier classifies Save click as change")
+    check(SecurityPolicy.classifyRiskTier(tool: "cu_click", label: "Delete Permanently") == .final, "classifyRiskTier classifies Delete Permanently as final")
+    check(SecurityPolicy.classifyRiskTier(tool: "cu_key", keyCombo: "cmd+q") == .final, "classifyRiskTier classifies cmd+q as final")
+
+    // 5. cu_system dry_run & fail-closed final-tier blocks (direct + via cu_script)
+    let session = CUSession()
+    let sysDry = await session.callTool(name: "cu_system", args: ["action": "volume_up", "dry_run": true])
+    check(!sysDry.isError && (sysDry.payload["dry_run"] as? Bool) == true && (sysDry.payload["risk_tier"] as? String) == "change", "cu_system dry_run returns change tier without mutating")
+
+    let sysLookDry = await session.callTool(name: "cu_system", args: ["action": "volume_get", "dry_run": true])
+    check(!sysLookDry.isError && (sysLookDry.payload["risk_tier"] as? String) == "look", "cu_system volume_get classified as look tier")
+
+    let sysBlock = await session.callTool(name: "cu_system", args: ["action": "shut_down"])
+    check(sysBlock.isError && (sysBlock.payload["error_code"] as? String) == CUErrorCode.confirmRequired.rawValue, "cu_system blocks shut_down with CONFIRM_REQUIRED")
+
+    let sysRestart = await session.callTool(name: "cu_system", args: ["action": "restart"])
+    check(sysRestart.isError && (sysRestart.payload["error_code"] as? String) == CUErrorCode.confirmRequired.rawValue, "cu_system blocks restart with CONFIRM_REQUIRED")
+
+    let jsSysBlock = await session.callTool(name: "cu_script", args: [
+        "code": "cu.system({ action: 'shut_down' }); return 'bypassed';"
+    ])
+    check(jsSysBlock.isError && (jsSysBlock.payload["error_code"] as? String) == CUErrorCode.confirmRequired.rawValue, "cu_script cu.system enforces final-tier CONFIRM_REQUIRED")
+
+    // 6. cu_system live read-only check (volume_get)
+    let sysVol = await session.callTool(name: "cu_system", args: ["action": "volume_get"])
+    check(!sysVol.isError && Int((sysVol.payload["value"] as? String) ?? "") != nil, "cu_system volume_get reads live macOS output volume")
+}
+
 @main
 struct AgyCUTestsRunner {
     static func main() async {
@@ -1386,6 +1591,8 @@ struct AgyCUTestsRunner {
             runV22UploadAndLockTests()
             await runV23AuditFixTests()
             await runV24LifecycleAndHardeningTests()
+            await runV25ScriptAndCarmackTests()
+            await runV25OpenDiveFastCUTests()
         } catch {
             failedTests += 1
             print("UNEXPECTED ERROR: \(error)")

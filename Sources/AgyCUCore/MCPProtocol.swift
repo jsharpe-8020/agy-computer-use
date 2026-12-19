@@ -4,7 +4,7 @@ import Foundation
 public final class MCPServer {
     public static let protocolVersion = "2024-11-05"
     public static let serverName = "agy-cu"
-    public static let serverVersion = "2.4.0"
+    public static let serverVersion = "2.5.0"
 
     private let session: CUSession
 
@@ -75,7 +75,9 @@ public final class MCPServer {
                         "format": ["type": "string", "enum": ["jpeg", "png"], "description": "Image encoding (default jpeg)."],
                         "inline_image": ["type": "boolean", "description": "Attach MCP image content block alongside image_path (default true)."],
                         "enable_enhanced_ui": ["type": "boolean", "description": "Set AXEnhancedUserInterface for Chromium/Electron apps."],
-                        "web_only": ["type": "boolean", "description": "Jump straight into AXWebArea web content (skipping browser toolbar chrome) with deeper DOM traversal."]
+                        "web_only": ["type": "boolean", "description": "Jump straight into AXWebArea web content (skipping browser toolbar chrome) with deeper DOM traversal."],
+                        "diff": ["type": "boolean", "description": "Return only incremental AX tree changes (+added/~changed/-removed) since the prior snapshot of this window (falls back to full tree on first read)."],
+                        "include_menus": ["type": "boolean", "description": "Also walk the application's native macOS AXMenuBar items so menus can be inspected and triggered in the background."]
                     ]
                 ]
             ],
@@ -92,7 +94,10 @@ public final class MCPServer {
                         "button": ["type": "string", "enum": ["left", "right", "middle"]],
                         "count": ["type": "integer", "description": "Click count 1..3 (default 1)."],
                         "mods": ["type": "array", "items": ["type": "string"], "description": "Modifiers: cmd, shift, opt, ctrl."],
-                        "prefer_ax": ["type": "boolean", "description": "Use AXPress before CGEvent (default true)."]
+                        "prefer_ax": ["type": "boolean", "description": "Use AXPress before CGEvent (default true)."],
+                        "ax_action": ["type": "string", "description": "Invoke a specific advertised AX action on ref (e.g. 'AXShowMenu', 'AXIncrement', 'AXDecrement', 'AXConfirm', 'AXCancel') without HID mouse movement."],
+                        "relative": ["type": "boolean", "description": "Interpret x and y as normalized 0..999 thousandths of the scoped window width/height (works after AX observe without an image_id)."],
+                        "dry_run": ["type": "boolean", "description": "Validate target, risk_tier, and all safety checks without clicking."]
                     ]
                 ]
             ],
@@ -105,7 +110,8 @@ public final class MCPServer {
                         "text": ["type": "string", "description": "Text to enter."],
                         "ref": ["type": "string", "description": "Optional AX ref to focus/target."],
                         "mode": ["type": "string", "enum": ["auto", "set_value", "keys", "paste"]],
-                        "clear_first": ["type": "boolean", "description": "Select-all and delete before typing."]
+                        "clear_first": ["type": "boolean", "description": "Select-all and delete before typing."],
+                        "dry_run": ["type": "boolean", "description": "Validate target, secret-field policy, and risk_tier without typing."]
                     ],
                     "required": ["text"]
                 ]
@@ -117,7 +123,8 @@ public final class MCPServer {
                     "type": "object",
                     "properties": [
                         "combo": ["type": "string", "description": "Key combination like 'cmd+s' or 'return'."],
-                        "repeat": ["type": "integer", "description": "Repeat count 1..20 (default 1)."]
+                        "repeat": ["type": "integer", "description": "Repeat count 1..20 (default 1)."],
+                        "dry_run": ["type": "boolean", "description": "Validate key combo, destructive policy, and risk_tier without pressing keys."]
                     ],
                     "required": ["combo"]
                 ]
@@ -132,6 +139,7 @@ public final class MCPServer {
                         "image_id": ["type": "string"],
                         "x": ["type": "number"],
                         "y": ["type": "number"],
+                        "relative": ["type": "boolean", "description": "Interpret x and y as 0..999 thousandths of the scoped window bounds."],
                         "dx": ["type": "integer", "description": "Horizontal scroll pixels."],
                         "dy": ["type": "integer", "description": "Vertical scroll pixels (negative scrolls down, default -240)."]
                     ]
@@ -151,6 +159,7 @@ public final class MCPServer {
                         "to_image_id": ["type": "string"],
                         "to_x": ["type": "number"],
                         "to_y": ["type": "number"],
+                        "relative": ["type": "boolean", "description": "Interpret from_x/from_y and to_x/to_y as 0..999 thousandths of the scoped window bounds."],
                         "duration_ms": ["type": "integer"]
                     ]
                 ]
@@ -270,6 +279,37 @@ public final class MCPServer {
                         "timeout_ms": ["type": "integer", "minimum": 1000, "maximum": 15000, "description": "Max milliseconds to wait for sheet confirmation (default 6000)."]
                     ],
                     "required": ["path"]
+                ]
+            ],
+            [
+                "name": "cu_script",
+                "description": "Execute a sandboxed JavaScript (JavaScriptCore) control-flow program in-process with direct access to cu.* tools (status, apps, scope, observe, click, act, type, key, scroll, drag, wait, run, chrome, filePick, system, release), inspect(val), and watchdog-checked sleep(ms). Retains globalThis state across calls until reset:true or cu_release(). All safety gates (hard denylist, secret blackout, 19.6ms HID takeover abort, double-Escape kill) remain strictly enforced on every call.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "code": ["type": "string", "description": "JavaScript body (top-level return supported; use globalThis.* to persist state across calls; call inspect(val) to capture outputs)."],
+                        "timeout_ms": ["type": "integer", "minimum": 100, "maximum": 60000, "description": "Wall timeout in ms (default 15000, max 60000)."],
+                        "max_calls": ["type": "integer", "minimum": 1, "maximum": 200, "description": "Max nested cu.* tool calls allowed inside one script (default 64, max 200)."],
+                        "reset": ["type": "boolean", "description": "Reset persistent JavaScriptCore context before running (default false)."]
+                    ],
+                    "required": ["code"]
+                ]
+            ],
+            [
+                "name": "cu_system",
+                "description": "Execute zero-window reversible macOS system actions (volume, mute, dark mode, media keys) with look/change/final risk tiers and dry_run support. Final-tier actions (log_out, restart, shut_down, sleep_now, erase) always fail closed with CONFIRM_REQUIRED.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "action": [
+                            "type": "string",
+                            "enum": ["volume_get", "volume_up", "volume_down", "volume_set", "mute_toggle", "dark_mode_get", "dark_mode_toggle", "dark_mode_set", "play_pause", "next_track", "previous_track", "log_out", "restart", "shut_down", "sleep_now", "erase"],
+                            "description": "System action to run or check."
+                        ],
+                        "value": ["type": "string", "description": "For volume_set: integer 0..100. For dark_mode_set: 'on' or 'off'."],
+                        "dry_run": ["type": "boolean", "description": "Classify risk_tier and check preconditions without executing."]
+                    ],
+                    "required": ["action"]
                 ]
             ],
             [

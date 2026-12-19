@@ -18,6 +18,10 @@ public enum CUErrorCode: String, Sendable {
     case sessionReleased = "SESSION_RELEASED"
     case invalidParams = "INVALID_PARAMS"
     case modalSheetOpen = "MODAL_SHEET_OPEN"
+    case windowChanged = "WINDOW_CHANGED"
+    case captureBusy = "CAPTURE_BUSY"
+    case scriptError = "SCRIPT_ERROR"
+    case scriptTimeout = "SCRIPT_TIMEOUT"
     case actionFailed = "ACTION_FAILED"
 }
 

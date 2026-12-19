@@ -1,5 +1,5 @@
 {
   "name": "computer-use",
-  "version": "2.4.0",
-  "description": "Native macOS Computer Use MCP server (AX-first perception, ScreenCaptureKit, transactional cu_run micro-VM, session resource provenance & safe auto-close lifecycle, background Chrome bridge with zero-focus upload_file, cross-process foreground lock, and NSOpenPanel fallback)."
+  "version": "2.5.0",
+  "description": "Native macOS Computer Use MCP server (in-process JavaScriptCore cu_script, AX-first perception with diffs/menus/actions/writability, ScreenCaptureKit, transactional cu_run micro-VM, HeldInputs & WINDOW_CHANGED guards, background Chrome bridge with zero-focus upload_file, cross-process foreground lock, and NSOpenPanel fallback)."
 }

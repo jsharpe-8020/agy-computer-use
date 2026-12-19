@@ -494,4 +494,25 @@ public final class SecurityPolicy: @unchecked Sendable {
         }
         return nil
     }
+
+    /// 3-tier action risk classification (adapted from OpenDive fastcu): look / change / final.
+    public enum ActionRiskTier: String, Sendable {
+        case look
+        case change
+        case final
+    }
+
+    public static func classifyRiskTier(
+        tool: String,
+        label: String? = nil,
+        keyCombo: String? = nil
+    ) -> ActionRiskTier {
+        if ["cu_status", "cu_observe", "cu_wait"].contains(tool) {
+            return .look
+        }
+        if destructiveActionReason(label: label, keyCombo: keyCombo) != nil {
+            return .final
+        }
+        return .change
+    }
 }

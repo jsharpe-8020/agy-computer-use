@@ -19,7 +19,7 @@ git clone https://github.com/jsharpe-8020/agy-computer-use && cd agy-computer-us
 
 Run `make test` anytime to verify all unit tests before installing.
 
-For **Antigravity**, `make install` automatically installs the binary, plugin manifest (`plugin/plugin.json`), `mcp_config.json`, intent-driven auto-routing skill (`plugin/skills/computer-use/SKILL.md`), and removes duplicate entries in `~/.gemini/config/mcp_config.json` so all **14 MCP tools** load cleanly without spawning two server instances.
+For **Antigravity**, `make install` automatically installs the binary, plugin manifest (`plugin/plugin.json`), `mcp_config.json`, intent-driven auto-routing skill (`plugin/skills/computer-use/SKILL.md`), and removes duplicate entries in `~/.gemini/config/mcp_config.json` so all **15 MCP tools** load cleanly without spawning two server instances.
 
 For **Claude Code (`.mcp.json`), Cursor (`.cursor/mcp.json`), Codex, or Cline**, add `agy-cu` to your MCP config (or keep it only here if you don't install via Antigravity plugin):
 
@@ -102,7 +102,14 @@ Measured on Apple Silicon (`arm64`, macOS `27.2.0`, 12 CPUs, Dell U4919DW `5120x
 - **Calculator (9-op arithmetic):** Passed in `171 ms`, AX readback `val="45"`.
 - **TextEdit (Unicode + emoji + multi-line clipboard restore):** Passed (`"Carmack + Dean 🚀 λ=42\nLine two ✓"`), clipboard SHA-256 intact.
 - **Claude Held-Out Faults ([`benchmarks/claude_heldout_faults.json`](benchmarks/claude_heldout_faults.json)):** **13/13 passed** (`D1`, `D2a`, `D2b`, `D3`, `D4`, `D5`, `S1`–`S7`) — SHA-256 `79486930e0ee3134631a2cc2284b2ee7bd03b034ce5fe305628bb3c81bc270f8`.
-- **Unit Test Suite (`agy-cu-tests`):** **170+ native checks pass, 0 failed** (`make test`).
+- **Unit Test Suite (`agy-cu-tests`):** **225/225 native checks pass, 0 failed** (`make test`).
+
+### What's New in v2.5.0 (Best of DeepSeek `dsh-cua` + OpenDive `fastcu`)
+
+- **`cu_script` (Tool #15, zero external runtime):** Sandboxed in-process `JavaScriptCore` control-flow engine exposing `cu.*`, `inspect()`, watchdog-checked `sleep(ms)`, persistent `globalThis` state across calls, `max_calls` + hard wall timeout recovery, and full safety enforcement (`DENIED_APP`, `USER_TOOK_OVER`, `SESSION_RELEASED`, `CONFIRM_REQUIRED`) inside every nested bridge call — collapsing 12-turn agent workflows into 1 MCP call with zero Node/TypeScript dependency.
+- **BFS Clip-Rect AX Walker + Menu Shortcuts (`fastcu`-inspired):** Breadth-first traversal with intersected viewport clip pruning, `AXVisibleRows`/`AXVisibleChildren` preference, `NO_DESCEND`/`LABEL_BEARING` pruning, `diff: true` incremental snapshots, `include_menus: true` native menu-bar traversal with decoded `key=` shortcuts, and explicit `writable` flags (suppressed on secret fields).
+- **`cu_system` (Tool #16) + Risk Tiers (`look`/`change`/`final`) + `dry_run`:** Zero-window reversible macOS actions (volume, mute, dark mode, media keys) with `CONFIRM_REQUIRED` blocks on irreversible actions (`shut_down`, `restart`, `log_out`, `sleep_now`, `erase`), plus `dry_run: true` precondition checks on `cu_click`, `cu_type`, `cu_key`, and `cu_system`.
+- **Generic AX Actions (`ax_action`), Normalized Coordinates (`relative: true`), `HeldInputTracker`, `WINDOW_CHANGED`, & `CAPTURE_BUSY`:** Invoke any advertised Accessibility action directly, target `0..999` window thousandths without a screenshot, guarantee zero stuck modifiers/mouse buttons on abort, reject resized/Stage-Manager-transformed windows before pointer clicks, and guard concurrent ScreenCaptureKit captures.
 
 ### Background Coexistence Mode ("Two-Player Mac", `background: true`)
 
@@ -116,24 +123,26 @@ Measured on Apple Silicon (`arm64`, macOS `27.2.0`, 12 CPUs, Dell U4919DW `5120x
 
 ---
 
-## MCP Tools (14 Tools)
+## MCP Tools (16 Tools)
 
 | Tool | Purpose |
 |---|---|
 | `cu_status` | Inspect Accessibility / Screen Recording TCC state, displays, and session health |
 | `cu_apps` | List visible authorized windows (`list`), launch/reuse apps (`open`, optional `ephemeral`/`background`), or close session-opened apps/windows safely (`close`) |
 | `cu_scope` | Bind session to one window (`focus` or `background: true` coexist), arm watchdog + observer |
-| `cu_observe` | Capture bounded AX tree (`ax`, optional `web_only`), ScreenCaptureKit image (`image`), `ocr`, or `both` |
-| `cu_click` | Click by AX `ref` or image coordinates (`left`/`right`/`middle`, modifiers) |
-| `cu_type` | Safe text entry with secret-field blocking and clipboard-restoring paste |
-| `cu_key` | Send key combos (e.g. `cmd+s`, `return`, `tab`) with destructive shortcut gating |
-| `cu_scroll` | Directional scroll wheel at AX `ref`, `{image_id, x, y}`, window-bounded `{x, y}`, or window center |
-| `cu_drag` | Coordinate or ref-to-ref drag |
+| `cu_observe` | Capture bounded BFS AX tree (`ax`, optional `web_only`, `diff`, `include_menus` with `key=` shortcuts), ScreenCaptureKit image (`image`), `ocr`, or `both` |
+| `cu_click` | Click by AX `ref` (optional `ax_action`), `{image_id, x, y}`, or normalized `relative: true` (`0..999`), with `dry_run` |
+| `cu_type` | Safe text entry with secret-field blocking, clipboard-restoring paste, and `dry_run` |
+| `cu_key` | Send key combos (e.g. `cmd+s`, `return`, `tab`) with destructive shortcut gating and `dry_run` |
+| `cu_scroll` | Directional scroll wheel at AX `ref`, `{image_id, x, y}`, `relative: true`, window-bounded `{x, y}`, or window center |
+| `cu_drag` | Coordinate, `relative: true`, or ref-to-ref drag with `HeldInputTracker` and `WINDOW_CHANGED` safety |
 | `cu_wait` | Event/poll wait for text, ref appear/disappear, title change, or UI settle |
 | `cu_run` | Transactional batched UI micro-program with `expect` predicates & `PlanCache` |
 | `cu_chrome` | Direct Chrome bridge (`tabs`, `focus_tab`, `new_tab`, `new_window`, `navigate`, `extract_page`, `dom_snapshot`, `eval`, `upload_file`, `close_tab`, `close_window`) |
 | `cu_file_pick` | Fallback native-app `NSOpenPanel` file upload via sheet-focused Go to Folder (`cmd+shift+g`) + `Open` confirmation |
-| `cu_release` | Unscope window, disarm watchdog, sweep unpinned ephemeral Chrome tabs / ephemeral apps, restore enhanced-UI attributes |
+| `cu_script` | In-process sandboxed `JavaScriptCore` orchestration (`cu.*`, `inspect()`, `sleep(ms)`) with persistent state and full safety gates |
+| `cu_system` | Zero-window reversible macOS actions (volume, mute, dark mode, media keys) with `look`/`change`/`final` risk tiers & `dry_run` |
+| `cu_release` | Unscope window, release held inputs, reset script context, disarm watchdog, sweep unpinned ephemeral Chrome tabs / ephemeral apps, restore enhanced-UI attributes |
 
 ---
 
