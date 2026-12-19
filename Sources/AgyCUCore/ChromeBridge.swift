@@ -263,7 +263,7 @@ public final class ChromeBridge {
         for token in forbiddenJSTokens {
             let compactToken = token.replacingOccurrences(of: " ", with: "")
             if lower.contains(token) || compact.contains(compactToken) || rawCompact.contains(compactToken) {
-                return .failure(CUError(.deniedApp, "Blocked restricted JavaScript token '\(token)' in cu_chrome eval."))
+                return .failure(CUError(.deniedApp, "Blocked restricted JavaScript token '\(token)' in cu_chrome eval (security policy forbids cookie/storage/network/prototype access)."))
             }
         }
         if lower.range(of: #"(?:\{|,)\s*cookie\s*(?::|=|\}|,)"#, options: .regularExpression) != nil ||
@@ -285,7 +285,7 @@ public final class ChromeBridge {
         }
         _ = ctx.evaluateScript("const __agy_check = () => (\n\(trimmed)\n);")
         if let parseErr {
-            return .failure(CUError(.invalidParams, "Invalid or multi-statement JS expression: \(parseErr)"))
+            return .failure(CUError(.invalidParams, "Invalid or multi-statement JS expression: \(parseErr). Wrap multi-statement code in an invoked arrow IIFE: (() => { ... })()."))
         }
         return .success(())
     }
@@ -2487,7 +2487,7 @@ public final class ChromeBridge {
         if lower.contains("turned off") || lower.contains("allow javascript from apple events") {
             return CUError(
                 .needsPermission,
-                "Chrome 'Allow JavaScript from Apple Events' is disabled. Enable View -> Developer -> Allow JavaScript from Apple Events in Google Chrome (or launch Chrome with --remote-debugging-port=9222)."
+                "Chrome 'Allow JavaScript from Apple Events' is disabled. Enable View -> Developer -> Allow JavaScript from Apple Events in Google Chrome (setting persists across restarts)."
             )
         }
         if lower.contains("not authorized") || lower.contains("-1743") {

@@ -37,6 +37,35 @@ public final class ActionRunner {
         public let hardKilled: Bool
     }
 
+    public static func isMenuRoleOrPath(role: String?, pathHint: String?) -> Bool {
+        if let rawRole = role?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !rawRole.isEmpty {
+            let norm = rawRole.hasPrefix("ax") ? String(rawRole.dropFirst(2)) : rawRole
+            if norm == "menubar" || norm == "menubaritem" || norm == "menuitem" {
+                return true
+            }
+        }
+        if let rawPath = pathHint?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           rawPath.hasPrefix("menu") {
+            return true
+        }
+        return false
+    }
+
+    public static func stepTargetsMenu(_ step: CompiledStep) -> Bool {
+        isMenuRoleOrPath(role: step.target?.role, pathHint: step.target?.pathHint)
+    }
+
+    public static func rawStepsTargetMenu(_ raw: Any?) -> Bool {
+        guard let arr = raw as? [[String: Any]] else { return false }
+        return arr.contains { step in
+            guard let target = step["target"] as? [String: Any] else { return false }
+            return isMenuRoleOrPath(
+                role: target["role"] as? String,
+                pathHint: target["path_hint"] as? String
+            )
+        }
+    }
+
     public func execute(
         rawArgs: [String: Any],
         windowId: CGWindowID,
@@ -49,7 +78,8 @@ public final class ActionRunner {
         epochProvider: () -> Int,
         epochBumper: () -> Int,
         background: Bool = false,
-        webOnly: Bool = false
+        webOnly: Bool = false,
+        includeMenus: Bool = false
     ) throws -> RunResult {
         let isBrowser = AXEngine.isBrowserOrElectron(bundleId)
         let clock = ContinuousClock()
@@ -88,6 +118,8 @@ public final class ActionRunner {
         guard !stepsToRun.isEmpty else {
             throw CUError(.invalidParams, "cu_run requires a non-empty 'steps' array (or a 'goal' matching a cached plan).")
         }
+
+        let effectiveIncludeMenus = includeMenus || stepsToRun.contains { ActionRunner.stepTargetsMenu($0) }
 
         input.watchdog.beginExecutionWindow()
         defer { input.watchdog.endExecutionWindow() }
@@ -211,6 +243,7 @@ public final class ActionRunner {
                             axWindow: axWindow,
                             webOnly: webOnly,
                             isBrowser: isBrowser,
+                            includeMenus: effectiveIncludeMenus,
                             epochBumper: epochBumper
                         )
                         resolvedNode = resolved.node
@@ -240,7 +273,7 @@ public final class ActionRunner {
                             // Re-snapshot once in case an async UI mutation just added the target
                             let axT0 = clock.now
                             currentEpoch = epochBumper()
-                            let freshSnap = ax.captureSnapshot(windowId: windowId, pid: pid, axWindow: axWindow, epoch: currentEpoch, maxNodes: 200, webOnly: webOnly, isBrowser: isBrowser)
+                            let freshSnap = ax.captureSnapshot(windowId: windowId, pid: pid, axWindow: axWindow, epoch: currentEpoch, maxNodes: 200, webOnly: webOnly, isBrowser: isBrowser, includeMenus: effectiveIncludeMenus)
                             totalAXMs += elapsedMs(since: axT0, clock: clock)
                             currentSnap = freshSnap
                             switch AXEngine.resolveSemanticTarget(
@@ -489,7 +522,7 @@ public final class ActionRunner {
                 // 5. Re-snapshot & verify optional `expect` predicate
                 let axT1 = clock.now
                 currentEpoch = epochBumper()
-                var afterSnap = ax.captureSnapshot(windowId: windowId, pid: pid, axWindow: axWindow, epoch: currentEpoch, maxNodes: 200, webOnly: webOnly, isBrowser: isBrowser)
+                var afterSnap = ax.captureSnapshot(windowId: windowId, pid: pid, axWindow: axWindow, epoch: currentEpoch, maxNodes: 200, webOnly: webOnly, isBrowser: isBrowser, includeMenus: effectiveIncludeMenus)
                 totalAXMs += elapsedMs(since: axT1, clock: clock)
 
                 if let exp = step.expect {
@@ -511,7 +544,7 @@ public final class ActionRunner {
                         }
                         let tPoll = clock.now
                         currentEpoch = epochBumper()
-                        afterSnap = ax.captureSnapshot(windowId: windowId, pid: pid, axWindow: axWindow, epoch: currentEpoch, maxNodes: 200, webOnly: webOnly, isBrowser: isBrowser)
+                        afterSnap = ax.captureSnapshot(windowId: windowId, pid: pid, axWindow: axWindow, epoch: currentEpoch, maxNodes: 200, webOnly: webOnly, isBrowser: isBrowser, includeMenus: effectiveIncludeMenus)
                         totalAXMs += elapsedMs(since: tPoll, clock: clock)
                         predCheck = checkExpect(exp, targetNode: resolvedNode, existsIdentity: existsId, goneIdentity: goneId, in: afterSnap)
                     }
@@ -557,7 +590,7 @@ public final class ActionRunner {
             } catch let err as CUError {
                 let axT = clock.now
                 currentEpoch = epochBumper()
-                let latestSnap = ax.captureSnapshot(windowId: windowId, pid: pid, axWindow: axWindow, epoch: currentEpoch, maxNodes: 200, webOnly: webOnly, isBrowser: isBrowser)
+                let latestSnap = ax.captureSnapshot(windowId: windowId, pid: pid, axWindow: axWindow, epoch: currentEpoch, maxNodes: 200, webOnly: webOnly, isBrowser: isBrowser, includeMenus: effectiveIncludeMenus)
                 totalAXMs += elapsedMs(since: axT, clock: clock)
                 let diffLines = AXEngine.diff(before: currentSnap, after: latestSnap, cap: 25)
                 audit.record(tool: "cu_run_step", windowId: windowId, bundleId: bundleId, ok: false, method: step.action, errorCode: err.code.rawValue, targetSummary: err.message)
@@ -595,6 +628,7 @@ public final class ActionRunner {
             "state_hash_before": initialStateHash,
             "state_hash_after": currentSnap.stateHash,
             "changed": overallDiff,
+            "include_menus": effectiveIncludeMenus,
             "step_results": stepResults,
             "timing": [
                 "total_ms": round3(totalMs),
@@ -644,6 +678,7 @@ public final class ActionRunner {
         axWindow: AXUIElement,
         webOnly: Bool,
         isBrowser: Bool,
+        includeMenus: Bool = false,
         epochBumper: () -> Int
     ) throws -> (node: AXNodeInfo, el: AXUIElement, updatedSnap: AXSnapshot) {
         if isFirstMutation && ax.isElementAlive(initialEl) {
@@ -658,7 +693,7 @@ public final class ActionRunner {
 
         // Element was destroyed/rebuilt mid-batch (D2): re-resolve semantically on a fresh snapshot
         let newEpoch = epochBumper()
-        let freshSnap = ax.captureSnapshot(windowId: windowId, pid: pid, axWindow: axWindow, epoch: newEpoch, maxNodes: 200, webOnly: webOnly, isBrowser: isBrowser)
+        let freshSnap = ax.captureSnapshot(windowId: windowId, pid: pid, axWindow: axWindow, epoch: newEpoch, maxNodes: 200, webOnly: webOnly, isBrowser: isBrowser, includeMenus: includeMenus)
         if let matchedEntry = freshSnap.elementsByRef.first(where: { CFEqual($0.value, initialEl) }),
            let matchedNode = freshSnap.nodes.first(where: { $0.ref == matchedEntry.key }) {
             return (matchedNode, matchedEntry.value, freshSnap)

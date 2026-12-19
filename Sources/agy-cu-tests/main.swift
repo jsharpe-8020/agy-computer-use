@@ -1633,6 +1633,69 @@ func runV25TabLifecycleTests() {
     check(chromeProps["close_after"] != nil, "MCPServer toolDefinitions expose close_after on cu_chrome")
 }
 
+func runV251DeepSeekFrictionTests() async {
+    // 1. MCP initialize returns concise, portable instructions covering every DeepSeek friction point
+    let server = MCPServer()
+    let initReq = #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#
+    if let respLine = await server.handleJSONLine(initReq),
+       let data = respLine.data(using: .utf8),
+       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+       let result = obj["result"] as? [String: Any],
+       let instructions = result["instructions"] as? String {
+        check(!instructions.isEmpty && instructions.utf8.count < 2048, "MCP initialize includes compact instructions (< 2 KB)")
+        check(
+            instructions.contains("chrome_window_id")
+                && instructions.contains("include_menus")
+                && instructions.contains("(() => {")
+                && instructions.contains("USER_TOOK_OVER"),
+            "MCP initialize instructions cover window IDs, include_menus, IIFE eval syntax, and USER_TOOK_OVER"
+        )
+    } else {
+        check(false, "MCP initialize returned valid result.instructions")
+    }
+
+    // 2. Schema exposes include_menus on cu_run and distinguishes chrome_window_id from CGWindowID
+    let toolMap = Dictionary(uniqueKeysWithValues: MCPServer.toolDefinitions.compactMap { def -> (String, [String: Any])? in
+        guard let n = def["name"] as? String else { return nil }
+        return (n, def)
+    })
+    let runProps = ((toolMap["cu_run"]?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]) ?? [:]
+    check(runProps["include_menus"] != nil, "MCPServer toolDefinitions expose include_menus on cu_run")
+    let chromeProps = ((toolMap["cu_chrome"]?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]) ?? [:]
+    let chromeWinDesc = ((chromeProps["chrome_window_id"] as? [String: Any])?["description"] as? String) ?? ""
+    check(chromeWinDesc.contains("not a macOS CGWindowID"), "cu_chrome.chrome_window_id clarifies it is not a macOS CGWindowID")
+
+    // 3. ActionRunner menu-target auto-detection
+    let menuBarStep = CompiledStep(action: "click", target: StepTargetSpec(role: "MenuBarItem", label: "View"))
+    let axMenuItemStep = CompiledStep(action: "click", target: StepTargetSpec(role: "AXMenuItem", label: "Save"))
+    let pathHintStep = CompiledStep(action: "click", target: StepTargetSpec(role: nil, label: "View", pathHint: "menu.0.1"))
+    let buttonStep = CompiledStep(action: "click", target: StepTargetSpec(role: "AXButton", label: "Submit"))
+    check(ActionRunner.stepTargetsMenu(menuBarStep), "ActionRunner.stepTargetsMenu detects MenuBarItem")
+    check(ActionRunner.stepTargetsMenu(axMenuItemStep), "ActionRunner.stepTargetsMenu detects AXMenuItem")
+    check(ActionRunner.stepTargetsMenu(pathHintStep), "ActionRunner.stepTargetsMenu detects menu path_hint")
+    check(!ActionRunner.stepTargetsMenu(buttonStep), "ActionRunner.stepTargetsMenu ignores ordinary button step")
+    check(ActionRunner.rawStepsTargetMenu([["action": "click", "target": ["role": "MenuBarItem", "label": "View"]]]), "ActionRunner.rawStepsTargetMenu detects MenuBarItem in raw steps")
+    check(!ActionRunner.rawStepsTargetMenu([["action": "click", "target": ["role": "AXButton", "label": "OK"]]]), "ActionRunner.rawStepsTargetMenu returns false for ordinary steps")
+
+    // 4. Actionable window_id vs chrome_window_id hint
+    let largeMsg = AXEngine.missingWindowMessage(windowId: 1012618218, bundleId: nil)
+    check(largeMsg.contains("chrome_window_id") && largeMsg.contains("cu_apps"), "missingWindowMessage hints chrome_window_id for IDs >= 1,000,000")
+    let smallMsg = AXEngine.missingWindowMessage(windowId: 27775, bundleId: nil)
+    check(smallMsg.contains("cu_apps") && !smallMsg.contains(">= 1,000,000"), "missingWindowMessage suggests cu_apps without chrome_window_id hint for normal CGWindowID")
+
+    // 5. Sharper cu_chrome eval error messages (keeping error codes unchanged)
+    var multiStmtOk = false
+    if case .failure(let err) = ChromeBridge.validateJavaScript("const x = 1; x;") {
+        multiStmtOk = (err.code == .invalidParams && err.message.contains("(() => {"))
+    }
+    check(multiStmtOk, "validateJavaScript multi-statement error stays invalidParams and shows invoked IIFE hint")
+    var protoOk = false
+    if case .failure(let err) = ChromeBridge.validateJavaScript("Object.prototype") {
+        protoOk = (err.code == .deniedApp && err.message.contains("security policy"))
+    }
+    check(protoOk, "validateJavaScript prototype block stays deniedApp and explains security policy")
+}
+
 @main
 struct AgyCUTestsRunner {
     static func main() async {
@@ -1653,6 +1716,7 @@ struct AgyCUTestsRunner {
             await runV25ScriptAndCarmackTests()
             await runV25OpenDiveFastCUTests()
             runV25TabLifecycleTests()
+            await runV251DeepSeekFrictionTests()
         } catch {
             failedTests += 1
             print("UNEXPECTED ERROR: \(error)")

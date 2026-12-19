@@ -6,6 +6,16 @@ public final class MCPServer {
     public static let serverName = "agy-cu"
     public static let serverVersion = "2.5.0"
 
+    public static let serverInstructions = """
+        agy-cu usage rules:
+        - Window IDs are two separate spaces: cu_apps(action:'list') returns macOS CGWindowID (`window_id`) for cu_scope/cu_observe/cu_run. cu_chrome returns AppleScript `chrome_window_id` and `tab_id` (plus `cg_window_id` on new_window). Never pass `chrome_window_id` to cu_scope or cu_observe.
+        - Chrome isolation: open a dedicated window with cu_chrome(action:'new_window', background:true) or target a persistent `tab_id` instead of sharing the human's active Chrome window/tabs.
+        - cu_chrome(action:'eval') expects a single synchronous JS expression or invoked IIFE `(() => { ... })()` (not top-level statements or uninvoked arrows). Security policy blocks cookie/storage/network/`prototype` tokens; use cu_chrome(upload_file) or standard DOM APIs instead.
+        - Native macOS menus: pass `include_menus: true` to cu_observe or cu_run (auto-enabled in cu_run when any step targets MenuBarItem/MenuItem) instead of AppleScript.
+        - Watchdog: never mix raw untagged CGEvent/Python/AppleScript clicks or keys into a scoped agy-cu session — untagged input triggers USER_TOOK_OVER by design. Keep input inside cu_click/cu_type/cu_key/cu_drag/cu_run/cu_script, use `background: true` for coexistence, and re-call cu_scope to re-arm after USER_TOOK_OVER.
+        - Prefer cu_script (in-process JSC) or cu_run for multi-step flows, and call cu_release() when done.
+        """
+
     private let session: CUSession
 
     public init(session: CUSession = CUSession()) {
@@ -47,7 +57,7 @@ public final class MCPServer {
                 "inputSchema": [
                     "type": "object",
                     "properties": [
-                        "window_id": ["type": "integer", "description": "Target CGWindowID from cu_apps."],
+                        "window_id": ["type": "integer", "description": "Target macOS CGWindowID from cu_apps(action:'list') (or cg_window_id from cu_chrome new_window). Do NOT pass chrome_window_id."],
                         "bundle_id": ["type": "string", "description": "Fallback bundle_id to pick the frontmost/first window."],
                         "focus": ["type": "boolean", "description": "Bring window to front (default true; forced false when background=true)."],
                         "background": ["type": "boolean", "description": "Enable Claude-style Background Coexistence Mode: drive the target window via AX/postToPid without moving your cursor or aborting when you click/type in other apps."]
@@ -61,7 +71,7 @@ public final class MCPServer {
                     "type": "object",
                     "properties": [
                         "mode": ["type": "string", "enum": ["ax", "image", "ocr", "both"], "description": "Observation channel (default 'ax')."],
-                        "window_id": ["type": "integer", "description": "Optional window_id to scope before observing."],
+                        "window_id": ["type": "integer", "description": "Optional macOS CGWindowID from cu_apps(action:'list') to scope before observing (do NOT pass chrome_window_id)."],
                         "image_id": ["type": "string", "description": "Prior image_id when zooming into a pixel region."],
                         "region": [
                             "type": "array",
@@ -188,6 +198,7 @@ public final class MCPServer {
                     "properties": [
                         "goal": ["type": "string", "description": "Optional goal label for speculative plan caching/replay."],
                         "cache_mode": ["type": "string", "enum": ["auto", "replay_only", "bypass"], "description": "Plan cache policy (default 'auto')."],
+                        "include_menus": ["type": "boolean", "description": "Also walk the application's native macOS AXMenuBar items during cu_run (auto-enabled when any step targets MenuBarItem or MenuItem)."],
                         "steps": [
                             "type": "array",
                             "description": "Ordered UI steps (action: click|type|key|scroll|wait|assert) with ref or semantic target {role,label,contains,path_hint} and optional expect predicate.",
@@ -247,7 +258,7 @@ public final class MCPServer {
                         "window_index": ["type": "integer", "minimum": 1, "description": "1-based Chrome window index (works across focus_tab, new_tab, navigate, dom_snapshot, extract_page, eval, upload_file to avoid stealing focus)."],
                         "tab_index": ["type": "integer", "minimum": 1, "description": "1-based tab index within window (works across focus_tab, navigate, dom_snapshot, extract_page, eval, upload_file without switching active tab)."],
                         "tab_id": ["type": "integer", "minimum": 1, "description": "Persistent Chrome tab_id from tabs/new_tab/new_window (immune to window z-order shifts or tab insertions). For close_tab, defaults to most recent owned tab when omitted."],
-                        "chrome_window_id": ["type": "integer", "minimum": 1, "description": "Persistent Chrome window ID for close_window."],
+                        "chrome_window_id": ["type": "integer", "minimum": 1, "description": "Persistent Chrome AppleScript window ID for cu_chrome(close_window) ONLY — not a macOS CGWindowID for cu_scope/cu_observe."],
                         "expected_url_contains": ["type": "string", "description": "Optional fail-closed guard asserting the resolved tab URL contains this substring before acting."],
                         "url_contains": ["type": "string", "description": "Case-insensitive substring matching accessible tab URL or title (for focus_tab)."],
                         "background": ["type": "boolean", "description": "When true on focus_tab, new_tab, or new_window, preserves active tab/window focus without raising Chrome."],
@@ -259,7 +270,7 @@ public final class MCPServer {
                         "url": ["type": "string", "description": "Explicit http:// or https:// URL (required for navigate, new_tab, and new_window)."],
                         "wait_ready": ["type": "boolean", "description": "When navigating or opening new_tab/new_window, wait until document.readyState === 'complete' before returning."],
                         "timeout_ms": ["type": "integer", "minimum": 500, "maximum": 30000, "description": "Wait timeout in ms for wait_ready (default 8000)."],
-                        "js": ["type": "string", "description": "Single synchronous JS expression/IIFE (required for eval; cookie/storage/network/password selectors blocked)."],
+                        "js": ["type": "string", "description": "Single synchronous JS expression or invoked IIFE (() => { ... })() (required for eval; multi-statement blocks and cookie/storage/network/prototype tokens are blocked)."],
                         "max_elements": ["type": "integer", "minimum": 10, "maximum": 300, "description": "Max visible interactive DOM elements to return in dom_snapshot (default 120, range 10..300)."],
                         "path": ["type": "string", "description": "Local non-sensitive file path to populate into Chrome <input type=\"file\"> (required for upload_file)."],
                         "selector": ["type": "string", "description": "Optional CSS selector for target <input type=\"file\"> (searched across document and open Shadow DOM)."],
@@ -362,7 +373,8 @@ public final class MCPServer {
                 "serverInfo": [
                     "name": MCPServer.serverName,
                     "version": MCPServer.serverVersion
-                ]
+                ],
+                "instructions": MCPServer.serverInstructions
             ]
             return makeSuccessResponse(id: id, result: result)
 

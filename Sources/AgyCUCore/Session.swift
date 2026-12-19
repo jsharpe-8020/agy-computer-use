@@ -834,7 +834,8 @@ public final class CUSession {
         let scope = try requireActiveScope()
         try input.watchdog.checkForUserTakeover()
 
-        let initialSnap = ensureSnapshot(for: scope)
+        let includeMenus = ((args["include_menus"] as? Bool) ?? false) || ActionRunner.rawStepsTargetMenu(args["steps"])
+        let initialSnap = ensureSnapshot(for: scope, includeMenus: includeMenus)
         let initialEpoch = currentEpoch()
         let res = try runner.execute(
             rawArgs: args,
@@ -848,7 +849,8 @@ public final class CUSession {
             epochProvider: { [weak self] in self?.currentEpoch() ?? initialEpoch },
             epochBumper: { [weak self] in self?.bumpEpoch() ?? (initialEpoch + 1) },
             background: scopedBackground,
-            webOnly: scopedWebOnly
+            webOnly: scopedWebOnly,
+            includeMenus: includeMenus
         )
         lastSnapshot = res.finalSnapshot
         if res.hardKilled || input.watchdog.isHardKilled {
@@ -2055,9 +2057,12 @@ public final class CUSession {
         }
     }
 
-    private func ensureSnapshot(for scope: (descriptor: WindowDescriptor, axWindow: AXUIElement)) -> AXSnapshot {
+    private func ensureSnapshot(for scope: (descriptor: WindowDescriptor, axWindow: AXUIElement), includeMenus: Bool = false) -> AXSnapshot {
         if let snap = lastSnapshot, snap.windowId == scope.descriptor.windowId {
-            return snap
+            let hasMenus = !includeMenus || snap.nodes.contains(where: { $0.pathTag.hasPrefix("menu") || $0.role == "AXMenuBarItem" || $0.role == "AXMenuItem" })
+            if hasMenus {
+                return snap
+            }
         }
         let newEpoch = bumpEpoch()
         let isBrowser = AXEngine.isBrowserOrElectron(scope.descriptor.bundleId)
@@ -2068,7 +2073,8 @@ public final class CUSession {
             epoch: newEpoch,
             maxNodes: 200,
             webOnly: scopedWebOnly,
-            isBrowser: isBrowser
+            isBrowser: isBrowser,
+            includeMenus: includeMenus
         )
         lastSnapshot = snap
         return snap
@@ -2359,7 +2365,24 @@ public final class CUSession {
             }
             let waitReady = (args["wait_ready"] as? Bool) ?? false
             let timeoutMs = try parseStrictInt(args["timeout_ms"]) ?? 8000
+            let preCgIds = chromeProc.map { ax.allWindowIds(forPid: $0.pid) } ?? Set<CGWindowID>()
             out = try chromeBridge.newWindow(url: url, background: bg, waitReady: waitReady, timeoutMs: timeoutMs)
+            if let proc = chromeProc {
+                var newIds = ax.allWindowIds(forPid: proc.pid).subtracting(preCgIds)
+                var attempts = 0
+                while newIds.isEmpty && attempts < 6 {
+                    Thread.sleep(forTimeInterval: 0.05)
+                    newIds = ax.allWindowIds(forPid: proc.pid).subtracting(preCgIds)
+                    attempts += 1
+                }
+                if !newIds.isEmpty {
+                    let visibleMatch = ax.listWindows(policy: policy, filterPid: proc.pid)
+                        .first(where: { newIds.contains($0.windowId) })?.windowId
+                    if let cgId = visibleMatch ?? newIds.sorted().first {
+                        out["cg_window_id"] = Int(cgId)
+                    }
+                }
+            }
             if let tid = out["tab_id"] as? Int {
                 ownedResources.recordChromeTab(
                     tabId: tid,

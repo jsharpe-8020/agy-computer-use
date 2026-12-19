@@ -362,6 +362,16 @@ public final class AXEngine {
     }
 
     /// Resolve a specific window by `windowId` or `bundleId` and enforce policy.
+    public static func missingWindowMessage(windowId: CGWindowID?, bundleId: String?) -> String {
+        if let wid = windowId {
+            if wid >= 1_000_000 {
+                return "No visible on-screen window matched window_id=\(wid). Values >= 1,000,000 usually come from cu_chrome's AppleScript chrome_window_id, not a macOS CGWindowID; call cu_apps(action:'list') (or use cg_window_id from cu_chrome new_window) to get a valid CGWindowID."
+            }
+            return "No visible on-screen window matched window_id=\(wid). Call cu_apps(action:'list') to refresh live CGWindowIDs."
+        }
+        return "No visible on-screen window matched bundle_id=\(bundleId ?? "")."
+    }
+
     public func resolveWindow(
         windowId: CGWindowID?,
         bundleId: String?,
@@ -386,7 +396,7 @@ public final class AXEngine {
         }
 
         guard let desc = targetDesc else {
-            throw CUError(.outOfScope, "No visible on-screen window matched \(windowId.map { "window_id=\($0)" } ?? "bundle_id=\(bundleId ?? "")").")
+            throw CUError(.outOfScope, Self.missingWindowMessage(windowId: windowId, bundleId: bundleId))
         }
 
         if !desc.allowed {
