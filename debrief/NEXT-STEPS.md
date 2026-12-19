@@ -1,20 +1,22 @@
 # Next steps: agy-computer-use
 
-Updated 2026-12-17. Ordered by value. Each item: why, first action, owner if known.
+Updated 2026-12-18. Ordered by value. Each item: why, first action, owner if known.
 
 ## Do next
 
-1. **Restart any pre-v2.4.0 host sessions when ready to pick up `v2.4.0` MCP schemas — Owner: Founder.** Why: Existing long-lived `agy-cu` child processes spawned before `18:52` still serve `v2.3.0` (`cu_status` check) until that host opens a new session. First action: start a fresh host session and confirm `cu_status` returns `version: "2.4.0"`.
-2. **Re-run `make bench-quick` on v2.4.0 in an idle desktop window — Owner: Founder or Agent.** Why: GUI benchmarks last ran on `41a861f` (`13/13` faults) before AppleScript text (`c17eca4`), security hardening (`0a9d2fd`), and v2.4.0 lifecycle/focus changes. First action: run `make -C /Users/johnsharpe/Work/agy-computer-use bench-quick` when keyboard/mouse are idle.
-3. **Smoke-test `cu_apps(open, ephemeral: true)` + `cu_apps(close)` on a benign GUI app (e.g., Calculator) — Owner: Founder or Agent.** Why: v2.4.0 app close safety is unit-tested (`176/176`) and background-repro tested, while live desktop GUI open/close remains untested to avoid foreground intrusion. First action: run an idle stdio test opening Calculator with `ephemeral: true` and verifying `cu_release` closes it cleanly.
-4. **Approve Items 1–4 in `learning_proposal.md` for `SKILL.md` & publishing skills — Owner: Founder.** Why: Item 1 captures `cu_chrome(eval)` invoked-IIFE and active-tab `<video>` decode lessons in source before the next `make install`. First action: review `learning_proposal.md`.
+1. **Finish remaining AppleScript ID-pinning fixes (`#2`, HIGH) — Owner: Agent.** Why: `navigate`, `focusTab(bg:false)`, and `newTab(bg:false)` are fixed at `92b62f6`, but `atomicJSScript`, `atomicJSFileScript`, `closeTabScript`, `closeTabsBatchScript`, and `closeWindow` still reuse `repeat with w in windows` / `tItem` index specifiers (TOCTOU risk under z-order or tab shifts; `closeTabsBatchScript` snapshots `frontActiveId` once). First action: capture `winId`/`tabId` inside loops, re-resolve by ID before `execute`/close, and re-read `frontActiveId` per iteration.
+2. **Harden idle tab reaper, signal exit & `cu_system` (`#5`, `#6`, `#8`, MEDIUM) — Owner: Agent.** Why: `reapIdleEphemeralTabs()` can race active `cu_chrome` calls (tab touched after call, not before) and `shutdownCleanup`; `SIGTERM` returns early if EOF cleanup is in progress then calls `exit(0)`; `runOsascriptSimple` lacks a timeout/concurrent pipe drain. First action: touch tabs before `chromeBridge.*`, serialize reaper/shutdown closing, wait for in-progress cleanup in signal handler, and add bounded timeout to `runOsascriptSimple`.
+3. **Re-run `make bench-quick` on HEAD (`92b62f6`) in an idle desktop window — Owner: Founder or Agent.** Why: `162840b` runs hit `USER_TOOK_OVER` (`10/13`, `12/13`), leaving `e3c5bc0` as the last clean `13/13` idle benchmark. First action: run `make -C /Users/johnsharpe/work/agy-computer-use bench-quick` while mouse/keyboard are idle.
+4. **Fix `WINDOW_CHANGED` pure-translation click offset & `handleScroll` check (`#7`, MEDIUM) — Owner: Agent.** Why: moving a window without resizing skips `WINDOW_CHANGED` while clicking stale `beforeSnap` coordinates; `handleScroll` omits `verifyWindowGeometryUnchanged`. First action: add origin delta adjustment or reject translation in `validateWindowGeometry` and check geometry in `handleScroll`.
+5. **Restart pre-`92b62f6` host sessions & smoke-test `cu_apps(open, ephemeral: true)` — Owner: Founder.** Why: running sessions retain pre-install binaries until restarted; live GUI app open/close remains unit-only. First action: open a fresh session and check `cu_status` returns `version: "2.5.0"`.
 
 ## Open questions
 
 | question | who can answer | blocks |
 |---|---|---|
-| Approve Items 1–4 in `learning_proposal.md`? | Founder | `computer-use` & `~/Work` publishing skill updates |
+| Should `openedInForeground: true` (`#13`) keep `checkUserViewing: true` inside idle reaper / signal-exit cleanup? | Founder | Tab auto-close policy when user focused a tab |
+| Should `cu_system(action: "shut_down", dry_run: true)` (`#11`) classify `risk_tier: "final"` without throwing `CONFIRM_REQUIRED`? | Founder | Consistent `dry_run` contract |
 
-## Deferred findings from review
+## Deferred findings from v2.5.0 (`6ff0ba6`) review
 
-None from the v2.4.0 (`fffd265`) review: all 9 findings (`#1`–`#9`) were verified and fixed at `5bb9edd`.
+- `#2` (remaining scripts), `#4` (uninterruptible runaway JS worker `Thread` leak on timeout), `#5`–`#8` (MEDIUM), `#9` (`performAction` unadvertised action names), `#10` (BFS `clipRect` pruning `AXPopover`/`AXSheet`/`AXDrawer`/context `AXMenu`), `#11` (`cu_system` `dry_run` integer `value: 50` validation + `final` contract), `#13` (`openedInForeground` vs `SKIPPED_USER_VIEWING`). Fixed at `92b62f6`: `#1`, `#2` (`navigate`), `#3`, `#4` (`RunState` lock + `execLock`), `#12`, `#14`.
