@@ -41,24 +41,34 @@ public enum OutputGuard {
         let fullPath = (outputsDir as NSString).appendingPathComponent(fileName)
 
         let fm = FileManager.default
-        if !fm.fileExists(atPath: outputsDir) {
-            try? fm.createDirectory(atPath: outputsDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        } else {
-            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: outputsDir)
-        }
         var savedPath: String?
-        let fd = Darwin.open(fullPath, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0o600)
-        if fd >= 0 {
-            data.withUnsafeBytes { buf in
-                var written = 0
-                while written < buf.count {
-                    let n = Darwin.write(fd, buf.baseAddress!.advanced(by: written), buf.count - written)
-                    if n <= 0 { break }
-                    written += n
-                }
+        var dirSt = stat()
+        let exists = Darwin.lstat(outputsDir, &dirSt) == 0
+        let dirSafe: Bool
+        if exists {
+            let mode = dirSt.st_mode & S_IFMT
+            dirSafe = (mode == S_IFDIR)
+            if dirSafe {
+                _ = Darwin.chmod(outputsDir, 0o700)
             }
-            _ = Darwin.close(fd)
-            savedPath = fullPath
+        } else {
+            try? fm.createDirectory(atPath: outputsDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            dirSafe = (Darwin.lstat(outputsDir, &dirSt) == 0) && ((dirSt.st_mode & S_IFMT) == S_IFDIR)
+        }
+        if dirSafe {
+            let fd = Darwin.open(fullPath, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0o600)
+            if fd >= 0 {
+                data.withUnsafeBytes { buf in
+                    var written = 0
+                    while written < buf.count {
+                        let n = Darwin.write(fd, buf.baseAddress!.advanced(by: written), buf.count - written)
+                        if n <= 0 { break }
+                        written += n
+                    }
+                }
+                _ = Darwin.close(fd)
+                savedPath = fullPath
+            }
         }
 
         let headBytes = max(64, Int(Double(maxBytes) * 0.60))
@@ -73,7 +83,7 @@ public enum OutputGuard {
 
     private static func decodeUTF8Prefix(_ data: Data, limit: Int) -> String {
         var end = min(limit, data.count)
-        while end > 0 && (data[end] & 0xC0) == 0x80 && end < data.count {
+        while end > 0 && end < data.count && (data[end] & 0xC0) == 0x80 {
             end -= 1
         }
         return String(decoding: data.prefix(end), as: UTF8.self)

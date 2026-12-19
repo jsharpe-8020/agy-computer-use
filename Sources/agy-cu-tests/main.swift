@@ -2386,8 +2386,14 @@ func runV30Tests() async throws {
     check(listRespLine.contains("cu_script") && !listRespLine.contains("cu_drag"), "Minimal MCPServer tools/list omits non-core tools")
     let statusRespLine = await minServer.handleJSONLine("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"cu_status\",\"arguments\":{}}}") ?? ""
     check(statusRespLine.contains("timing_ms") && statusRespLine.contains("\"isError\":false"), "Minimal MCPServer still dispatches full toolset and emits timing_ms")
+    let inflightTask = Task {
+        await minServer.handleJSONLine("{\"jsonrpc\":\"2.0\",\"id\":999,\"method\":\"tools/call\",\"params\":{\"name\":\"cu_script\",\"arguments\":{\"code\":\"sleep(1500); return 1;\",\"timeout_ms\":3000}}}")
+    }
+    try? await Task.sleep(nanoseconds: 60_000_000)
     let cancelResp = await minServer.handleJSONLine("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":999}}")
-    check(cancelResp == nil && minSession.isCancelRequested(), "notifications/cancelled returns nil and flips session cancel flag")
+    let wasCancelled = minSession.isCancelRequested()
+    _ = await inflightTask.value
+    check(cancelResp == nil && wasCancelled, "notifications/cancelled returns nil and cancels active in-flight task")
     minSession.clearCancel()
 
     // 8. DaemonServer + Unix socket peer UID + multi-client concurrency + clean unlink
@@ -2607,6 +2613,159 @@ func runV30FullSweepTests() async throws {
     check((forwarded["ok"] as? Bool) == true && (forwarded["node"] as? String) == "win-box", "RemoteNodeHub forwards tools/call and returns node response")
 }
 
+func runV3HardeningTests() async throws {
+    let fm = FileManager.default
+    let tmpDir = NSTemporaryDirectory() + "agy-cu-v3-harden-\(UUID().uuidString.prefix(8))"
+    try fm.createDirectory(atPath: tmpDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(atPath: tmpDir) }
+
+    // 1. Finding #1: Strict CDP loopback allowlist rejects attacker DNS & unspecified addresses
+    check(ChromeCDPClient.validateLoopbackWebSocketURL("ws://127.0.0.1:9222/devtools/page/1") != nil, "strict loopback accepts 127.0.0.1")
+    check(ChromeCDPClient.validateLoopbackWebSocketURL("ws://127.0.0.2:9222/devtools/page/1") != nil, "strict loopback accepts 127.0.0.2")
+    check(ChromeCDPClient.validateLoopbackWebSocketURL("ws://localhost:9222/devtools/page/1") != nil, "strict loopback accepts localhost")
+    check(ChromeCDPClient.validateLoopbackWebSocketURL("ws://[::1]:9222/devtools/page/1") != nil, "strict loopback accepts ::1")
+    check(ChromeCDPClient.validateLoopbackWebSocketURL("ws://[::ffff:127.0.0.1]:9222/devtools/page/1") != nil, "strict loopback accepts ::ffff:127.0.0.1")
+    check(ChromeCDPClient.validateLoopbackWebSocketURL("ws://127.evil.com:9222/devtools/page/1") == nil, "strict loopback rejects 127.evil.com")
+    check(ChromeCDPClient.validateLoopbackWebSocketURL("ws://127.0.0.1.attacker.example:9222/devtools/page/1") == nil, "strict loopback rejects 127.0.0.1.attacker.example")
+    check(ChromeCDPClient.validateLoopbackWebSocketURL("ws://[::ffff:127.evil.com]:9222/devtools/page/1") == nil, "strict loopback rejects [::ffff:127.evil.com]")
+    check(ChromeCDPClient.validateLoopbackWebSocketURL("ws://0.0.0.0:9222/devtools/page/1") == nil, "strict loopback rejects 0.0.0.0")
+    check(ChromeCDPClient.validateLoopbackWebSocketURL("ws://[::]:9222/devtools/page/1") == nil, "strict loopback rejects ::")
+
+    // 2. Finding #2, #6 & #7: CDP URL decoy guard, targetId validation, and secret redaction
+    check(!ChromeBridge.cdpURLMatchesNeedle(url: "https://decoy.invalid/?ref=example.com", needle: "example.com"), "cdpURLMatchesNeedle rejects query-param decoy")
+    check(ChromeBridge.cdpURLMatchesNeedle(url: "https://app.example.com/dashboard", needle: "example.com"), "cdpURLMatchesNeedle matches host/path")
+    let redactedMsg = ChromeCDPClient.redactMessage("Authorization: Bearer sk-FAKE_SECRET_1234567890")
+    check(!redactedMsg.contains("sk-FAKE_SECRET") && !redactedMsg.contains("Bearer ") && redactedMsg.contains("<REDACTED>"), "redactMessage strips Bearer token")
+    let cleanNetURL = ChromeCDPClient.sanitizeNetworkURL("https://user:pass@app.example.com/cb#access_token=SECRET_FRAG_999")
+    check(cleanNetURL == "https://app.example.com/cb", "sanitizeNetworkURL strips userinfo and #fragment")
+
+    check(ChromeBridge.isValidCDPTargetId("ABC123_def-456"), "isValidCDPTargetId accepts safe ID")
+    check(!ChromeBridge.isValidCDPTargetId("../../json/version"), "isValidCDPTargetId rejects traversal")
+    check(!ChromeBridge.isValidCDPTargetId("a/b"), "isValidCDPTargetId rejects slash")
+    check(!ChromeBridge.isValidCDPTargetId(""), "isValidCDPTargetId rejects empty")
+    let cdp = ChromeCDPClient()
+    check(!cdp.closeTarget(targetId: "../../json/version", port: 19999, timeoutSec: 0.2), "closeTarget rejects traversal targetId")
+
+    // 3. Finding #3: PolicyRule fail-closed on malformed JSON, trailing-dot FQDN, wired riskTier & domain
+    let badPolicyPath = tmpDir + "/bad-policy.json"
+    try "{ not valid json".write(toFile: badPolicyPath, atomically: true, encoding: .utf8)
+    let badPol = SecurityPolicy(policyPath: badPolicyPath)
+    check(badPol.evaluateRule(bundleId: "com.example.safe", action: "cu_click").decision == .deny, "PolicyRule fails closed on malformed policy.json")
+
+    let dotPol = SecurityPolicy(config: UserPolicyConfig(rules: [
+        PolicyRule(domain: "bank.example", decision: .deny, reason: "no bank"),
+        PolicyRule(riskTier: "final", decision: .deny, reason: "no final")
+    ]))
+    check(dotPol.evaluateRule(domain: "sub.bank.example.").decision == .deny, "PolicyRule normalizes trailing-dot FQDN")
+    let wiredSession = CUSession(policy: dotPol, startEventTap: false)
+    let deniedFinal = await wiredSession.callTool(name: "cu_click", args: ["label": "Delete permanently"])
+    check(deniedFinal.isError && (deniedFinal.payload["error_code"] as? String) == "DENIED_APP", "CUSession wires riskTier=final into PolicyRule")
+    let deniedDomain = await wiredSession.callTool(name: "cu_chrome", args: ["action": "navigate", "url": "https://sub.bank.example./home"])
+    check(deniedDomain.isError && (deniedDomain.payload["error_code"] as? String) == "DENIED_APP", "CUSession wires cu_chrome domain into PolicyRule")
+
+    // 4. Finding #4: OSAScriptCache sanitizes huge/NaN/Inf timeoutSec without trapping
+    let osa = OSAScriptCache()
+    check(osa.executeOnCurrentThread("return 42", timeoutSec: 1e30)?.stdout == "42", "OSAScriptCache clamps 1e30 timeoutSec safely")
+    check(osa.executeOnCurrentThread("return 42", timeoutSec: .infinity)?.stdout == "42", "OSAScriptCache sanitizes Inf timeoutSec safely")
+    check(osa.executeOnCurrentThread("return 42", timeoutSec: .nan)?.stdout == "42", "OSAScriptCache sanitizes NaN timeoutSec safely")
+
+    // 5. Finding #5: StuckDetector blocks on 4th thrown CUError
+    let errSession = CUSession(startEventTap: false)
+    var codes: [String] = []
+    for _ in 0..<4 {
+        let r = await errSession.callTool(name: "cu_click", args: ["x": 10, "y": 10])
+        codes.append((r.payload["error_code"] as? String) ?? "")
+    }
+    check(codes.count == 4 && codes[0] == "OUT_OF_SCOPE" && codes[3] == "STUCK_LOOP", "StuckDetector promotes 4th repeated thrown CUError to STUCK_LOOP")
+
+    // 6. Finding #8: cancelRequest ignores unknown request IDs
+    let cancelSession = CUSession(startEventTap: false)
+    let cancelServer = MCPServer(session: cancelSession)
+    cancelServer.cancelRequest(id: "does-not-exist-999")
+    check(!cancelSession.isCancelRequested(), "cancelRequest does not cancel session for unknown request ID")
+
+    // 7. Finding #9: SessionJournal preserves corrupt pid=0 journals during reap
+    let jDir = tmpDir + "/journal"
+    try fm.createDirectory(atPath: jDir, withIntermediateDirectories: true)
+    let corruptPath = jDir + "/corrupt-no-pid.jsonl"
+    try "{broken\n".write(toFile: corruptPath, atomically: true, encoding: .utf8)
+    let reap = SessionJournal.reapOrphanedSessions(journalDir: jDir, chromeBridge: nil, dryRun: false)
+    check(reap.orphanedFound == 0 && fm.fileExists(atPath: corruptPath), "reapOrphanedSessions preserves corrupt pid=0 journal")
+
+    // 8. Finding #10: RecipeStore single-pass substitution, collision-free slugs, symlink parent refusal
+    let steps = [CompiledStep(action: "type", text: "{{a}} {{b}}")]
+    let once = RecipeStore.renderSteps(steps, params: ["a": "{{b}}", "b": "INJECTED"])
+    check(once[0].text == "{{b}} INJECTED", "RecipeStore renderSteps is single-pass (no double-substitution)")
+
+    let rStore = RecipeStore(rootDir: tmpDir + "/recipes")
+    try rStore.save(StoredRecipe(name: "a b", bundleId: "com.example.x", kind: "cu_run", description: "1", steps: [CompiledStep(action: "type", text: "FIRST")]))
+    try rStore.save(StoredRecipe(name: "a/b", bundleId: "com.example.x", kind: "cu_run", description: "2", steps: [CompiledStep(action: "type", text: "SECOND")]))
+    check(rStore.list(bundleId: "com.example.x").count == 2, "RecipeStore slugs distinguish 'a b' and 'a/b'")
+    check(rStore.load(bundleId: "com.example.x", name: "a b")?.steps?[0].text == "FIRST", "RecipeStore preserves 'a b' without overwrite")
+
+    let symTarget = tmpDir + "/real-target"
+    try fm.createDirectory(atPath: symTarget, withIntermediateDirectories: true)
+    let symRoot = tmpDir + "/sym-recipes"
+    try fm.createSymbolicLink(atPath: symRoot, withDestinationPath: symTarget)
+    let symStore = RecipeStore(rootDir: symRoot)
+    var symRejected = false
+    do {
+        try symStore.save(StoredRecipe(name: "s", bundleId: "com.example.x", kind: "cu_run", description: "s", steps: []))
+    } catch {
+        symRejected = true
+    }
+    check(symRejected && ((try? fm.contentsOfDirectory(atPath: symTarget))?.isEmpty ?? false), "RecipeStore refuses symlinked rootDir")
+
+    // OutputGuard symlinked outputsDir refusal
+    let symOutTarget = tmpDir + "/real-out"
+    try fm.createDirectory(atPath: symOutTarget, withIntermediateDirectories: true)
+    let symOut = tmpDir + "/sym-out"
+    try fm.createSymbolicLink(atPath: symOut, withDestinationPath: symOutTarget)
+    let bigText = String(repeating: "x", count: 1200)
+    let tr = OutputGuard.truncateIfNeeded(bigText, maxBytes: 256, label: "sym", outputsDir: symOut)
+    check(tr.truncated && tr.fullPath == nil && ((try? fm.contentsOfDirectory(atPath: symOutTarget))?.isEmpty ?? false), "OutputGuard refuses to spill into symlinked outputsDir")
+
+    // 9. Finding #11: RemoteNodeHub evicts old FD on duplicate node_id registration
+    let dupHub = try RemoteNodeHub(port: 0, authToken: "tok-dup")
+    try dupHub.start()
+    defer { dupHub.stop() }
+    func connectAndReg() -> Int32 {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = dupHub.boundPort.bigEndian
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        _ = withUnsafePointer(to: &addr) { p in p.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
+        let msg = "{\"type\":\"register\",\"node_id\":\"worker-1\",\"token\":\"tok-dup\"}\n"
+        _ = msg.data(using: .utf8)!.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) }
+        var buf = [UInt8](repeating: 0, count: 256)
+        _ = Darwin.read(fd, &buf, buf.count)
+        return fd
+    }
+    let oldFd = connectAndReg()
+    let newFd = connectAndReg()
+    var pfd = pollfd(fd: oldFd, events: Int16(POLLIN), revents: 0)
+    _ = Darwin.poll(&pfd, 1, 200)
+    let oldClosed = (pfd.revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0
+    _ = Darwin.close(oldFd)
+    _ = Darwin.close(newFd)
+    check(oldClosed && dupHub.listNodes().count == 1, "RemoteNodeHub evicts previous FD on duplicate node_id")
+
+    // 10. Finding #12: annotateNewElements length-prefixed multiset delta
+    let bridge = ChromeBridge()
+    _ = bridge.annotateNewElements(tabKey: "t1", url: "https://example.com", elements: [
+        ["tag": "button", "role": "button", "label": "Delete", "href": ""],
+        ["tag": "a", "role": "x", "label": "y|z", "href": ""]
+    ])
+    let delta = bridge.annotateNewElements(tabKey: "t1", url: "https://example.com", elements: [
+        ["tag": "button", "role": "button", "label": "Delete", "href": ""],
+        ["tag": "button", "role": "button", "label": "Delete", "href": ""],
+        ["tag": "a", "role": "x|y", "label": "z", "href": ""]
+    ])
+    check(delta.newCount == 2, "annotateNewElements detects duplicate button and '|' boundary collision")
+}
+
 @main
 struct AgyCUTestsRunner {
     static func main() async {
@@ -2633,6 +2792,7 @@ struct AgyCUTestsRunner {
             await runV253DeepSeekAuditFixTests()
             try await runV30Tests()
             try await runV30FullSweepTests()
+            try await runV3HardeningTests()
         } catch {
             failedTests += 1
             print("UNEXPECTED ERROR: \(error)")

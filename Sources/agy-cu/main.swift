@@ -79,9 +79,18 @@ struct AgyCUEntrypoint {
             }
 
             var nodeHub: RemoteNodeHub?
-            if let portRaw = flagValue(args, name: "--node-port"),
-               let portNum = UInt16(portRaw),
-               let token = ProcessInfo.processInfo.environment["AGY_CU_NODE_TOKEN"] {
+            if let portRaw = flagValue(args, name: "--node-port") {
+                guard let portNum = UInt16(portRaw), portNum > 0 else {
+                    writeStderr("agy-cu --node-port requires a valid TCP port (1-65535).")
+                    daemon.stop()
+                    exit(2)
+                }
+                guard let token = ProcessInfo.processInfo.environment["AGY_CU_NODE_TOKEN"],
+                      !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    writeStderr("agy-cu --node-port requires non-empty AGY_CU_NODE_TOKEN.")
+                    daemon.stop()
+                    exit(1)
+                }
                 do {
                     let hub = try RemoteNodeHub(port: portNum, authToken: token)
                     try hub.start()
@@ -188,7 +197,31 @@ struct AgyCUEntrypoint {
         // Concurrent stdio JSON-RPC dispatch: independent read-only calls and
         // notifications/cancelled execute immediately without head-of-line blocking.
         let server = MCPServer(session: session, profile: profile)
-        var inFlightTasks: [Task<Void, Never>] = []
+        final class InFlightTaskRegistry: @unchecked Sendable {
+            private let lock = NSLock()
+            private var tasks: [UInt64: Task<Void, Never>] = [:]
+            private var nextId: UInt64 = 0
+
+            func nextKey() -> UInt64 {
+                lock.withLock {
+                    nextId &+= 1
+                    return nextId
+                }
+            }
+
+            func insert(_ tid: UInt64, task: Task<Void, Never>) {
+                lock.withLock { tasks[tid] = task }
+            }
+
+            func remove(_ tid: UInt64) {
+                lock.withLock { _ = tasks.removeValue(forKey: tid) }
+            }
+
+            func snapshot() -> [Task<Void, Never>] {
+                lock.withLock { Array(tasks.values) }
+            }
+        }
+        let registry = InFlightTaskRegistry()
 
         while let line = readLine(strippingNewline: true) {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -203,17 +236,16 @@ struct AgyCUEntrypoint {
                 continue
             }
 
+            let tid = registry.nextKey()
             let task = Task.detached(priority: .userInitiated) {
+                defer { registry.remove(tid) }
                 if let response = await server.handleJSONLine(trimmed) {
                     stdoutWriter.writeLine(response)
                 }
             }
-            inFlightTasks.append(task)
-            if inFlightTasks.count >= 64 {
-                inFlightTasks.removeAll(where: { $0.isCancelled })
-            }
+            registry.insert(tid, task: task)
         }
-        for task in inFlightTasks {
+        for task in registry.snapshot() {
             await task.value
         }
         session.shutdownCleanup(closeEphemeralTabs: true)

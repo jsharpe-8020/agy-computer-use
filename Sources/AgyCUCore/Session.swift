@@ -355,10 +355,13 @@ public final class CUSession {
                 ownedResources.removeChromeTab(tabId: r.tabId)
             case "SKIPPED_USER_VIEWING":
                 ownedResources.pinChromeTab(tabId: r.tabId, reason: "user_viewing")
+                journal.recordTabPinned(tabId: r.tabId, reason: "user_viewing")
             case "SKIPPED_USER_NAVIGATED":
                 ownedResources.pinChromeTab(tabId: r.tabId, reason: "user_navigated")
+                journal.recordTabPinned(tabId: r.tabId, reason: "user_navigated")
             default:
                 ownedResources.pinChromeTab(tabId: r.tabId, reason: "close_blocked")
+                journal.recordTabPinned(tabId: r.tabId, reason: "close_blocked")
             }
         }
     }
@@ -462,8 +465,16 @@ public final class CUSession {
         if isMutating {
             clearCancel()
             intentSeq = journal.recordStepIntent(tool: name, target: targetKey)
-            // Enforce tiered policy rules (`deny` / `ask` / `allow`) with immutable hard-denylist precedence.
-            let ruleRes = policy.evaluateRule(bundleId: curBundleId.isEmpty ? nil : curBundleId, action: name)
+        }
+        // Enforce tiered policy rules (`deny` / `ask` / `allow`) with immutable hard-denylist precedence.
+        if isMutating || name == "cu_chrome" || name == "cu_system" {
+            let ctx = extractPolicyContext(name: name, args: args, curBundleId: curBundleId)
+            let ruleRes = policy.evaluateRule(
+                bundleId: ctx.bundleId,
+                domain: ctx.domain,
+                action: ctx.action,
+                riskTier: ctx.riskTier
+            )
             if ruleRes.decision == .deny {
                 let err = CUError(.deniedApp, ruleRes.reason ?? "Blocked by policy rule.")
                 if let iseq = intentSeq { journal.recordStepFailed(intentSeq: iseq, tool: name, errorCode: err.code.rawValue, timingMs: 0) }
@@ -592,26 +603,46 @@ public final class CUSession {
                 ownedResources.pinAll(reason: err.code.rawValue)
                 journal.append(type: "tab_pinned", data: ["reason": err.code.rawValue])
             }
+            var effectiveErr = err
+            var extraPayload: [String: Any] = [:]
             if isMutating && err.code != .stuckLoop && err.code != .userTookOver && err.code != .sessionReleased {
-                _ = stuckDetector.record(
+                let verdict = stuckDetector.record(
                     tool: name,
                     targetKey: targetKey,
                     preStateHash: preStateHash,
                     postStateHash: preStateHash,
                     errorCode: err.code.rawValue
                 )
+                switch verdict {
+                case .ok:
+                    break
+                case .warn(let reason, let count, let hint):
+                    extraPayload["stuck_warning"] = ["reason": reason, "count": count, "hint": hint]
+                case .block(let reason, let count, let hint):
+                    if !curBundleId.isEmpty && !preStateHash.isEmpty {
+                        stuckDetector.recordDeadEnd(bundleId: curBundleId, stateHash: preStateHash, tool: name, targetKey: targetKey, reason: hint)
+                    }
+                    effectiveErr = CUError(.stuckLoop, hint, details: [
+                        "reason": reason,
+                        "count": count,
+                        "target": targetKey,
+                        "last_error_code": err.code.rawValue
+                    ])
+                }
             }
-            PhaseTimer.emitOTelSpan(tool: name, ok: false, phasesMs: phases, errorCode: err.code.rawValue)
+            PhaseTimer.emitOTelSpan(tool: name, ok: false, phasesMs: phases, errorCode: effectiveErr.code.rawValue)
             audit.record(
                 tool: name,
                 windowId: scopedWindowId,
                 bundleId: scopedBundleId,
                 ok: false,
-                errorCode: err.code.rawValue,
-                targetSummary: err.message,
+                errorCode: effectiveErr.code.rawValue,
+                targetSummary: effectiveErr.message,
                 extra: ["timing_ms": (elapsedMs * 100.0).rounded() / 100.0]
             )
-            return ToolResponse(payload: attachTiming(err.toDictionary(), phases: phases), isError: true)
+            var outDict = effectiveErr.toDictionary()
+            for (k, v) in extraPayload { outDict[k] = v }
+            return ToolResponse(payload: attachTiming(outDict, phases: phases), isError: true)
         } catch {
             let phases = timer.snapshot()
             let elapsedMs = phases["total"] ?? 0
@@ -864,6 +895,55 @@ public final class CUSession {
         throw CUError(.invalidParams, "Unsupported cu_apps action '\(action)'. Expected 'list', 'open', or 'close'.")
     }
 
+    private func extractPolicyContext(name: String, args: [String: Any], curBundleId: String) -> (bundleId: String?, domain: String?, action: String, riskTier: String) {
+        let bundleId: String? = (name == "cu_chrome") ? "com.google.Chrome" : (curBundleId.isEmpty ? nil : curBundleId)
+
+        func hostFromString(_ raw: String?) -> String? {
+            guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+            let candidate = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
+            return URL(string: candidate)?.host
+        }
+
+        var domain: String?
+        if name == "cu_chrome" {
+            domain = hostFromString(args["url"] as? String)
+                ?? hostFromString(args["expected_url_contains"] as? String)
+                ?? hostFromString(args["url_contains"] as? String)
+            if domain == nil, let tid = (args["tab_id"] as? NSNumber)?.intValue {
+                domain = hostFromString(ownedResources.ownedChromeTab(tid)?.lastAgentURL)
+            }
+        }
+
+        let riskTier: String
+        if name == "cu_chrome" {
+            let act = ((args["action"] as? String) ?? "").lowercased()
+            if Self.readOnlyChromeActions.contains(act) {
+                riskTier = SecurityPolicy.ActionRiskTier.look.rawValue
+            } else if act == "upload_file" || act == "close_window" {
+                riskTier = SecurityPolicy.ActionRiskTier.final.rawValue
+            } else {
+                riskTier = SecurityPolicy.ActionRiskTier.change.rawValue
+            }
+        } else if name == "cu_system" {
+            let act = ((args["action"] as? String) ?? "").lowercased()
+            if ["volume_get", "dark_mode_get", "battery", "frontmost"].contains(act) {
+                riskTier = SecurityPolicy.ActionRiskTier.look.rawValue
+            } else if ["shutdown", "restart", "sleep", "lock_screen"].contains(act) {
+                riskTier = SecurityPolicy.ActionRiskTier.final.rawValue
+            } else {
+                riskTier = SecurityPolicy.ActionRiskTier.change.rawValue
+            }
+        } else {
+            let label = (args["label"] as? String)
+                ?? (args["title"] as? String)
+                ?? ((args["target"] as? [String: Any])?["label"] as? String)
+            let combo = (args["combo"] as? String) ?? (args["keys"] as? String)
+            riskTier = SecurityPolicy.classifyRiskTier(tool: name, label: label, keyCombo: combo).rawValue
+        }
+
+        return (bundleId, domain, name, riskTier)
+    }
+
     private func handleScope(_ args: [String: Any]) throws -> ToolResponse {
         let widNum = (args["window_id"] as? NSNumber)?.uint32Value
         let wid = widNum.map { CGWindowID($0) }
@@ -874,10 +954,7 @@ public final class CUSession {
         let resolved = try ax.resolveWindow(windowId: wid, bundleId: bid, policy: policy)
         let desc = resolved.descriptor
 
-        if let lt = leaseTable {
-            try lt.acquireWindow(desc.windowId, clientId: clientId)
-        }
-
+        let prevWindowId = scopedWindowId
         if focus || !background {
             try foregroundLock.acquire()
             if focus {
@@ -885,6 +962,13 @@ public final class CUSession {
             }
         } else {
             foregroundLock.release()
+        }
+
+        if let lt = leaseTable {
+            try lt.acquireWindow(desc.windowId, clientId: clientId)
+            if let oldWid = prevWindowId, oldWid != desc.windowId {
+                lt.releaseWindow(oldWid, clientId: clientId)
+            }
         }
 
         if let prevPid = scopedPid, prevPid != desc.pid {
@@ -2108,12 +2192,15 @@ public final class CUSession {
                                 closedTabIds.append(res.tabId)
                             case "SKIPPED_USER_VIEWING":
                                 ownedResources.pinChromeTab(tabId: res.tabId, reason: "user_viewing")
+                                journal.recordTabPinned(tabId: res.tabId, reason: "user_viewing")
                                 skippedTabs.append(["tab_id": res.tabId, "url": res.url, "reason": "user_viewing"])
                             case "SKIPPED_USER_NAVIGATED":
                                 ownedResources.pinChromeTab(tabId: res.tabId, reason: "user_navigated")
+                                journal.recordTabPinned(tabId: res.tabId, reason: "user_navigated")
                                 skippedTabs.append(["tab_id": res.tabId, "url": res.url, "reason": "user_navigated"])
                             default:
                                 ownedResources.pinChromeTab(tabId: res.tabId, reason: "close_blocked")
+                                journal.recordTabPinned(tabId: res.tabId, reason: "close_blocked")
                                 skippedTabs.append(["tab_id": res.tabId, "url": res.url, "reason": "close_blocked"])
                             }
                         }
@@ -2983,17 +3070,20 @@ public final class CUSession {
             out = try chromeBridge.navigate(url: url, windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains, waitReady: waitReady, timeoutMs: timeoutMs)
             if let tid = out["tab_id"] as? Int, let finalURL = out["url"] as? String {
                 ownedResources.updateChromeTabURL(tabId: tid, url: finalURL)
+                journal.recordTabUpdated(tabId: tid, url: finalURL)
             }
         case "dom_snapshot":
             let maxEls = try parseStrictInt(args["max_elements"]) ?? 120
             out = try chromeBridge.domSnapshot(maxElements: maxEls, windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains)
             if let tid = out["tab_id"] as? Int, let finalURL = out["url"] as? String {
                 ownedResources.updateChromeTabURL(tabId: tid, url: finalURL)
+                journal.recordTabUpdated(tabId: tid, url: finalURL)
             }
         case "extract_page":
             out = try chromeBridge.extractPage(windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains)
             if let tid = out["tab_id"] as? Int, let finalURL = out["url"] as? String {
                 ownedResources.updateChromeTabURL(tabId: tid, url: finalURL)
+                journal.recordTabUpdated(tabId: tid, url: finalURL)
             }
         case "eval":
             guard let js = args["js"] as? String else {
@@ -3002,6 +3092,7 @@ public final class CUSession {
             out = try chromeBridge.evalJS(js, windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains)
             if let tid = out["tab_id"] as? Int, let finalURL = out["url"] as? String {
                 ownedResources.updateChromeTabURL(tabId: tid, url: finalURL)
+                journal.recordTabUpdated(tabId: tid, url: finalURL)
             }
         case "upload_file":
             guard let path = args["path"] as? String else {
@@ -3022,6 +3113,7 @@ public final class CUSession {
             )
             if let tid = out["tab_id"] as? Int, let finalURL = out["url"] as? String {
                 ownedResources.updateChromeTabURL(tabId: tid, url: finalURL)
+                journal.recordTabUpdated(tabId: tid, url: finalURL)
             }
         case "close_tab":
             let targetTid: Int
@@ -3094,6 +3186,7 @@ public final class CUSession {
                     if let tid = item["tab_id"] as? Int,
                        let rsn = item["reason"] as? String {
                         ownedResources.pinChromeTab(tabId: tid, reason: rsn)
+                        journal.recordTabPinned(tabId: tid, reason: rsn)
                     }
                 }
             }
@@ -3145,6 +3238,7 @@ public final class CUSession {
                     ownedResources.removeChromeTab(tabId: targetTid)
                 } else if closeRes.status == "SKIPPED_USER_VIEWING" || closeRes.status == "SKIPPED_USER_NAVIGATED" {
                     ownedResources.pinChromeTab(tabId: targetTid, reason: closeRes.status.lowercased())
+                    journal.recordTabPinned(tabId: targetTid, reason: closeRes.status.lowercased())
                 }
                 out["auto_closed"] = isClosed
                 if !isClosed {

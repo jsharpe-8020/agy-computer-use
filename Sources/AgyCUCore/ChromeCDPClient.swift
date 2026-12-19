@@ -107,6 +107,7 @@ public final class ChromeCDPClient: @unchecked Sendable {
 
     deinit {
         disconnectAll()
+        session.invalidateAndCancel()
     }
 
     /// Strictly validate that a CDP WebSocket URL is loopback-only (`ws://127.0.0.1|localhost|::1:...`).
@@ -115,7 +116,7 @@ public final class ChromeCDPClient: @unchecked Sendable {
               let scheme = url.scheme?.lowercased(),
               scheme == "ws" || scheme == "wss",
               let host = url.host,
-              ChromeBridge.isCDPLoopbackHost(host) else {
+              ChromeBridge.isStrictLoopbackConnectHost(host) else {
             return nil
         }
         return url
@@ -144,7 +145,7 @@ public final class ChromeCDPClient: @unchecked Sendable {
         guard Self.isEnabled,
               let url = URL(string: "http://127.0.0.1:\(port)/json/list"),
               let host = url.host,
-              ChromeBridge.isCDPLoopbackHost(host) else {
+              ChromeBridge.isStrictLoopbackConnectHost(host) else {
             return nil
         }
         var req = URLRequest(url: url)
@@ -274,7 +275,7 @@ public final class ChromeCDPClient: @unchecked Sendable {
         guard let encoded = url.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
               let reqURL = URL(string: "http://127.0.0.1:\(port)/json/new?\(encoded)"),
               let host = reqURL.host,
-              ChromeBridge.isCDPLoopbackHost(host) else {
+              ChromeBridge.isStrictLoopbackConnectHost(host) else {
             return nil
         }
         var req = URLRequest(url: reqURL)
@@ -306,11 +307,13 @@ public final class ChromeCDPClient: @unchecked Sendable {
     }
 
     public func closeTarget(targetId: String, port: Int = ChromeCDPClient.defaultPort, timeoutSec: Double = 2.0) -> Bool {
+        guard ChromeBridge.isValidCDPTargetId(targetId) else {
+            return false
+        }
         disconnect(targetId: targetId)
-        guard let encoded = targetId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
-              let reqURL = URL(string: "http://127.0.0.1:\(port)/json/close/\(encoded)"),
+        guard let reqURL = URL(string: "http://127.0.0.1:\(port)/json/close/\(targetId)"),
               let host = reqURL.host,
-              ChromeBridge.isCDPLoopbackHost(host) else {
+              ChromeBridge.isStrictLoopbackConnectHost(host) else {
             return false
         }
         var req = URLRequest(url: reqURL)
@@ -485,6 +488,43 @@ public final class ChromeCDPClient: @unchecked Sendable {
         }
     }
 
+    private static let secretMessageRegexes: [NSRegularExpression] = [
+        #"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+"#,
+        #"\bsk-[A-Za-z0-9_-]{8,}"#,
+        #"\bgh[pousr]_[A-Za-z0-9]{12,}"#,
+        #"\bxox[a-z]-[A-Za-z0-9-]{8,}"#,
+        #"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*"#,
+        #"(?i)(authorization|api[_-]?key|access[_-]?token|secret|password)\s*[:=]\s*\S+"#
+    ].compactMap { try? NSRegularExpression(pattern: $0) }
+
+    public static func redactMessage(_ raw: String) -> String {
+        var out = raw
+        for rx in secretMessageRegexes {
+            let range = NSRange(out.startIndex..., in: out)
+            out = rx.stringByReplacingMatches(in: out, options: [], range: range, withTemplate: "<REDACTED>")
+        }
+        return out
+    }
+
+    public static func sanitizeNetworkURL(_ raw: String) -> String {
+        if var comps = URLComponents(string: raw) {
+            comps.user = nil
+            comps.password = nil
+            comps.query = nil
+            comps.fragment = nil
+            if let s = comps.string {
+                return s
+            }
+        }
+        var cleaned = raw.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? raw
+        cleaned = cleaned.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? cleaned
+        if let rx = try? NSRegularExpression(pattern: #"://[^/@]+@"#) {
+            let range = NSRange(cleaned.startIndex..., in: cleaned)
+            cleaned = rx.stringByReplacingMatches(in: cleaned, options: [], range: range, withTemplate: "://")
+        }
+        return cleaned
+    }
+
     private func handleEvent(_ conn: Connection, method: String, params: [String: Any]) {
         switch method {
         case "Runtime.consoleAPICalled":
@@ -499,7 +539,7 @@ public final class ChromeCDPClient: @unchecked Sendable {
             conn.consoleErrors.append([
                 "kind": "console",
                 "level": level,
-                "message": msg,
+                "message": Self.redactMessage(msg),
                 "ts": params["timestamp"] as? Double ?? 0
             ])
         case "Runtime.exceptionThrown":
@@ -509,7 +549,7 @@ public final class ChromeCDPClient: @unchecked Sendable {
             conn.consoleErrors.append([
                 "kind": "exception",
                 "level": "error",
-                "message": desc ?? text,
+                "message": Self.redactMessage(desc ?? text),
                 "line": details["lineNumber"] as? Int ?? 0,
                 "col": details["columnNumber"] as? Int ?? 0
             ])
@@ -518,11 +558,10 @@ public final class ChromeCDPClient: @unchecked Sendable {
             let status = resp["status"] as? Int ?? 0
             guard status >= 400 else { return }
             let rawURL = resp["url"] as? String ?? ""
-            let cleanURL = rawURL.split(separator: "?", maxSplits: 1).first.map(String.init) ?? rawURL
             conn.networkErrors.append([
                 "kind": "http",
                 "status": status,
-                "url": cleanURL,
+                "url": Self.sanitizeNetworkURL(rawURL),
                 "status_text": resp["statusText"] as? String ?? ""
             ])
         case "Network.loadingFailed":

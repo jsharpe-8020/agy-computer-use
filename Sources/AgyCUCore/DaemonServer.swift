@@ -285,6 +285,8 @@ public final class DaemonServer: @unchecked Sendable {
                 if errno == EINTR { continue }
                 break
             }
+            var noSigPipe: Int32 = 1
+            _ = Darwin.setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
 
             // Strict peer UID verification: reject any connection from another user.
             var euid: uid_t = 0
@@ -341,10 +343,12 @@ public final class DaemonServer: @unchecked Sendable {
         }
 
         var buffer = Data()
+        let maxBufferBytes = 4 * 1024 * 1024
         var chunk = [UInt8](repeating: 0, count: 16_384)
         while true {
             let n = Darwin.read(fd, &chunk, chunk.count)
             if n <= 0 { break }
+            if buffer.count + n > maxBufferBytes { break }
             buffer.append(contentsOf: chunk[0..<n])
 
             while let nlIndex = buffer.firstIndex(of: 0x0A) {

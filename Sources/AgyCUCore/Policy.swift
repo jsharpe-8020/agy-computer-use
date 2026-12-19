@@ -177,6 +177,14 @@ public final class SecurityPolicy: @unchecked Sendable {
         rulesLock.unlock()
     }
 
+    private static func normalizeDomain(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        while s.hasSuffix(".") {
+            s.removeLast()
+        }
+        return s
+    }
+
     /// Evaluate tiered policy rules (`deny` > `ask` > `allow`) with immutable hard-denylist precedence.
     public func evaluateRule(
         bundleId: String? = nil,
@@ -184,6 +192,10 @@ public final class SecurityPolicy: @unchecked Sendable {
         action: String? = nil,
         riskTier: String? = nil
     ) -> (decision: PolicyDecision, reason: String?) {
+        // Fail closed when the user policy file failed to parse.
+        if let loadErr = policyLoadError {
+            return (.deny, loadErr)
+        }
         // Hard denylist ALWAYS wins over any rule.
         if let bid = bundleId,
            let denied = deniedReason(pid: 0, bundleId: bid, appName: nil, executablePath: nil, checkAncestry: false) {
@@ -197,8 +209,11 @@ public final class SecurityPolicy: @unchecked Sendable {
             if let rb = rule.bundleId?.lowercased(), !rb.isEmpty {
                 guard let bid = bundleId?.lowercased(), bid == rb || bid.hasPrefix(rb + ".") else { return false }
             }
-            if let rd = rule.domain?.lowercased(), !rd.isEmpty {
-                guard let d = domain?.lowercased(), d == rd || d.hasSuffix("." + rd) else { return false }
+            if let rawRD = rule.domain, !rawRD.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let rd = Self.normalizeDomain(rawRD)
+                guard !rd.isEmpty, let rawD = domain else { return false }
+                let d = Self.normalizeDomain(rawD)
+                guard !d.isEmpty, d == rd || d.hasSuffix("." + rd) else { return false }
             }
             if let ra = rule.action?.lowercased(), !ra.isEmpty {
                 guard let a = action?.lowercased(), a == ra else { return false }

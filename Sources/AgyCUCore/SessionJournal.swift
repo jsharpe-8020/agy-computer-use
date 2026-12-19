@@ -422,6 +422,10 @@ public final class SessionJournal: @unchecked Sendable {
             let fullPath = (journalDir as NSString).appendingPathComponent(name)
             scanned += 1
             let fold = foldJournal(atPath: fullPath)
+            // Preserve unreadable or corrupted journals lacking a verifiable PID.
+            if fold.pid <= 0 {
+                continue
+            }
             if isProcessAlive(fold.pid) {
                 liveSkipped += 1
                 continue
@@ -435,6 +439,7 @@ public final class SessionJournal: @unchecked Sendable {
             }
 
             orphaned += 1
+            var closeFailed = false
             if !dryRun && !fold.unpinnedEphemeralTabs.isEmpty, let bridge = chromeBridge {
                 let batch = fold.unpinnedEphemeralTabs.map { t in
                     (
@@ -443,18 +448,22 @@ public final class SessionJournal: @unchecked Sendable {
                         checkUserViewing: true
                     )
                 }
-                if let results = try? bridge.closeOwnedTabsBatch(batch, timeoutSec: 2.5) {
+                do {
+                    let results = try bridge.closeOwnedTabsBatch(batch, timeoutSec: 2.5)
                     for r in results {
                         if r.status == "CLOSED" { tabsClosed += 1 }
                         else if r.status == "ALREADY_CLOSED" { tabsAlreadyClosed += 1 }
                         else { tabsSkipped += 1 }
                     }
+                } catch {
+                    closeFailed = true
+                    tabsSkipped += fold.unpinnedEphemeralTabs.count
                 }
             } else {
                 tabsSkipped += fold.unpinnedEphemeralTabs.count
             }
 
-            if !dryRun {
+            if !dryRun && !closeFailed {
                 try? fm.removeItem(atPath: fullPath)
             }
         }

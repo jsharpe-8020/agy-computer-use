@@ -169,7 +169,14 @@ public final class RemoteNodeHub: @unchecked Sendable {
             "method": "tools/call",
             "params": ["name": toolName, "arguments": args]
         ]
-        try writeLine(fd: node.fd, lock: node.writeLock, line: JSONCodec.stringify(msg))
+        do {
+            try writeLine(fd: node.fd, lock: node.writeLock, line: JSONCodec.stringify(msg))
+        } catch {
+            node.pendingLock.lock()
+            node.pending.removeValue(forKey: reqId)
+            node.pendingLock.unlock()
+            throw error
+        }
 
         let wait = sem.wait(timeout: .now() + timeoutSec)
         node.pendingLock.lock()
@@ -202,6 +209,8 @@ public final class RemoteNodeHub: @unchecked Sendable {
                 if errno == EINTR { continue }
                 break
             }
+            var noSigPipe: Int32 = 1
+            _ = Darwin.setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 self?.serveNode(fd: cfd)
             }
@@ -224,10 +233,12 @@ public final class RemoteNodeHub: @unchecked Sendable {
         }
 
         var buffer = Data()
+        let maxBufferBytes = 4 * 1024 * 1024
         var chunk = [UInt8](repeating: 0, count: 16_384)
         while true {
             let n = Darwin.read(fd, &chunk, chunk.count)
             if n <= 0 { break }
+            if buffer.count + n > maxBufferBytes { break }
             buffer.append(contentsOf: chunk[0..<n])
 
             while let nl = buffer.firstIndex(of: 0x0A) {
@@ -253,8 +264,11 @@ public final class RemoteNodeHub: @unchecked Sendable {
                     )
                     registeredNode = node
                     stateLock.lock()
-                    nodes[nodeId] = node
+                    let previous = nodes.updateValue(node, forKey: nodeId)
                     stateLock.unlock()
+                    if let prev = previous, prev !== node {
+                        closeNode(prev)
+                    }
                     try? writeLine(fd: fd, lock: node.writeLock, line: JSONCodec.stringify(["type": "registered", "node_id": nodeId]))
                     continue
                 }

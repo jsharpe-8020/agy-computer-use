@@ -95,8 +95,9 @@ public final class MCPServer: @unchecked Sendable {
         cancelLock.lock()
         let task = inFlightTasks[key]
         cancelLock.unlock()
+        guard let task else { return }
         session.requestCancel()
-        task?.cancel()
+        task.cancel()
     }
 
     public static var toolDefinitions: [[String: Any]] {

@@ -75,11 +75,21 @@ public final class RecipeStore: @unchecked Sendable {
         self.rootDir = rootDir
     }
 
+    private static func fnv1aHex(_ raw: String) -> String {
+        var hash: UInt32 = 2166136261
+        for b in raw.utf8 {
+            hash ^= UInt32(b)
+            hash = hash &* 16777619
+        }
+        return String(format: "%08x", hash)
+    }
+
     private static func slugify(_ raw: String) -> String {
         let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let replaced = lower.replacingOccurrences(of: "[^a-z0-9._-]+", with: "-", options: .regularExpression)
         let trimmed = replaced.trimmingCharacters(in: CharacterSet(charactersIn: "-."))
-        return trimmed.isEmpty ? "recipe" : String(trimmed.prefix(64))
+        let base = trimmed.isEmpty ? "recipe" : String(trimmed.prefix(55))
+        return "\(base)-\(fnv1aHex(lower))"
     }
 
     private func recipePath(bundleId: String, name: String) -> String {
@@ -87,10 +97,20 @@ public final class RecipeStore: @unchecked Sendable {
         return (bDir as NSString).appendingPathComponent("\(Self.slugify(name)).json")
     }
 
-    private func ensureDir(_ dir: String) {
+    private func ensureDir(_ dir: String) throws {
         var st = stat()
-        if Darwin.lstat(dir, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK { return }
-        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        if Darwin.lstat(dir, &st) == 0 {
+            let mode = st.st_mode & S_IFMT
+            if mode == S_IFLNK || mode != S_IFDIR {
+                throw CUError(.actionFailed, "Refusing to write recipes through symlink or non-directory at '\(dir)'.")
+            }
+            _ = Darwin.chmod(dir, 0o700)
+            return
+        }
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        if Darwin.lstat(dir, &st) != 0 || (st.st_mode & S_IFMT) != S_IFDIR {
+            throw CUError(.actionFailed, "Failed to verify safe recipe directory at '\(dir)'.")
+        }
         _ = Darwin.chmod(dir, 0o700)
     }
 
@@ -99,8 +119,8 @@ public final class RecipeStore: @unchecked Sendable {
         defer { lock.unlock() }
         let path = recipePath(bundleId: recipe.bundleId, name: recipe.name)
         let parent = (path as NSString).deletingLastPathComponent
-        ensureDir(rootDir)
-        ensureDir(parent)
+        try ensureDir(rootDir)
+        try ensureDir(parent)
         let data = try JSONEncoder().encode(recipe)
         let fd = Darwin.open(path, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard fd >= 0 else {
@@ -165,14 +185,34 @@ public final class RecipeStore: @unchecked Sendable {
         try? save(recipe)
     }
 
-    /// Substitute `{{param}}` strictly inside safe string fields of `CompiledStep`.
+    private static let placeholderRegex = try? NSRegularExpression(pattern: "\\{\\{([^{}]+)\\}\\}")
+
+    /// Single-pass `{{param}}` substitution strictly inside safe string fields of `CompiledStep`.
+    /// Never re-scans substituted values (prevents double-substitution injection).
     public static func renderSteps(_ steps: [CompiledStep], params: [String: String]) -> [CompiledStep] {
         func subst(_ raw: String?) -> String? {
-            guard var s = raw else { return nil }
-            for (k, v) in params {
-                s = s.replacingOccurrences(of: "{{\(k)}}", with: v)
+            guard let s = raw, !params.isEmpty, let rx = placeholderRegex else { return raw }
+            let ns = s as NSString
+            let matches = rx.matches(in: s, options: [], range: NSRange(location: 0, length: ns.length))
+            guard !matches.isEmpty else { return s }
+            var out = ""
+            var cursor = 0
+            for m in matches {
+                if m.range.location > cursor {
+                    out += ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor))
+                }
+                let key = ns.substring(with: m.range(at: 1))
+                if let val = params[key] {
+                    out += val
+                } else {
+                    out += ns.substring(with: m.range)
+                }
+                cursor = m.range.location + m.range.length
             }
-            return s
+            if cursor < ns.length {
+                out += ns.substring(with: NSRange(location: cursor, length: ns.length - cursor))
+            }
+            return out
         }
         return steps.map { step in
             var copy = step

@@ -69,7 +69,7 @@ public final class ChromeBridge {
     public let osaWorker: PersistentOSAWorker
     public let cdpClient: ChromeCDPClient
     private let domSnapshotLock = NSLock()
-    private var previousDOMFingerprints: [String: (url: String, fingerprints: Set<String>)] = [:]
+    private var previousDOMFingerprints: [String: (url: String, counts: [String: Int])] = [:]
 
     public init(
         osaCache: OSAScriptCache = OSAScriptCache(),
@@ -82,7 +82,7 @@ public final class ChromeBridge {
     }
 
     /// Annotate newly surfaced interactive DOM elements with `is_new: true` compared
-    /// to the previous snapshot of the same tab + URL (OpenClaw-inspired delta tagging).
+    /// to the previous snapshot of the same tab + URL using length-prefixed multiset counts.
     public func annotateNewElements(
         tabKey: String,
         url: String,
@@ -93,33 +93,109 @@ public final class ChromeBridge {
             let role = el["role"] as? String ?? ""
             let label = el["label"] as? String ?? ""
             let href = el["href"] as? String ?? ""
-            return "\(tag)|\(role)|\(label)|\(href)"
+            return "\(tag.utf8.count):\(tag);\(role.utf8.count):\(role);\(label.utf8.count):\(label);\(href.utf8.count):\(href)"
         }
-        let currentFps = Set(elements.map(fingerprint))
+        let fps = elements.map(fingerprint)
+        var currentCounts: [String: Int] = [:]
+        currentCounts.reserveCapacity(fps.count)
+        for fp in fps {
+            currentCounts[fp, default: 0] += 1
+        }
         domSnapshotLock.lock()
         let prev = previousDOMFingerprints[tabKey]
         if previousDOMFingerprints.count >= 32 {
             previousDOMFingerprints.removeAll()
         }
-        previousDOMFingerprints[tabKey] = (url: url, fingerprints: currentFps)
+        previousDOMFingerprints[tabKey] = (url: url, counts: currentCounts)
         domSnapshotLock.unlock()
 
         guard let prev, prev.url == url else {
             return (elements, 0)
         }
+        var remaining = prev.counts
         var newCount = 0
-        let tagged = elements.map { el -> [String: Any] in
-            var copy = el
-            if !prev.fingerprints.contains(fingerprint(el)) {
-                copy["is_new"] = true
-                newCount += 1
+        let tagged = zip(elements, fps).map { el, fp -> [String: Any] in
+            if let c = remaining[fp], c > 0 {
+                remaining[fp] = c - 1
+                return el
             }
+            var copy = el
+            copy["is_new"] = true
+            newCount += 1
             return copy
         }
         return (tagged, newCount)
     }
 
     // MARK: - Fail-Closed Security Validators
+
+    /// Strict loopback allowlist for outbound CDP HTTP/WebSocket connections.
+    /// Accepts ONLY `localhost`, numeric IPv4 `127.0.0.0/8`, numeric IPv6 `::1`,
+    /// or numeric IPv4-mapped IPv6 `::ffff:127.0.0.0/8`. Rejects `0.0.0.0`, `::`,
+    /// and attacker DNS names like `127.evil.com` or `[::ffff:127.evil.com]`.
+    public static func isStrictLoopbackConnectHost(_ rawHost: String) -> Bool {
+        var host = rawHost
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if host.hasPrefix("[") && host.hasSuffix("]") && host.count >= 2 {
+            host = String(host.dropFirst().dropLast())
+        }
+        if host.hasSuffix(".") {
+            host.removeLast()
+        }
+        guard !host.isEmpty else { return false }
+        if host == "localhost" {
+            return true
+        }
+        var addr4 = in_addr()
+        if inet_pton(AF_INET, host, &addr4) == 1 {
+            return (UInt32(bigEndian: addr4.s_addr) >> 24) == 127
+        }
+        var addr6 = in6_addr()
+        if inet_pton(AF_INET6, host, &addr6) == 1 {
+            return withUnsafeBytes(of: addr6.__u6_addr.__u6_addr8) { raw -> Bool in
+                guard raw.count == 16 else { return false }
+                let first10Zero = raw[0..<10].allSatisfy { $0 == 0 }
+                if first10Zero && raw[10] == 0 && raw[11] == 0 && raw[12] == 0 && raw[13] == 0 && raw[14] == 0 && raw[15] == 1 {
+                    return true
+                }
+                if first10Zero && raw[10] == 0xff && raw[11] == 0xff && raw[12] == 127 {
+                    return true
+                }
+                return false
+            }
+        }
+        return false
+    }
+
+    /// Strict validator for Chrome DevTools target IDs to prevent path traversal in `/json/close/` and `/json/activate/`.
+    public static func isValidCDPTargetId(_ id: String) -> Bool {
+        guard !id.isEmpty, id.count <= 128 else { return false }
+        return id.unicodeScalars.allSatisfy { s in
+            let v = s.value
+            return (v >= 0x30 && v <= 0x39) || // 0-9
+                (v >= 0x41 && v <= 0x5A) ||    // A-Z
+                (v >= 0x61 && v <= 0x7A) ||    // a-z
+                v == 0x2D || v == 0x5F         // - _
+        }
+    }
+
+    /// Match a CDP target URL against a caller substring without letting query/fragment decoys spoof a host/path match.
+    public static func cdpURLMatchesNeedle(url: String, needle: String) -> Bool {
+        if needle.contains("?") || needle.contains("#") {
+            return url.localizedCaseInsensitiveContains(needle)
+        }
+        let base: String
+        if var comps = URLComponents(string: url) {
+            comps.query = nil
+            comps.fragment = nil
+            base = comps.string ?? url
+        } else {
+            let noFrag = url.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? url
+            base = noFrag.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? noFrag
+        }
+        return base.localizedCaseInsensitiveContains(needle)
+    }
 
     public static func isCDPLoopbackHost(_ rawHost: String) -> Bool {
         var host = rawHost
@@ -2074,13 +2150,15 @@ public final class ChromeBridge {
         }
 
         let wrapped = ChromeBridge.evalWrapperJS(js)
-        // Fast path: when CDP loopback is live and expectedUrlContains uniquely matches a safe target, run over pooled WebSocket.
-        if ChromeCDPClient.isEnabled,
+        // Fast path: only use CDP shortcut when caller did not specify explicit tab/window identity
+        // and needle uniquely matches a target URL outside query/fragment.
+        if tabId == nil && windowIndex == nil && tabIndex == nil,
+           ChromeCDPClient.isEnabled,
            let needle = expectedUrlContains?.trimmingCharacters(in: .whitespacesAndNewlines),
            !needle.isEmpty,
            cdpClient.isEndpointReachable(),
            let targets = cdpClient.listTargets(),
-           case let matches = targets.filter({ $0.url.localizedCaseInsensitiveContains(needle) }),
+           case let matches = targets.filter({ Self.cdpURLMatchesNeedle(url: $0.url, needle: needle) }),
            matches.count == 1,
            case .success = ChromeBridge.validateTargetURL(matches[0].url),
            !ChromeBridge.isRestrictedOrSensitiveTab(title: matches[0].title, url: matches[0].url) {
@@ -2093,7 +2171,6 @@ public final class ChromeBridge {
                 parsed["backend"] = "cdp"
                 parsed["url"] = matches[0].url
                 parsed["title"] = matches[0].title
-                if let tid = tabId { parsed["tab_id"] = tid }
                 return parsed
             }
         }
@@ -2353,13 +2430,15 @@ public final class ChromeBridge {
         let trimmedDrop = dropSelector?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
         // Fast CDP path for <input type="file"> (handles closed Shadow DOM without DataTransfer JS).
-        if !trimmedSelector.isEmpty && trimmedTrigger.isEmpty && trimmedDrop.isEmpty,
+        // Only engage when no explicit tab/window identity is requested and URL matches outside query/fragment.
+        if tabId == nil && windowIndex == nil && tabIndex == nil,
+           !trimmedSelector.isEmpty && trimmedTrigger.isEmpty && trimmedDrop.isEmpty,
            ChromeCDPClient.isEnabled,
            let needle = expectedUrlContains?.trimmingCharacters(in: .whitespacesAndNewlines),
            !needle.isEmpty,
            cdpClient.isEndpointReachable(),
            let targets = cdpClient.listTargets(),
-           case let matches = targets.filter({ $0.url.localizedCaseInsensitiveContains(needle) }),
+           case let matches = targets.filter({ Self.cdpURLMatchesNeedle(url: $0.url, needle: needle) }),
            matches.count == 1,
            case .success = ChromeBridge.validateTargetURL(matches[0].url),
            !ChromeBridge.isRestrictedOrSensitiveTab(title: matches[0].title, url: matches[0].url) {
@@ -2853,12 +2932,12 @@ public final class ChromeBridge {
         }
         let target: ChromeCDPClient.TargetInfo?
         if let needle = urlContains?.trimmingCharacters(in: .whitespacesAndNewlines), !needle.isEmpty {
-            let matches = targets.filter { $0.url.localizedCaseInsensitiveContains(needle) || $0.title.localizedCaseInsensitiveContains(needle) }
+            let matches = targets.filter { Self.cdpURLMatchesNeedle(url: $0.url, needle: needle) || $0.title.localizedCaseInsensitiveContains(needle) }
             target = matches.count == 1 ? matches[0] : nil
-        } else if targets.count == 1 {
+        } else if targets.count == 1 && tabId == nil && windowIndex == nil && tabIndex == nil {
             target = targets[0]
         } else {
-            target = targets.first
+            target = nil
         }
         guard let resolved = target else {
             return [
@@ -2866,7 +2945,8 @@ public final class ChromeBridge {
                 "action": "console_errors",
                 "cdp_required": false,
                 "ambiguous": true,
-                "errors": [] as [[String: Any]]
+                "errors": [] as [[String: Any]],
+                "hint": "Pass url_contains to target a specific CDP tab."
             ]
         }
         if ChromeBridge.isRestrictedOrSensitiveTab(title: resolved.title, url: resolved.url) {
@@ -2906,12 +2986,12 @@ public final class ChromeBridge {
         }
         let target: ChromeCDPClient.TargetInfo?
         if let needle = urlContains?.trimmingCharacters(in: .whitespacesAndNewlines), !needle.isEmpty {
-            let matches = targets.filter { $0.url.localizedCaseInsensitiveContains(needle) || $0.title.localizedCaseInsensitiveContains(needle) }
+            let matches = targets.filter { Self.cdpURLMatchesNeedle(url: $0.url, needle: needle) || $0.title.localizedCaseInsensitiveContains(needle) }
             target = matches.count == 1 ? matches[0] : nil
-        } else if targets.count == 1 {
+        } else if targets.count == 1 && tabId == nil && windowIndex == nil && tabIndex == nil {
             target = targets[0]
         } else {
-            target = targets.first
+            target = nil
         }
         guard let resolved = target else {
             return [
@@ -2919,7 +2999,8 @@ public final class ChromeBridge {
                 "action": "network_errors",
                 "cdp_required": false,
                 "ambiguous": true,
-                "errors": [] as [[String: Any]]
+                "errors": [] as [[String: Any]],
+                "hint": "Pass url_contains to target a specific CDP tab."
             ]
         }
         if ChromeBridge.isRestrictedOrSensitiveTab(title: resolved.title, url: resolved.url) {
@@ -2941,8 +3022,10 @@ public final class ChromeBridge {
     }
 
     private func activateCDPTab(id: String, port: Int = 9222, timeoutSec: Double = 1.5) -> Bool {
-        guard let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
-              let url = URL(string: "http://127.0.0.1:\(port)/json/activate/\(encoded)") else {
+        guard ChromeBridge.isValidCDPTargetId(id),
+              let url = URL(string: "http://127.0.0.1:\(port)/json/activate/\(id)"),
+              let host = url.host,
+              ChromeBridge.isStrictLoopbackConnectHost(host) else {
             return false
         }
         let config = URLSessionConfiguration.ephemeral

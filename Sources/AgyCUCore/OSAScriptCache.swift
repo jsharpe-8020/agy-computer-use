@@ -88,6 +88,10 @@ public final class OSAScriptCache: @unchecked Sendable {
         return (wrapped, false)
     }
 
+    private static func sanitizeTimeout(_ raw: Double) -> Double {
+        (raw.isFinite && raw > 0) ? min(max(raw, 0.1), 120.0) : 5.0
+    }
+
     /// Execute `script` synchronously on the calling thread (safe inside a clean `--osa-worker`
     /// main thread without AppKit/HIToolbox initialized, and for pure non-remote AppleScripts).
     public func executeOnCurrentThread(
@@ -95,7 +99,8 @@ public final class OSAScriptCache: @unchecked Sendable {
         args: [String] = [],
         timeoutSec: Double = 5.0
     ) -> ExecResult? {
-        let ceilSec = max(1, Int(ceil(timeoutSec)))
+        let safeSec = Self.sanitizeTimeout(timeoutSec)
+        let ceilSec = max(1, min(120, Int(ceil(safeSec))))
         let key = CacheKey(source: script, timeoutSec: ceilSec)
 
         let entry: CompiledEntry
@@ -277,10 +282,11 @@ public final class PersistentOSAWorker: @unchecked Sendable {
             return nil
         }
 
+        let safeTimeout = (timeoutSec.isFinite && timeoutSec > 0) ? min(max(timeoutSec, 0.1), 120.0) : 5.0
         let reqLine = JSONCodec.stringify([
             "script": script,
             "args": args,
-            "timeout_sec": timeoutSec
+            "timeout_sec": safeTimeout
         ]) + "\n"
         guard let reqData = reqLine.data(using: .utf8) else { return nil }
 
@@ -293,6 +299,7 @@ public final class PersistentOSAWorker: @unchecked Sendable {
 
         let sem = DispatchSemaphore(value: 0)
         var lineDataOut: Data?
+        var restDataOut: Data?
         let outLock = NSLock()
         let initialBuf = readBuffer
         readBuffer.removeAll(keepingCapacity: true)
@@ -305,8 +312,8 @@ public final class PersistentOSAWorker: @unchecked Sendable {
                     let rest = Data(buf[(nl + 1)...])
                     outLock.lock()
                     lineDataOut = line
+                    restDataOut = rest
                     outLock.unlock()
-                    self.readBuffer = rest
                     sem.signal()
                     return
                 }
@@ -319,19 +326,23 @@ public final class PersistentOSAWorker: @unchecked Sendable {
             }
         }
 
-        let deadline = max(timeoutSec + 0.75, 2.0)
+        let deadline = max(safeTimeout + 0.75, 2.0)
         if sem.wait(timeout: .now() + deadline) == .timedOut {
             shutdownLocked()
             return OSAScriptCache.ExecResult(
                 stdout: "",
-                stderr: "osascript timed out after \(timeoutSec)s (osa-worker killed; side-effect status unknown)",
+                stderr: "osascript timed out after \(safeTimeout)s (osa-worker killed; side-effect status unknown)",
                 exitCode: -1
             )
         }
 
         outLock.lock()
         let lineData = lineDataOut
+        let restData = restDataOut
         outLock.unlock()
+        if let restData {
+            readBuffer = restData
+        }
         guard let lineData,
               let obj = JSONCodec.parseObject(lineData),
               (obj["ok"] as? Bool) == true else {

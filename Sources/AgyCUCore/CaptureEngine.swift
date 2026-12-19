@@ -194,6 +194,7 @@ public final class CaptureEngine {
     private var captureInFlight = false
     private let warmBuffer = WarmFrameBuffer()
     private var warmStarting = false
+    private var warmGeneration: UInt64 = 0
 
     public init() {}
 
@@ -218,6 +219,7 @@ public final class CaptureEngine {
     public func stopWarmStream() {
         slotLock.lock()
         warmStarting = false
+        warmGeneration &+= 1
         slotLock.unlock()
         if let s = warmBuffer.stop() {
             Task.detached(priority: .utility) {
@@ -241,16 +243,23 @@ public final class CaptureEngine {
         slotLock.unlock()
 
         stopWarmStream()
+        let gen = slotLock.withLock { () -> UInt64 in
+            warmStarting = true
+            return warmGeneration
+        }
         let wid = scWindow.windowID
         let buffer = warmBuffer
         Task.detached(priority: .utility) { [weak self] in
             defer {
                 if let self {
                     self.slotLock.withLock {
-                        self.warmStarting = false
+                        if self.warmGeneration == gen {
+                            self.warmStarting = false
+                        }
                     }
                 }
             }
+            guard let self, self.slotLock.withLock({ self.warmGeneration == gen }) else { return }
             let filter = SCContentFilter(desktopIndependentWindow: scWindow)
             let config = SCStreamConfiguration()
             let scale = max(1.0, Double(filter.pointPixelScale))
@@ -263,8 +272,13 @@ public final class CaptureEngine {
             let stream = SCStream(filter: filter, configuration: config, delegate: buffer)
             do {
                 try stream.addStreamOutput(buffer, type: .screen, sampleHandlerQueue: DispatchQueue(label: "agy-cu.warm-stream.out", qos: .userInteractive))
+                guard self.slotLock.withLock({ self.warmGeneration == gen }) else { return }
                 buffer.configure(windowId: wid, frame: frame, stream: stream)
                 try await stream.startCapture()
+                if !self.slotLock.withLock({ self.warmGeneration == gen }) {
+                    _ = buffer.stop()
+                    try? await stream.stopCapture()
+                }
             } catch {
                 _ = buffer.stop()
             }
