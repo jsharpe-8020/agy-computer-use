@@ -1648,8 +1648,9 @@ func runV251DeepSeekFrictionTests() async {
             instructions.contains("chrome_window_id")
                 && instructions.contains("include_menus")
                 && instructions.contains("(() => {")
+                && instructions.contains("JSON.stringify")
                 && instructions.contains("USER_TOOK_OVER"),
-            "MCP initialize instructions cover window IDs, include_menus, IIFE eval syntax, and USER_TOOK_OVER"
+            "MCP initialize instructions cover window IDs, include_menus, IIFE eval syntax, JSON.stringify arrow note, and USER_TOOK_OVER"
         )
     } else {
         check(false, "MCP initialize returned valid result.instructions")
