@@ -1,26 +1,102 @@
 import Foundation
 
+/// MCP tool schema profile controlling prompt token footprint.
+public enum MCPToolProfile: String, Sendable {
+    case full
+    case minimal
+
+    public static func fromEnvironment() -> MCPToolProfile {
+        let raw = (ProcessInfo.processInfo.environment["AGY_CU_PROFILE"] ?? "full").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return MCPToolProfile(rawValue: raw) ?? .full
+    }
+}
+
 /// Stdio JSON-RPC 2.0 MCP Server implementation with zero external dependencies.
-public final class MCPServer {
+public final class MCPServer: @unchecked Sendable {
     public static let protocolVersion = "2024-11-05"
     public static let serverName = "agy-cu"
-    public static let serverVersion = "2.5.0"
+    public static let serverVersion = "3.0.0"
+
+    public static let minimalToolNames: Set<String> = [
+        "cu_observe",
+        "cu_script",
+        "cu_chrome",
+        "cu_release"
+    ]
 
     public static let serverInstructions = """
-        agy-cu usage rules:
-        - Browser vs native routing: for Google Chrome web pages, default to cu_chrome (tabs/new_tab/new_window/extract_page/dom_snapshot/eval/upload_file) instead of cu_observe/cu_click. Reserve cu_observe/cu_scope for native macOS apps or native Chrome dialogs/sheets.
+        agy-cu v3.0 usage rules:
+        - Browser vs native routing: for Google Chrome web pages, default to cu_chrome (tabs/new_tab/new_window/extract_page/dom_snapshot/eval/upload_file/console_errors/network_errors) instead of cu_observe/cu_click. Reserve cu_observe/cu_scope for native macOS apps or native Chrome dialogs/sheets.
         - Window IDs are two separate spaces: cu_apps(action:'list') returns macOS CGWindowID (`window_id`) for cu_scope/cu_observe/cu_run. cu_chrome returns AppleScript `chrome_window_id` and `tab_id` (plus `cg_window_id` on new_window). Never pass `chrome_window_id` to cu_scope or cu_observe.
         - Chrome isolation: open a dedicated window with cu_chrome(action:'new_window', background:true) or target a persistent `tab_id` instead of sharing the human's active Chrome window/tabs.
         - cu_chrome(action:'eval') expects a single synchronous JS expression or invoked IIFE `(() => { ... })()` (not top-level statements; uninvoked arrows pass syntax checks but serialize to nothing via JSON.stringify). Security policy blocks cookie/storage/network/`prototype` tokens; use cu_chrome(upload_file) or standard DOM APIs instead.
         - Native macOS menus: pass `include_menus: true` to cu_observe or cu_run (auto-enabled in cu_run when any step targets MenuBarItem/MenuItem) instead of AppleScript.
         - Watchdog: never mix raw untagged CGEvent/Python/AppleScript clicks or keys into a scoped agy-cu session — untagged input triggers USER_TOOK_OVER by design. Keep input inside cu_click/cu_type/cu_key/cu_drag/cu_run/cu_script, use `background: true` for coexistence, and re-call cu_scope to re-arm after USER_TOOK_OVER.
-        - Prefer cu_script (in-process JSC) or cu_run for multi-step flows, and call cu_release() when done.
+        - Prefer cu_script (in-process JSC — wraps all 16 tools including cu_apps, cu_scope, cu_click, cu_type, cu_key, cu_run, cu_system) for multi-step flows, and call cu_release() when done.
         """
 
     private let session: CUSession
+    public let profile: MCPToolProfile
+    private let cancelLock = NSLock()
+    private var inFlightTasks: [String: Task<CUSession.ToolResponse, Never>] = [:]
 
-    public init(session: CUSession = CUSession()) {
+    public init(session: CUSession = CUSession(), profile: MCPToolProfile = .full) {
         self.session = session
+        self.profile = profile
+    }
+
+    public static func toolDefinitions(profile: MCPToolProfile) -> [[String: Any]] {
+        let all = toolDefinitions
+        guard profile == .minimal else { return all }
+        return all.compactMap { def -> [String: Any]? in
+            guard let name = def["name"] as? String, minimalToolNames.contains(name) else {
+                return nil
+            }
+            var compact = def
+            // Strip verbose prose in minimal mode while preserving every property name, type, enum, and required constraint.
+            switch name {
+            case "cu_observe":
+                compact["description"] = "Observe scoped window (ax, image, ocr, both)."
+            case "cu_script":
+                compact["description"] = "Run sandboxed JSC script with cu.* (all 16 tools)."
+            case "cu_chrome":
+                compact["description"] = "Direct Chrome bridge (tabs, nav, extract, eval, upload, errors)."
+            case "cu_release":
+                compact["description"] = "Release session and clean up ephemeral resources."
+            default:
+                break
+            }
+            if var schema = compact["inputSchema"] as? [String: Any],
+               let props = schema["properties"] as? [String: Any] {
+                var slimProps: [String: Any] = [:]
+                for (k, v) in props {
+                    if var propDict = v as? [String: Any] {
+                        propDict.removeValue(forKey: "description")
+                        slimProps[k] = propDict
+                    } else {
+                        slimProps[k] = v
+                    }
+                }
+                schema["properties"] = slimProps
+                compact["inputSchema"] = schema
+            }
+            return compact
+        }
+    }
+
+    private static func requestKey(for id: Any) -> String {
+        if let n = id as? NSNumber { return "n:\(n.stringValue)" }
+        if let s = id as? String { return "s:\(s)" }
+        return "\(id)"
+    }
+
+    public func cancelRequest(id: Any) {
+        let key = Self.requestKey(for: id)
+        cancelLock.lock()
+        let task = inFlightTasks[key]
+        cancelLock.unlock()
+        session.requestCancel()
+        task?.cancel()
     }
 
     public static var toolDefinitions: [[String: Any]] {
@@ -88,7 +164,8 @@ public final class MCPServer {
                         "enable_enhanced_ui": ["type": "boolean", "description": "Set AXEnhancedUserInterface for Chromium/Electron apps."],
                         "web_only": ["type": "boolean", "description": "Jump straight into AXWebArea web content (skipping browser toolbar chrome) with deeper DOM traversal."],
                         "diff": ["type": "boolean", "description": "Return only incremental AX tree changes (+added/~changed/-removed) since the prior snapshot of this window (falls back to full tree on first read)."],
-                        "include_menus": ["type": "boolean", "description": "Also walk the application's native macOS AXMenuBar items so menus can be inspected and triggered in the background."]
+                        "include_menus": ["type": "boolean", "description": "Also walk the application's native macOS AXMenuBar items so menus can be inspected and triggered in the background."],
+                        "cache": ["type": "boolean", "description": "Allow AXObserver-gated snapshot reuse (<250ms, zero new notifications, zero mutations; default true)."]
                     ]
                 ]
             ],
@@ -255,7 +332,7 @@ public final class MCPServer {
                 "inputSchema": [
                     "type": "object",
                     "properties": [
-                        "action": ["type": "string", "enum": ["tabs", "focus_tab", "new_tab", "new_window", "navigate", "dom_snapshot", "extract_page", "eval", "upload_file", "close_tab", "close_window"], "description": "Chrome bridge action."],
+                        "action": ["type": "string", "enum": ["tabs", "focus_tab", "new_tab", "new_window", "navigate", "dom_snapshot", "extract_page", "eval", "upload_file", "close_tab", "close_window", "console_errors", "network_errors"], "description": "Chrome bridge action."],
                         "window_index": ["type": "integer", "minimum": 1, "description": "1-based Chrome window index (works across focus_tab, new_tab, navigate, dom_snapshot, extract_page, eval, upload_file to avoid stealing focus)."],
                         "tab_index": ["type": "integer", "minimum": 1, "description": "1-based tab index within window (works across focus_tab, navigate, dom_snapshot, extract_page, eval, upload_file without switching active tab)."],
                         "tab_id": ["type": "integer", "minimum": 1, "description": "Persistent Chrome tab_id from tabs/new_tab/new_window (immune to window z-order shifts or tab insertions). For close_tab, defaults to most recent owned tab when omitted."],
@@ -357,6 +434,14 @@ public final class MCPServer {
 
         // JSON-RPC notifications have no `id`
         guard let id else {
+            if method == "notifications/cancelled" {
+                let params = (req["params"] as? [String: Any]) ?? [:]
+                if let reqId = params["requestId"] {
+                    cancelRequest(id: reqId)
+                } else {
+                    session.requestCancel()
+                }
+            }
             return nil
         }
 
@@ -383,14 +468,24 @@ public final class MCPServer {
             return makeSuccessResponse(id: id, result: [:] as [String: Any])
 
         case "tools/list":
-            return makeSuccessResponse(id: id, result: ["tools": MCPServer.toolDefinitions])
+            return makeSuccessResponse(id: id, result: ["tools": MCPServer.toolDefinitions(profile: profile)])
 
         case "tools/call":
             guard let toolName = params["name"] as? String else {
                 return makeErrorResponse(id: id, code: -32602, message: "Missing tool name in tools/call")
             }
             let toolArgs = (params["arguments"] as? [String: Any]) ?? [:]
-            let res = await session.callTool(name: toolName, args: toolArgs)
+            let reqKey = Self.requestKey(for: id)
+            let workTask = Task<CUSession.ToolResponse, Never> {
+                await self.session.callTool(name: toolName, args: toolArgs)
+            }
+            cancelLock.withLock {
+                inFlightTasks[reqKey] = workTask
+            }
+            let res = await workTask.value
+            _ = cancelLock.withLock {
+                inFlightTasks.removeValue(forKey: reqKey)
+            }
 
             var content: [[String: Any]] = [
                 [

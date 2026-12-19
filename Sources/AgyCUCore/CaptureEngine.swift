@@ -1,10 +1,13 @@
 import AppKit
 import CoreGraphics
 import CoreText
+import CoreMedia
+import CoreVideo
 import Foundation
 import ImageIO
 import ScreenCaptureKit
 import UniformTypeIdentifiers
+import VideoToolbox
 import Vision
 
 /// On-device Vision OCR detection in returned image pixel coordinates (top-left origin).
@@ -34,12 +37,163 @@ public struct CaptureResult {
     public let transform: ImageTransform
     public let cgImage: CGImage
     public let redactedSecretCount: Int
+    public let captureSource: String
+
+    public init(
+        imageId: String,
+        imagePath: String,
+        mimeType: String,
+        base64Data: String,
+        width: Int,
+        height: Int,
+        transform: ImageTransform,
+        cgImage: CGImage,
+        redactedSecretCount: Int,
+        captureSource: String = "cold_sck"
+    ) {
+        self.imageId = imageId
+        self.imagePath = imagePath
+        self.mimeType = mimeType
+        self.base64Data = base64Data
+        self.width = width
+        self.height = height
+        self.transform = transform
+        self.cgImage = cgImage
+        self.redactedSecretCount = redactedSecretCount
+        self.captureSource = captureSource
+    }
 }
 
-/// Window-targeted ScreenCaptureKit capture, secret-rect pixel redaction, grid overlay, and Apple Vision OCR.
+/// Pure testable snapshot descriptor for warm `SCStream` frame reuse validation.
+public struct WarmFrameMetadata: Sendable {
+    public let windowId: CGWindowID
+    public let windowFrame: GlobalRect
+    public let capturedAt: CFAbsoluteTime
+
+    public init(windowId: CGWindowID, windowFrame: GlobalRect, capturedAt: CFAbsoluteTime) {
+        self.windowId = windowId
+        self.windowFrame = windowFrame
+        self.capturedAt = capturedAt
+    }
+
+    /// Returns true strictly when the warm frame matches `windowId`, is within `maxAgeSec`,
+    /// was captured strictly AFTER `lastMutationTime`, and matches window bounds within `1.0` pt.
+    public func isReusable(
+        forWindowId targetWindowId: CGWindowID,
+        targetFrame: GlobalRect,
+        now: CFAbsoluteTime,
+        lastMutationTime: CFAbsoluteTime,
+        maxAgeSec: CFAbsoluteTime = 0.150
+    ) -> Bool {
+        guard windowId == targetWindowId else { return false }
+        guard capturedAt > lastMutationTime else { return false }
+        guard (now - capturedAt) >= 0 && (now - capturedAt) < maxAgeSec else { return false }
+        let dx = abs(windowFrame.x - targetFrame.x)
+        let dy = abs(windowFrame.y - targetFrame.y)
+        let dw = abs(windowFrame.width - targetFrame.width)
+        let dh = abs(windowFrame.height - targetFrame.height)
+        return dx <= 1.0 && dy <= 1.0 && dw <= 1.0 && dh <= 1.0
+    }
+}
+
+private final class WarmFrameBuffer: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var pixelBuffer: CVPixelBuffer?
+    private var metadata: WarmFrameMetadata?
+    private(set) var activeWindowId: CGWindowID?
+    private var activeFrame: GlobalRect = GlobalRect(x: 0, y: 0, width: 0, height: 0)
+    private var stream: SCStream?
+    private let sampleQueue = DispatchQueue(label: "agy-cu.warm-stream", qos: .userInteractive)
+
+    func configure(windowId: CGWindowID, frame: GlobalRect, stream: SCStream) {
+        lock.lock()
+        self.activeWindowId = windowId
+        self.activeFrame = frame
+        self.stream = stream
+        self.pixelBuffer = nil
+        self.metadata = nil
+        lock.unlock()
+    }
+
+    func updateFrameBounds(_ frame: GlobalRect) {
+        lock.lock()
+        self.activeFrame = frame
+        lock.unlock()
+    }
+
+    func latestReusableImage(
+        windowId: CGWindowID,
+        windowFrame: GlobalRect,
+        lastMutationTime: CFAbsoluteTime,
+        maxAgeSec: CFAbsoluteTime = 0.150
+    ) -> (image: CGImage, frame: GlobalRect)? {
+        let now = CFAbsoluteTimeGetCurrent()
+        lock.lock()
+        guard let meta = metadata,
+              let pb = pixelBuffer,
+              meta.isReusable(
+                forWindowId: windowId,
+                targetFrame: windowFrame,
+                now: now,
+                lastMutationTime: lastMutationTime,
+                maxAgeSec: maxAgeSec
+              ) else {
+            lock.unlock()
+            return nil
+        }
+        lock.unlock()
+
+        var cgOut: CGImage?
+        let status = VTCreateCGImageFromCVPixelBuffer(pb, options: nil, imageOut: &cgOut)
+        guard status == noErr, let img = cgOut else { return nil }
+        return (img, meta.windowFrame)
+    }
+
+    func stop() -> SCStream? {
+        lock.lock()
+        let s = stream
+        stream = nil
+        activeWindowId = nil
+        pixelBuffer = nil
+        metadata = nil
+        lock.unlock()
+        return s
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen,
+              let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+            return
+        }
+        let now = CFAbsoluteTimeGetCurrent()
+        lock.lock()
+        guard self.stream === stream, let wid = activeWindowId else {
+            lock.unlock()
+            return
+        }
+        self.pixelBuffer = pb
+        self.metadata = WarmFrameMetadata(windowId: wid, windowFrame: activeFrame, capturedAt: now)
+        lock.unlock()
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: any Error) {
+        lock.lock()
+        if self.stream === stream {
+            self.stream = nil
+            self.activeWindowId = nil
+            self.pixelBuffer = nil
+            self.metadata = nil
+        }
+        lock.unlock()
+    }
+}
+
+/// Window-targeted ScreenCaptureKit capture, warm `SCStream` frame cache, secret-rect pixel redaction, grid overlay, and Apple Vision OCR.
 public final class CaptureEngine {
     private let slotLock = NSLock()
     private var captureInFlight = false
+    private let warmBuffer = WarmFrameBuffer()
+    private var warmStarting = false
 
     public init() {}
 
@@ -61,6 +215,62 @@ public final class CaptureEngine {
         slotLock.unlock()
     }
 
+    public func stopWarmStream() {
+        slotLock.lock()
+        warmStarting = false
+        slotLock.unlock()
+        if let s = warmBuffer.stop() {
+            Task.detached(priority: .utility) {
+                try? await s.stopCapture()
+            }
+        }
+    }
+
+    private func ensureWarmStream(for scWindow: SCWindow, frame: GlobalRect) {
+        guard ProcessInfo.processInfo.environment["AGY_CU_WARM_STREAM"] != "0" else { return }
+        if warmBuffer.activeWindowId == scWindow.windowID {
+            warmBuffer.updateFrameBounds(frame)
+            return
+        }
+        slotLock.lock()
+        if warmStarting {
+            slotLock.unlock()
+            return
+        }
+        warmStarting = true
+        slotLock.unlock()
+
+        stopWarmStream()
+        let wid = scWindow.windowID
+        let buffer = warmBuffer
+        Task.detached(priority: .utility) { [weak self] in
+            defer {
+                if let self {
+                    self.slotLock.withLock {
+                        self.warmStarting = false
+                    }
+                }
+            }
+            let filter = SCContentFilter(desktopIndependentWindow: scWindow)
+            let config = SCStreamConfiguration()
+            let scale = max(1.0, Double(filter.pointPixelScale))
+            config.width = max(1, Int((Double(scWindow.frame.width) * scale).rounded()))
+            config.height = max(1, Int((Double(scWindow.frame.height) * scale).rounded()))
+            config.minimumFrameInterval = CMTime(value: 1, timescale: 15)
+            config.queueDepth = 1
+            config.showsCursor = false
+            config.capturesAudio = false
+            let stream = SCStream(filter: filter, configuration: config, delegate: buffer)
+            do {
+                try stream.addStreamOutput(buffer, type: .screen, sampleHandlerQueue: DispatchQueue(label: "agy-cu.warm-stream.out", qos: .userInteractive))
+                buffer.configure(windowId: wid, frame: frame, stream: stream)
+                try await stream.startCapture()
+            } catch {
+                _ = buffer.stop()
+            }
+        }
+    }
+
     /// Capture the target window (or an ROI within it), redact secret rects, resize to `maxEdge`, optionally draw grid, and save/encode.
     public func captureWindow(
         windowId: CGWindowID,
@@ -71,7 +281,8 @@ public final class CaptureEngine {
         format: String = "jpeg",
         quality: Double = 0.82,
         grid: Bool = false,
-        secretRects: [GlobalRect] = []
+        secretRects: [GlobalRect] = [],
+        lastMutationTime: CFAbsoluteTime = 0
     ) async throws -> CaptureResult {
         guard hasScreenRecordingPermission() else {
             throw CUError(
@@ -92,27 +303,45 @@ public final class CaptureEngine {
         }
         defer { releaseCaptureSlot() }
 
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        guard let scWindow = content.windows.first(where: { $0.windowID == windowId }) else {
-            throw CUError(.outOfScope, "ScreenCaptureKit could not find window_id \(windowId) on screen.")
+        let fullCG: CGImage
+        let effectiveWindowFrame: GlobalRect
+        let captureSource: String
+
+        if windowFrame.width > 0, windowFrame.height > 0,
+           let warm = warmBuffer.latestReusableImage(
+               windowId: windowId,
+               windowFrame: windowFrame,
+               lastMutationTime: lastMutationTime,
+               maxAgeSec: 0.150
+           ) {
+            fullCG = warm.image
+            effectiveWindowFrame = warm.frame
+            captureSource = "warm_stream"
+        } else {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard let scWindow = content.windows.first(where: { $0.windowID == windowId }) else {
+                throw CUError(.outOfScope, "ScreenCaptureKit could not find window_id \(windowId) on screen.")
+            }
+
+            let filter = SCContentFilter(desktopIndependentWindow: scWindow)
+            let config = SCStreamConfiguration()
+            let scale = max(1.0, Double(filter.pointPixelScale))
+            config.width = max(1, Int((Double(scWindow.frame.width) * scale).rounded()))
+            config.height = max(1, Int((Double(scWindow.frame.height) * scale).rounded()))
+            config.showsCursor = false
+            config.capturesAudio = false
+
+            fullCG = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+
+            effectiveWindowFrame = GlobalRect(
+                x: Double(scWindow.frame.origin.x),
+                y: Double(scWindow.frame.origin.y),
+                width: Double(scWindow.frame.width),
+                height: Double(scWindow.frame.height)
+            )
+            captureSource = "cold_sck"
+            ensureWarmStream(for: scWindow, frame: effectiveWindowFrame)
         }
-
-        let filter = SCContentFilter(desktopIndependentWindow: scWindow)
-        let config = SCStreamConfiguration()
-        let scale = max(1.0, Double(filter.pointPixelScale))
-        config.width = max(1, Int((Double(scWindow.frame.width) * scale).rounded()))
-        config.height = max(1, Int((Double(scWindow.frame.height) * scale).rounded()))
-        config.showsCursor = false
-        config.capturesAudio = false
-
-        let fullCG = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-
-        let effectiveWindowFrame = GlobalRect(
-            x: Double(scWindow.frame.origin.x),
-            y: Double(scWindow.frame.origin.y),
-            width: Double(scWindow.frame.width),
-            height: Double(scWindow.frame.height)
-        )
 
         let fullWindowROI = WindowRect(x: 0, y: 0, width: effectiveWindowFrame.width, height: effectiveWindowFrame.height)
         let activeROI: WindowRect
@@ -213,7 +442,8 @@ public final class CaptureEngine {
             height: targetH,
             transform: transform,
             cgImage: rendered.image,
-            redactedSecretCount: rendered.redactedCount
+            redactedSecretCount: rendered.redactedCount,
+            captureSource: captureSource
         )
     }
 

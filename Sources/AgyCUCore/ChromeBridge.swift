@@ -65,11 +65,63 @@ public final class ChromeBridge {
         "cookie}"
     ]
 
-    public init() {}
+    public let osaCache: OSAScriptCache
+    public let osaWorker: PersistentOSAWorker
+    public let cdpClient: ChromeCDPClient
+    private let domSnapshotLock = NSLock()
+    private var previousDOMFingerprints: [String: (url: String, fingerprints: Set<String>)] = [:]
+
+    public init(
+        osaCache: OSAScriptCache = OSAScriptCache(),
+        osaWorker: PersistentOSAWorker = PersistentOSAWorker(),
+        cdpClient: ChromeCDPClient = ChromeCDPClient()
+    ) {
+        self.osaCache = osaCache
+        self.osaWorker = osaWorker
+        self.cdpClient = cdpClient
+    }
+
+    /// Annotate newly surfaced interactive DOM elements with `is_new: true` compared
+    /// to the previous snapshot of the same tab + URL (OpenClaw-inspired delta tagging).
+    public func annotateNewElements(
+        tabKey: String,
+        url: String,
+        elements: [[String: Any]]
+    ) -> (elements: [[String: Any]], newCount: Int) {
+        func fingerprint(_ el: [String: Any]) -> String {
+            let tag = el["tag"] as? String ?? ""
+            let role = el["role"] as? String ?? ""
+            let label = el["label"] as? String ?? ""
+            let href = el["href"] as? String ?? ""
+            return "\(tag)|\(role)|\(label)|\(href)"
+        }
+        let currentFps = Set(elements.map(fingerprint))
+        domSnapshotLock.lock()
+        let prev = previousDOMFingerprints[tabKey]
+        if previousDOMFingerprints.count >= 32 {
+            previousDOMFingerprints.removeAll()
+        }
+        previousDOMFingerprints[tabKey] = (url: url, fingerprints: currentFps)
+        domSnapshotLock.unlock()
+
+        guard let prev, prev.url == url else {
+            return (elements, 0)
+        }
+        var newCount = 0
+        let tagged = elements.map { el -> [String: Any] in
+            var copy = el
+            if !prev.fingerprints.contains(fingerprint(el)) {
+                copy["is_new"] = true
+                newCount += 1
+            }
+            return copy
+        }
+        return (tagged, newCount)
+    }
 
     // MARK: - Fail-Closed Security Validators
 
-    private static func isCDPLoopbackHost(_ rawHost: String) -> Bool {
+    public static func isCDPLoopbackHost(_ rawHost: String) -> Bool {
         var host = rawHost
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
@@ -1853,6 +1905,12 @@ public final class ChromeBridge {
         parsed["action"] = "dom_snapshot"
         if let tid = execResult.tabId { parsed["tab_id"] = tid }
         if let wid = execResult.chromeWindowId { parsed["chrome_window_id"] = wid }
+        if let elems = parsed["elements"] as? [[String: Any]] {
+            let tabKey = execResult.tabId.map { "tab:\($0)" } ?? "url:\(execResult.url)"
+            let annotated = annotateNewElements(tabKey: tabKey, url: execResult.url, elements: elems)
+            parsed["elements"] = annotated.elements
+            parsed["new_element_count"] = annotated.newCount
+        }
         return parsed
     }
 
@@ -2016,6 +2074,29 @@ public final class ChromeBridge {
         }
 
         let wrapped = ChromeBridge.evalWrapperJS(js)
+        // Fast path: when CDP loopback is live and expectedUrlContains uniquely matches a safe target, run over pooled WebSocket.
+        if ChromeCDPClient.isEnabled,
+           let needle = expectedUrlContains?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !needle.isEmpty,
+           cdpClient.isEndpointReachable(),
+           let targets = cdpClient.listTargets(),
+           case let matches = targets.filter({ $0.url.localizedCaseInsensitiveContains(needle) }),
+           matches.count == 1,
+           case .success = ChromeBridge.validateTargetURL(matches[0].url),
+           !ChromeBridge.isRestrictedOrSensitiveTab(title: matches[0].title, url: matches[0].url) {
+            let cdpRes = cdpClient.evaluate(target: matches[0], expression: wrapped, timeoutSec: 5.0)
+            if cdpRes.ok, let jsonStr = cdpRes.value as? String,
+               let data = jsonStr.data(using: .utf8),
+               var parsed = JSONCodec.parseObject(data),
+               parsed["error"] == nil {
+                parsed["action"] = "eval"
+                parsed["backend"] = "cdp"
+                parsed["url"] = matches[0].url
+                parsed["title"] = matches[0].title
+                if let tid = tabId { parsed["tab_id"] = tid }
+                return parsed
+            }
+        }
         let execResult = try executeAtomicJS(wrapped, windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId, expectedUrlContains: expectedUrlContains)
         guard let data = execResult.payload.data(using: .utf8),
               var parsed = JSONCodec.parseObject(data) else {
@@ -2270,6 +2351,33 @@ public final class ChromeBridge {
         let trimmedSelector = selector?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let trimmedTrigger = triggerSelector?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let trimmedDrop = dropSelector?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        // Fast CDP path for <input type="file"> (handles closed Shadow DOM without DataTransfer JS).
+        if !trimmedSelector.isEmpty && trimmedTrigger.isEmpty && trimmedDrop.isEmpty,
+           ChromeCDPClient.isEnabled,
+           let needle = expectedUrlContains?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !needle.isEmpty,
+           cdpClient.isEndpointReachable(),
+           let targets = cdpClient.listTargets(),
+           case let matches = targets.filter({ $0.url.localizedCaseInsensitiveContains(needle) }),
+           matches.count == 1,
+           case .success = ChromeBridge.validateTargetURL(matches[0].url),
+           !ChromeBridge.isRestrictedOrSensitiveTab(title: matches[0].title, url: matches[0].url) {
+            let cdpUpload = cdpClient.setFileInputFiles(target: matches[0], selector: trimmedSelector, filePath: resolvedURL.path)
+            if cdpUpload.ok {
+                return [
+                    "ok": true,
+                    "action": "upload_file",
+                    "backend": "cdp",
+                    "method": "DOM.setFileInputFiles",
+                    "path": expandedURL.path,
+                    "file_name": fileName,
+                    "size_bytes": fileSize,
+                    "url": matches[0].url,
+                    "title": matches[0].title
+                ]
+            }
+        }
 
         let js = """
         (() => {
@@ -2709,40 +2817,127 @@ public final class ChromeBridge {
 
     /// Fetch tab descriptors from a local Chrome remote debugging port (if launched with --remote-debugging-port).
     public func fetchCDPTabs(port: Int = 9222, timeoutSec: Double = 1.5) -> [[String: Any]]? {
-        guard let url = URL(string: "http://127.0.0.1:\(port)/json/list") else { return nil }
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = timeoutSec
-        config.timeoutIntervalForResource = timeoutSec
-        let session = URLSession(configuration: config)
-        defer { session.invalidateAndCancel() }
-
-        let sem = DispatchSemaphore(value: 0)
-        var result: [[String: Any]]?
-        let task = session.dataTask(with: url) { data, response, _ in
-            defer { sem.signal() }
-            guard let http = response as? HTTPURLResponse,
-                  http.statusCode == 200,
-                  let data,
-                  let raw = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
-                return
-            }
-            var tabs: [[String: Any]] = []
-            for item in raw where (item["type"] as? String) == "page" {
-                let pageURL = item["url"] as? String ?? ""
-                let title = (item["title"] as? String ?? "").replacingOccurrences(of: "\n", with: " ")
-                let restricted = ChromeBridge.isRestrictedOrSensitiveTab(title: title, url: pageURL)
-                tabs.append([
-                    "cdp_id": item["id"] as? String ?? "",
-                    "url": restricted ? "<RESTRICTED>" : pageURL,
-                    "title": restricted ? "<REDACTED>" : title,
-                    "restricted": restricted
-                ])
-            }
-            result = tabs
+        guard let res = cdpClient.listTargets(port: port, timeoutSec: timeoutSec) else {
+            return nil
         }
-        task.resume()
-        _ = sem.wait(timeout: .now() + timeoutSec + 0.5)
-        return result
+        var tabs: [[String: Any]] = []
+        for item in res {
+            let title = item.title.replacingOccurrences(of: "\n", with: " ")
+            let restricted = ChromeBridge.isRestrictedOrSensitiveTab(title: title, url: item.url)
+            tabs.append([
+                "cdp_id": item.id,
+                "url": restricted ? "<RESTRICTED>" : item.url,
+                "title": restricted ? "<REDACTED>" : title,
+                "restricted": restricted
+            ])
+        }
+        return tabs
+    }
+
+    /// Passive CDP console error ring buffer for a tab matched uniquely via loopback CDP.
+    public func consoleErrors(
+        urlContains: String? = nil,
+        windowIndex: Int? = nil,
+        tabIndex: Int? = nil,
+        tabId: Int? = nil,
+        port: Int = ChromeCDPClient.defaultPort
+    ) -> [String: Any] {
+        guard let targets = cdpClient.listTargets(port: port) else {
+            return [
+                "ok": true,
+                "action": "console_errors",
+                "cdp_required": true,
+                "errors": [] as [[String: Any]],
+                "hint": "Launch Chrome with --remote-debugging-port=\(port) to enable passive CDP console/network error capture."
+            ]
+        }
+        let target: ChromeCDPClient.TargetInfo?
+        if let needle = urlContains?.trimmingCharacters(in: .whitespacesAndNewlines), !needle.isEmpty {
+            let matches = targets.filter { $0.url.localizedCaseInsensitiveContains(needle) || $0.title.localizedCaseInsensitiveContains(needle) }
+            target = matches.count == 1 ? matches[0] : nil
+        } else if targets.count == 1 {
+            target = targets[0]
+        } else {
+            target = targets.first
+        }
+        guard let resolved = target else {
+            return [
+                "ok": true,
+                "action": "console_errors",
+                "cdp_required": false,
+                "ambiguous": true,
+                "errors": [] as [[String: Any]]
+            ]
+        }
+        if ChromeBridge.isRestrictedOrSensitiveTab(title: resolved.title, url: resolved.url) {
+            return [
+                "ok": false,
+                "error_code": CUErrorCode.needsHuman.rawValue,
+                "message": "Target Chrome tab looks sensitive; refusing CDP console read."
+            ]
+        }
+        let errs = cdpClient.consoleErrors(for: resolved)
+        return [
+            "ok": true,
+            "action": "console_errors",
+            "backend": "cdp",
+            "url": resolved.url,
+            "count": errs.count,
+            "errors": errs
+        ]
+    }
+
+    /// Passive CDP HTTP >= 400 / failed load ring buffer for a tab matched uniquely via loopback CDP.
+    public func networkErrors(
+        urlContains: String? = nil,
+        windowIndex: Int? = nil,
+        tabIndex: Int? = nil,
+        tabId: Int? = nil,
+        port: Int = ChromeCDPClient.defaultPort
+    ) -> [String: Any] {
+        guard let targets = cdpClient.listTargets(port: port) else {
+            return [
+                "ok": true,
+                "action": "network_errors",
+                "cdp_required": true,
+                "errors": [] as [[String: Any]],
+                "hint": "Launch Chrome with --remote-debugging-port=\(port) to enable passive CDP console/network error capture."
+            ]
+        }
+        let target: ChromeCDPClient.TargetInfo?
+        if let needle = urlContains?.trimmingCharacters(in: .whitespacesAndNewlines), !needle.isEmpty {
+            let matches = targets.filter { $0.url.localizedCaseInsensitiveContains(needle) || $0.title.localizedCaseInsensitiveContains(needle) }
+            target = matches.count == 1 ? matches[0] : nil
+        } else if targets.count == 1 {
+            target = targets[0]
+        } else {
+            target = targets.first
+        }
+        guard let resolved = target else {
+            return [
+                "ok": true,
+                "action": "network_errors",
+                "cdp_required": false,
+                "ambiguous": true,
+                "errors": [] as [[String: Any]]
+            ]
+        }
+        if ChromeBridge.isRestrictedOrSensitiveTab(title: resolved.title, url: resolved.url) {
+            return [
+                "ok": false,
+                "error_code": CUErrorCode.needsHuman.rawValue,
+                "message": "Target Chrome tab looks sensitive; refusing CDP network read."
+            ]
+        }
+        let errs = cdpClient.networkErrors(for: resolved)
+        return [
+            "ok": true,
+            "action": "network_errors",
+            "backend": "cdp",
+            "url": resolved.url,
+            "count": errs.count,
+            "errors": errs
+        ]
     }
 
     private func activateCDPTab(id: String, port: Int = 9222, timeoutSec: Double = 1.5) -> Bool {
@@ -2767,6 +2962,15 @@ public final class ChromeBridge {
     }
 
     private func runAppleScript(_ script: String, args: [String] = [], timeoutSec: Double = 5.0) throws -> (stdout: String, stderr: String, exitCode: Int32) {
+        let mode = (ProcessInfo.processInfo.environment["AGY_CU_OSA_MODE"] ?? "inproc").lowercased()
+        if mode != "subprocess",
+           let workerResult = osaWorker.execute(script, args: args, timeoutSec: timeoutSec) {
+            return (workerResult.stdout, workerResult.stderr, workerResult.exitCode)
+        }
+        return try runOsascriptSubprocess(script, args: args, timeoutSec: timeoutSec)
+    }
+
+    private func runOsascriptSubprocess(_ script: String, args: [String] = [], timeoutSec: Double = 5.0) throws -> (stdout: String, stderr: String, exitCode: Int32) {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         proc.arguments = ["-"] + args

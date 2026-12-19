@@ -150,6 +150,7 @@ private final class ObserverWorker: @unchecked Sendable {
 public final class EventObserver: @unchecked Sendable {
     private let condition = NSCondition()
     private var seq: UInt64 = 0
+    private var notificationCountValue: UInt64 = 0
     private var generation: UInt64 = 0
     private var lastNotification: String?
     private var worker: ObserverWorker?
@@ -170,6 +171,7 @@ public final class EventObserver: @unchecked Sendable {
         generation &+= 1
         let gen = generation
         self.onGeometryChanged = onGeometryChanged
+        self.notificationCountValue = 0
         condition.unlock()
 
         let newWorker = ObserverWorker(
@@ -220,6 +222,12 @@ public final class EventObserver: @unchecked Sendable {
         return seq
     }
 
+    public func notificationCount() -> UInt64 {
+        condition.lock()
+        defer { condition.unlock() }
+        return notificationCountValue
+    }
+
     /// Wait until an AX mutation notification fires after `sinceSeq`, or until `timeoutMs` expires.
     public func waitForNotification(since sinceSeq: UInt64, timeoutMs: Int) -> (fired: Bool, notification: String?, elapsedMs: Double) {
         let clock = ContinuousClock()
@@ -250,6 +258,7 @@ public final class EventObserver: @unchecked Sendable {
             return
         }
         seq &+= 1
+        notificationCountValue &+= 1
         lastNotification = notification
         if notification == (kAXMovedNotification as String) ||
            notification == (kAXResizedNotification as String) {

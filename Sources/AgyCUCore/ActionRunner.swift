@@ -79,7 +79,8 @@ public final class ActionRunner {
         epochBumper: () -> Int,
         background: Bool = false,
         webOnly: Bool = false,
-        includeMenus: Bool = false
+        includeMenus: Bool = false,
+        isCancelled: () -> Bool = { false }
     ) throws -> RunResult {
         let isBrowser = AXEngine.isBrowserOrElectron(bundleId)
         let clock = ContinuousClock()
@@ -226,7 +227,10 @@ public final class ActionRunner {
         for (stepIdx, step) in stepsToRun.enumerated() {
             let stepStart = clock.now
             do {
-                // 1. Pre-step hardware watchdog & policy checks
+                // 1. Pre-step cancellation, hardware watchdog & policy checks
+                if isCancelled() {
+                    throw CUError(.cancelled, "cu_run cancelled by client request at step \(stepIdx).")
+                }
                 try input.watchdog.checkForUserTakeover()
                 let winDesc = try ax.refreshWindowDescriptor(windowId: windowId, pid: pid, axWindow: axWindow, policy: policy)
                 input.watchdog.updateScopedFrame(winDesc.frame)

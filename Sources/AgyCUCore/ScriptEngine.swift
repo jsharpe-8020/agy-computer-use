@@ -151,8 +151,15 @@ public final class ScriptEngine {
 
     public func reset() {
         lock.lock()
+        activeRun?.setCancelled()
         context = nil
         needsReset = false
+        lock.unlock()
+    }
+
+    public func requestCancel() {
+        lock.lock()
+        activeRun?.setCancelled()
         lock.unlock()
     }
 

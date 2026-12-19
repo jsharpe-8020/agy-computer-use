@@ -408,7 +408,7 @@ private func runMCPProtocolTest() async {
 
     let initLine = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}"
     let initResp = await server.handleJSONLine(initLine) ?? ""
-    check(initResp.contains("\"protocolVersion\":\"2024-11-05\"") && initResp.contains("agy-cu") && initResp.contains("2.5.0"), "MCP initialize responds cleanly with v2.5.0")
+    check(initResp.contains("\"protocolVersion\":\"2024-11-05\"") && initResp.contains("agy-cu") && initResp.contains("3.0.0"), "MCP initialize responds cleanly with v3.0.0")
 
     let listLine = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}"
     let listResp = await server.handleJSONLine(listLine) ?? ""
@@ -1112,7 +1112,7 @@ private func runV23AuditFixTests() async {
               let obj = JSONCodec.parseObject(data) else { return nil }
         return obj["version"] as? String
     }()
-    check(pluginVer == "2.5.0", "plugin/plugin.json declares version 2.5.0")
+    check(pluginVer == "3.0.0", "plugin/plugin.json declares version 3.0.0")
 }
 
 private func runV24LifecycleAndHardeningTests() async {
@@ -1250,11 +1250,11 @@ private func runV24LifecycleAndHardeningTests() async {
     let appsActions = ((appsProps["action"] as? [String: Any])?["enum"] as? [String]) ?? []
     let releaseProps = ((toolMap["cu_release"]?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]) ?? [:]
     check(
-        MCPServer.serverVersion == "2.5.0" &&
+        MCPServer.serverVersion == "3.0.0" &&
         chromeActions.contains("new_window") && chromeActions.contains("close_tab") && chromeActions.contains("close_window") &&
         appsActions.contains("close") &&
         releaseProps["close_chrome"] != nil && releaseProps["close_apps"] != nil,
-        "MCPServer v2.5.0 tool definitions expose lifecycle actions and release controls"
+        "MCPServer v3.0.0 tool definitions expose lifecycle actions and release controls"
     )
 
     let concurrentSess = CUSession(foregroundLockPath: (tmpDir as NSString).appendingPathComponent("conc-fg.lock"), startEventTap: false)
@@ -1377,7 +1377,7 @@ func runV25ScriptAndCarmackTests() async {
     // 1. Tool schema surface (15 tools)
     let defs = MCPServer.toolDefinitions
     let names = Set(defs.compactMap { $0["name"] as? String })
-    check(MCPServer.serverVersion == "2.5.0", "MCPServer.serverVersion bumped to 2.5.0")
+    check(MCPServer.serverVersion == "3.0.0", "MCPServer.serverVersion bumped to 3.0.0")
     check(defs.count == 16 && names.contains("cu_script") && names.contains("cu_system"), "MCP exposes 16 tools including cu_script and cu_system")
     let obsProps = ((defs.first { ($0["name"] as? String) == "cu_observe" }?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]) ?? [:]
     check(obsProps["diff"] != nil && obsProps["include_menus"] != nil, "cu_observe schema exposes diff and include_menus")
@@ -1406,7 +1406,7 @@ func runV25ScriptAndCarmackTests() async {
     let rStatus = await session.callTool(name: "cu_script", args: [
         "code": "const s = cu.status(); return s.version;"
     ])
-    check(!rStatus.isError && (rStatus.payload["result"] as? String) == "2.5.0", "cu_script cu.status() bridge returns v2.5.0")
+    check(!rStatus.isError && (rStatus.payload["result"] as? String) == "3.0.0", "cu_script cu.status() bridge returns v3.0.0")
 
     let rRecurse = await session.callTool(name: "cu_script", args: [
         "code": "return cu.call('cu_script', { code: 'return 1;' });"
@@ -2184,6 +2184,429 @@ func runV253DeepSeekAuditFixTests() async {
     )
 }
 
+func runV30Tests() async throws {
+    // 1. OSAScriptCache rewrite + compile all 13 ChromeBridge AppleScripts + execute + timeout + cache hit
+    let allChromeScripts: [(String, String)] = [
+        ("tabsScript", ChromeBridge.tabsScript()),
+        ("focusTabScript(bg)", ChromeBridge.focusTabScript(background: true)),
+        ("focusTabScript(fg)", ChromeBridge.focusTabScript(background: false)),
+        ("newTabScript(bg)", ChromeBridge.newTabScript(background: true)),
+        ("newTabScript(fg)", ChromeBridge.newTabScript(background: false)),
+        ("newWindowScript(bg)", ChromeBridge.newWindowScript(background: true)),
+        ("newWindowScript(fg)", ChromeBridge.newWindowScript(background: false)),
+        ("navigateScript", ChromeBridge.navigateScript()),
+        ("closeTabScript", ChromeBridge.closeTabScript()),
+        ("closeTabsBatchScript", ChromeBridge.closeTabsBatchScript()),
+        ("closeWindowAllowUnownedScript", ChromeBridge.closeWindowAllowUnownedScript()),
+        ("listWindowTabsScript", ChromeBridge.listWindowTabsScript()),
+        ("atomicJSFileScript", ChromeBridge.atomicJSFileScript()),
+        ("atomicJSScript", ChromeBridge.atomicJSScript())
+    ]
+    for (name, src) in allChromeScripts {
+        let rewritten = OSAScriptCache.rewriteForHandler(src, timeoutSeconds: 5)
+        let expectsHandler = src.lowercased().contains("on run argv")
+        check(rewritten.hasHandler == expectsHandler, "OSAScriptCache rewrite handler detection matches for \(name)")
+        check(rewritten.source.contains("with timeout of 5 seconds"), "OSAScriptCache injects timeout block for \(name)")
+        if expectsHandler {
+            check(rewritten.source.contains("on agy_exec(argv)") && rewritten.source.contains("end agy_exec"), "OSAScriptCache rewrites on run argv to agy_exec for \(name)")
+        }
+    }
+
+    let osaCache = OSAScriptCache(maxEntries: 16)
+    let echoScript = "on run argv\nreturn \"v3:\" & (item 1 of argv)\nend run"
+    let r1 = osaCache.execute(echoScript, args: ["fast"], timeoutSec: 3.0)
+    check(r1?.exitCode == 0 && r1?.stdout == "v3:fast", "OSAScriptCache executes named handler and returns string")
+    check(osaCache.cachedCount == 1, "OSAScriptCache caches compiled OSAScript")
+    let t0 = CFAbsoluteTimeGetCurrent()
+    for i in 0..<25 {
+        let ri = osaCache.execute(echoScript, args: ["\(i)"], timeoutSec: 3.0)
+        if ri?.exitCode != 0 || ri?.stdout != "v3:\(i)" {
+            check(false, "OSAScriptCache repeated execution \(i) failed")
+        }
+    }
+    let avgMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0 / 25.0
+    check(avgMs < 10.0 && osaCache.cachedCount == 1, "OSAScriptCache warm avg \(String(format: "%.3f", avgMs)) ms (<10ms) with single cache entry")
+
+    let topLevelRes = osaCache.execute("return \"top-ok\"", args: [], timeoutSec: 3.0)
+    check(topLevelRes?.exitCode == 0 && topLevelRes?.stdout == "top-ok", "OSAScriptCache executes top-level script without handler")
+
+    let badCompile = osaCache.execute("this is not valid applescript {{{", args: [], timeoutSec: 2.0)
+    check(badCompile == nil, "OSAScriptCache returns nil on compile error to trigger subprocess fallback")
+
+    let errScript = "on run argv\nerror \"boom\" number -1712\nend run"
+    let timeoutMapped = osaCache.execute(errScript, args: [], timeoutSec: 2.0)
+    check(timeoutMapped?.exitCode == -1 && (timeoutMapped?.stderr.contains("-1712") ?? false), "OSAScriptCache maps AppleEvent -1712 to timeout exitCode -1")
+
+    // 2. ChromeCDPClient loopback validator + CDPErrorRingBuffer security & capping
+    check(ChromeCDPClient.validateLoopbackWebSocketURL("ws://127.0.0.1:9222/devtools/page/abc") != nil, "CDP accepts ws://127.0.0.1")
+    check(ChromeCDPClient.validateLoopbackWebSocketURL("ws://localhost:9222/devtools/page/abc") != nil, "CDP accepts ws://localhost")
+    check(ChromeCDPClient.validateLoopbackWebSocketURL("ws://[::1]:9222/devtools/page/abc") != nil, "CDP accepts ws://[::1]")
+    check(ChromeCDPClient.validateLoopbackWebSocketURL("ws://evil.example.com:9222/devtools/page/abc") == nil, "CDP rejects non-loopback ws host")
+    check(ChromeCDPClient.validateLoopbackWebSocketURL("ws://192.168.1.50:9222/devtools/page/abc") == nil, "CDP rejects LAN ws host")
+    check(ChromeCDPClient.validateLoopbackWebSocketURL("http://127.0.0.1:9222/json/list") == nil, "CDP rejects http scheme for WebSocket")
+    check(ChromeCDPClient.validateLoopbackWebSocketURL("file:///tmp/x") == nil, "CDP rejects file scheme")
+
+    let ring = CDPErrorRingBuffer(capacity: 3, maxStringLength: 40)
+    for i in 1...5 {
+        ring.append([
+            "msg": "err-\(i)-" + String(repeating: "x", count: 80),
+            "cookie": "secret-cookie",
+            "authorization": "Bearer xyz",
+            "headers": "X-Auth: 1",
+            "token": "abc",
+            "status": 500 + i
+        ])
+    }
+    let snap = ring.snapshot()
+    check(snap.count == 3, "CDPErrorRingBuffer caps entries at capacity (3)")
+    check((snap.first?["status"] as? Int) == 503 && (snap.last?["status"] as? Int) == 505, "CDPErrorRingBuffer retains newest entries")
+    let msgStr = (snap.last?["msg"] as? String) ?? ""
+    check(msgStr.count == 41 && msgStr.hasSuffix("…"), "CDPErrorRingBuffer truncates long strings cleanly")
+    check(snap.last?["cookie"] == nil && snap.last?["authorization"] == nil && snap.last?["headers"] == nil && snap.last?["token"] == nil, "CDPErrorRingBuffer strips cookies/auth/headers/tokens")
+
+    // 3. WarmFrameMetadata reuse invariants
+    let wf = CoordinateSpace.globalRect(x: 100, y: 100, width: 800, height: 600)
+    let wm = WarmFrameMetadata(windowId: 42, windowFrame: wf, capturedAt: 100.0)
+    check(wm.isReusable(forWindowId: 42, targetFrame: wf, now: 100.05, lastMutationTime: 99.0), "WarmFrameMetadata allows fresh post-mutation matching frame")
+    check(!wm.isReusable(forWindowId: 99, targetFrame: wf, now: 100.05, lastMutationTime: 99.0), "WarmFrameMetadata rejects mismatched windowId")
+    check(!wm.isReusable(forWindowId: 42, targetFrame: wf, now: 100.20, lastMutationTime: 99.0), "WarmFrameMetadata rejects stale frame (>=150ms)")
+    check(!wm.isReusable(forWindowId: 42, targetFrame: wf, now: 100.05, lastMutationTime: 100.01), "WarmFrameMetadata rejects frame captured before mutation")
+    let moved = CoordinateSpace.globalRect(x: 105, y: 100, width: 800, height: 600)
+    check(!wm.isReusable(forWindowId: 42, targetFrame: moved, now: 100.05, lastMutationTime: 99.0), "WarmFrameMetadata rejects moved window (>1pt)")
+
+    // 4. StuckDetector: no-op warn/block, repeat error, ping-pong, progress safe, reset, disable
+    let sd = StuckDetector(capacity: 16, warnThreshold: 3, blockThreshold: 4)
+    if case .ok = sd.record(tool: "cu_click", targetKey: "e1", preStateHash: "h1", postStateHash: "h1") { check(true, "StuckDetector ok on 1st no-op") } else { check(false, "StuckDetector 1st no-op should be ok") }
+    if case .ok = sd.record(tool: "cu_click", targetKey: "e1", preStateHash: "h1", postStateHash: "h1") { check(true, "StuckDetector ok on 2nd no-op") } else { check(false, "StuckDetector 2nd no-op should be ok") }
+    if case .warn(let r, let c, _) = sd.record(tool: "cu_click", targetKey: "e1", preStateHash: "h1", postStateHash: "h1") { check(r == "repeat_noop" && c == 3, "StuckDetector warns at 3rd no-op") } else { check(false, "StuckDetector should warn at 3rd no-op") }
+    if case .block(let r, let c, _) = sd.record(tool: "cu_click", targetKey: "e1", preStateHash: "h1", postStateHash: "h1") { check(r == "repeat_noop" && c == 4, "StuckDetector blocks at 4th no-op") } else { check(false, "StuckDetector should block at 4th no-op") }
+
+    sd.reset()
+    for i in 1...6 {
+        let v = sd.record(tool: "cu_click", targetKey: "e1", preStateHash: "s\(i)", postStateHash: "s\(i + 1)")
+        if case .ok = v {} else { check(false, "StuckDetector falsely tripped on progressive state \(i)") }
+    }
+    check(true, "StuckDetector never false-positives on progressive Calculator-like states")
+
+    sd.reset()
+    _ = sd.record(tool: "cu_click", targetKey: "e5", preStateHash: "h1", postStateHash: "h1", errorCode: "STALE_REF")
+    _ = sd.record(tool: "cu_click", targetKey: "e5", preStateHash: "h1", postStateHash: "h1", errorCode: "STALE_REF")
+    if case .warn(let r, _, _) = sd.record(tool: "cu_click", targetKey: "e5", preStateHash: "h1", postStateHash: "h1", errorCode: "STALE_REF") { check(r == "repeat_error", "StuckDetector warns on 3rd repeat error") } else { check(false, "StuckDetector should warn on 3rd repeat error") }
+    if case .block(let r, _, _) = sd.record(tool: "cu_click", targetKey: "e5", preStateHash: "h1", postStateHash: "h1", errorCode: "STALE_REF") { check(r == "repeat_error", "StuckDetector blocks on 4th repeat error") } else { check(false, "StuckDetector should block on 4th repeat error") }
+
+    sd.reset()
+    var pingPongBlocked = false
+    for i in 0..<6 {
+        let pre = (i % 2 == 0) ? "B" : "A"
+        let post = (i % 2 == 0) ? "A" : "B"
+        if case .block(let r, let c, _) = sd.record(tool: "cu_click", targetKey: "t", preStateHash: pre, postStateHash: post), r == "ping_pong" && c == 6 {
+            pingPongBlocked = true
+        }
+    }
+    check(pingPongBlocked, "StuckDetector blocks A<->B ping-pong at 6 actions")
+
+    let disabledSD = StuckDetector(blockThreshold: 0)
+    for _ in 0..<10 {
+        if case .ok = disabledSD.record(tool: "cu_click", targetKey: "e1", preStateHash: "h", postStateHash: "h") {} else { check(false, "Disabled StuckDetector should stay ok") }
+    }
+    check(true, "StuckDetector blockThreshold=0 disables checks")
+
+    // 5. OutputGuard spill-to-file + permissions + head/tail preview
+    let tmpDir = NSTemporaryDirectory() + "agy-cu-v3-tests-\(UUID().uuidString.prefix(8))"
+    try FileManager.default.createDirectory(atPath: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(atPath: tmpDir) }
+
+    let small = OutputGuard.truncateIfNeeded("hello world", maxBytes: 512, label: "small", outputsDir: tmpDir)
+    check(!small.truncated && small.fullPath == nil && small.text == "hello world", "OutputGuard passes small payloads through untouched")
+
+    let bigPayload = "HEAD_MARKER:" + String(repeating: "a", count: 2000) + ":TAIL_MARKER"
+    let big = OutputGuard.truncateIfNeeded(bigPayload, maxBytes: 512, label: "dom", outputsDir: tmpDir)
+    check(big.truncated && big.fullPath != nil, "OutputGuard spills oversized payload to disk")
+    check(big.text.contains("HEAD_MARKER:") && big.text.contains(":TAIL_MARKER") && big.text.contains("TRUNCATED"), "OutputGuard includes head, tail, and truncation marker")
+    if let fp = big.fullPath {
+        let saved = (try? String(contentsOfFile: fp, encoding: .utf8)) ?? ""
+        check(saved == bigPayload, "OutputGuard preserves exact full bytes on disk")
+        let attrs = try? FileManager.default.attributesOfItem(atPath: fp)
+        let perms = (attrs?[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        check((perms & 0o777) == 0o600, "OutputGuard writes spill file with 0600 permissions")
+    }
+
+    // 6. SessionJournal append/fold/reap/replay
+    let jDir = tmpDir + "/journal"
+    let deadPid: pid_t = 999_991
+    let orphanJournal = SessionJournal(journalDir: jDir, pid: deadPid, sessionId: "orphan1")
+    orphanJournal.recordTabOpened(OwnedChromeTab(tabId: 101, chromeWindowId: 1, createdWindow: false, initialURL: "https://example.com", ephemeral: true))
+    orphanJournal.recordTabOpened(OwnedChromeTab(tabId: 102, chromeWindowId: 1, createdWindow: false, initialURL: "https://pinned.example", ephemeral: true))
+    orphanJournal.recordTabPinned(tabId: 102, reason: "user_viewing")
+    orphanJournal.recordTabOpened(OwnedChromeTab(tabId: 103, chromeWindowId: 1, createdWindow: false, initialURL: "https://closed.example", ephemeral: true))
+    orphanJournal.recordTabClosed(tabId: 103)
+    orphanJournal.recordToolCall(tool: "cu_status", ok: true, timingMs: 1.5)
+    orphanJournal.recordToolCall(tool: "cu_click", ok: false, timingMs: 2.5, errorCode: "STALE_REF")
+
+    let fold = SessionJournal.foldJournal(atPath: orphanJournal.path)
+    check(fold.pid == deadPid && !fold.hasSessionEnd, "SessionJournal fold detects dead PID without session_end")
+    check(fold.unpinnedEphemeralTabs.count == 1 && fold.unpinnedEphemeralTabs[0].tabId == 101, "SessionJournal fold returns only unpinned unclosed ephemeral tab")
+    check(fold.pinnedTabsCount == 1, "SessionJournal fold preserves pinned tab count")
+    check(fold.toolCalls == 2 && fold.errorCount == 1 && abs(fold.totalTimingMs - 4.0) < 0.01, "SessionJournal fold aggregates tool_call telemetry")
+
+    let cleanJournal = SessionJournal(journalDir: jDir, pid: 999_992, sessionId: "clean1")
+    cleanJournal.recordSessionEnd(reason: "clean")
+    let liveJournal = SessionJournal(journalDir: jDir, pid: getpid(), sessionId: "live1")
+    liveJournal.recordTabOpened(OwnedChromeTab(tabId: 201, chromeWindowId: 2, createdWindow: false, initialURL: "https://live.example", ephemeral: true))
+
+    let dryReap = SessionJournal.reapOrphanedSessions(journalDir: jDir, chromeBridge: nil, dryRun: true)
+    check(dryReap.scannedJournals == 3 && dryReap.liveSkipped == 1 && dryReap.cleanSkipped == 1 && dryReap.orphanedFound == 1, "SessionJournal reap dry-run classifies live/clean/orphan correctly")
+    check(dryReap.elapsedMs < 50.0, "SessionJournal reap folds cleanly in sub-50ms")
+
+    // 7. MCPServer v3.0 version, --profile minimal (>70% schema cut), console/network schema, notifications/cancelled
+    let fullTools = MCPServer.toolDefinitions(profile: .full)
+    let minTools = MCPServer.toolDefinitions(profile: .minimal)
+    check(MCPServer.serverVersion == "3.0.0", "MCPServer version bumped to 3.0.0")
+    check(fullTools.count == 16 && minTools.count == 4, "MCPServer full has 16 tools and minimal has 4 tools")
+    let fullBytes = JSONCodec.stringify(["tools": fullTools]).utf8.count
+    let minBytes = JSONCodec.stringify(["tools": minTools]).utf8.count
+    let reductionPct = (1.0 - Double(minBytes) / Double(fullBytes)) * 100.0
+    check(reductionPct > 70.0, "Minimal profile cuts schema bytes by \(String(format: "%.1f", reductionPct))% (>70%)")
+    let minNames = Set(minTools.compactMap { $0["name"] as? String })
+    check(minNames == Set(["cu_observe", "cu_script", "cu_chrome", "cu_release"]), "Minimal profile exposes Core 4 tools")
+
+    if let chromeDef = fullTools.first(where: { ($0["name"] as? String) == "cu_chrome" }),
+       let schema = chromeDef["inputSchema"] as? [String: Any],
+       let props = schema["properties"] as? [String: Any],
+       let act = props["action"] as? [String: Any],
+       let enums = act["enum"] as? [String] {
+        check(enums.contains("console_errors") && enums.contains("network_errors"), "cu_chrome schema includes console_errors and network_errors")
+    } else {
+        check(false, "cu_chrome schema missing action enum")
+    }
+
+    let minSession = CUSession(startEventTap: false)
+    let minServer = MCPServer(session: minSession, profile: .minimal)
+    let listRespLine = await minServer.handleJSONLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}") ?? ""
+    check(listRespLine.contains("cu_script") && !listRespLine.contains("cu_drag"), "Minimal MCPServer tools/list omits non-core tools")
+    let statusRespLine = await minServer.handleJSONLine("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"cu_status\",\"arguments\":{}}}") ?? ""
+    check(statusRespLine.contains("timing_ms") && statusRespLine.contains("\"isError\":false"), "Minimal MCPServer still dispatches full toolset and emits timing_ms")
+    let cancelResp = await minServer.handleJSONLine("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":999}}")
+    check(cancelResp == nil && minSession.isCancelRequested(), "notifications/cancelled returns nil and flips session cancel flag")
+    minSession.clearCancel()
+
+    // 8. DaemonServer + Unix socket peer UID + multi-client concurrency + clean unlink
+    let sockPath = tmpDir + "/daemon.sock"
+    let sharedRt = SharedRuntime(planCache: PlanCache(filePath: nil), osaCache: OSAScriptCache(), cdpClient: ChromeCDPClient(), captureEngine: CaptureEngine(), auditLogger: AuditLogger(logPath: tmpDir + "/audit.jsonl"))
+    let daemon = DaemonServer(socketPath: sockPath, profile: .minimal, runtime: sharedRt, startEventTapPerSession: false)
+    try daemon.start()
+    var sockStat = stat()
+    check(Darwin.lstat(sockPath, &sockStat) == 0 && (sockStat.st_mode & S_IFMT) == S_IFSOCK, "DaemonServer binds AF_UNIX socket")
+    check((Int(sockStat.st_mode) & 0o777) == 0o600, "DaemonServer sets socket permissions to 0600")
+    check(DaemonServer.canConnect(to: sockPath), "DaemonServer accepts same-UID connection")
+
+    let cfd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+    let connRc = try DaemonServer.connectSocket(fd: cfd, socketPath: sockPath)
+    check(connRc == 0, "DaemonServer connectSocket succeeds for owner UID")
+    let pingReq = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/list\"}\n"
+    _ = pingReq.data(using: .utf8)!.withUnsafeBytes { raw in
+        Darwin.write(cfd, raw.baseAddress, raw.count)
+    }
+    var readBuf = [UInt8](repeating: 0, count: 16_384)
+    var collected = ""
+    let readDeadline = Date().addingTimeInterval(2.0)
+    while collected.filter({ $0 == "\n" }).count < 2 && Date() < readDeadline {
+        let n = Darwin.read(cfd, &readBuf, readBuf.count)
+        if n > 0 { collected += String(decoding: readBuf[0..<n], as: UTF8.self) }
+        else { break }
+    }
+    _ = Darwin.close(cfd)
+    check(collected.contains("\"id\":7") && collected.contains("\"id\":8") && collected.contains("cu_script"), "DaemonServer serves JSON-RPC ping and minimal tools/list over Unix socket")
+
+    daemon.stop()
+    sharedRt.shutdown()
+    check(!FileManager.default.fileExists(atPath: sockPath), "DaemonServer unlinks socket cleanly on stop")
+
+    // Verify console_errors / network_errors degrade gracefully when CDP port is closed
+    let bridgeNoCDP = ChromeBridge(osaCache: OSAScriptCache(), cdpClient: ChromeCDPClient())
+    let cErr = bridgeNoCDP.consoleErrors(port: 19999)
+    let nErr = bridgeNoCDP.networkErrors(port: 19999)
+    check((cErr["ok"] as? Bool) == true && (cErr["cdp_required"] as? Bool) == true, "console_errors degrades cleanly with cdp_required hint")
+    check((nErr["ok"] as? Bool) == true && (nErr["cdp_required"] as? Bool) == true, "network_errors degrades cleanly with cdp_required hint")
+}
+
+func runV30FullSweepTests() async throws {
+    let tmpDir = NSTemporaryDirectory() + "agy-cu-v3full-\(UUID().uuidString.prefix(8))"
+    try FileManager.default.createDirectory(atPath: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(atPath: tmpDir) }
+
+    // 1. Proves mutationGate re-entrancy deadlock is fixed: cu_script calling nested mutating cu.system(dry_run:true) + cu.status()
+    let nestedSession = CUSession(
+        journal: SessionJournal(journalDir: tmpDir + "/j", pid: getpid(), sessionId: "nested", writeStartEvent: false),
+        stuckDetector: StuckDetector(deadEndStorePath: tmpDir + "/de.json"),
+        startEventTap: false
+    )
+    let scriptResp = await nestedSession.callTool(name: "cu_script", args: [
+        "code": "const st = cu.status(); const sys = cu.system({action: 'volume_get', dry_run: true}); return { version: st.version, sys_ok: sys.ok, tier: sys.risk_tier };",
+        "timeout_ms": 3000
+    ])
+    check(!scriptResp.isError, "cu_script with nested cu.status + cu.system completes without mutationGate deadlock")
+    if let resDict = scriptResp.payload["result"] as? [String: Any] {
+        check((resDict["version"] as? String) == "3.0.0" && (resDict["sys_ok"] as? Bool) == true, "cu_script nested calls return v3.0.0 status and dry_run system result")
+    } else {
+        check(false, "cu_script nested result missing")
+    }
+
+    // 2. ChromeBridge [new] DOM delta tagging + CDP negative-cache reachability
+    let bridge = ChromeBridge(osaCache: OSAScriptCache(), cdpClient: ChromeCDPClient())
+    let el1: [String: Any] = ["tag": "button", "role": "button", "label": "Save", "href": ""]
+    let el2: [String: Any] = ["tag": "button", "role": "button", "label": "Publish", "href": ""]
+    let firstSnap = bridge.annotateNewElements(tabKey: "tab:1", url: "https://example.com", elements: [el1])
+    check(firstSnap.newCount == 0, "annotateNewElements marks 0 new on baseline snapshot")
+    let secondSnap = bridge.annotateNewElements(tabKey: "tab:1", url: "https://example.com", elements: [el1, el2])
+    check(secondSnap.newCount == 1 && (secondSnap.elements[0]["is_new"] as? Bool) == nil && (secondSnap.elements[1]["is_new"] as? Bool) == true, "annotateNewElements flags only newly surfaced DOM element with is_new:true")
+    let navSnap = bridge.annotateNewElements(tabKey: "tab:1", url: "https://other.example", elements: [el2])
+    check(navSnap.newCount == 0, "annotateNewElements resets delta baseline on URL navigation")
+    let cdpClient = ChromeCDPClient()
+    let rA = cdpClient.isEndpointReachable(port: 19998)
+    let tProbe = CFAbsoluteTimeGetCurrent()
+    let rB = cdpClient.isEndpointReachable(port: 19998)
+    let cachedProbeMs = (CFAbsoluteTimeGetCurrent() - tProbe) * 1000.0
+    check(!rA && !rB && cachedProbeMs < 5.0, "ChromeCDPClient negative-caches unreachable port (\(String(format: "%.3f", cachedProbeMs))ms)")
+
+    // 3. Cross-client ResourceLeaseTable isolation + releaseAll
+    let leases = ResourceLeaseTable()
+    try leases.acquireWindow(101, clientId: "agent-a")
+    try leases.acquireTab(55, clientId: "agent-a")
+    var leaseBlocked = false
+    do { try leases.acquireWindow(101, clientId: "agent-b") } catch { leaseBlocked = true }
+    check(leaseBlocked, "ResourceLeaseTable blocks second client from acquiring leased window")
+    var tabLeaseBlocked = false
+    do { try leases.acquireTab(55, clientId: "agent-b") } catch { tabLeaseBlocked = true }
+    check(tabLeaseBlocked, "ResourceLeaseTable blocks second client from acquiring leased tab")
+    try leases.acquireWindow(102, clientId: "agent-b")
+    leases.releaseAll(clientId: "agent-a")
+    try leases.acquireWindow(101, clientId: "agent-b")
+    check(true, "ResourceLeaseTable allows agent-b to acquire window 101 after agent-a disconnects")
+
+    // 4. Narsil #1: WAL step_intent / step_committed / step_failed + in_flight_intents + exportFaultSkeleton
+    let wal = SessionJournal(journalDir: tmpDir + "/wal", pid: 888_777, sessionId: "wal1")
+    let i1 = wal.recordStepIntent(tool: "cu_click", target: "e3")
+    wal.recordStepCommitted(intentSeq: i1, tool: "cu_click", timingMs: 12.5)
+    let i2 = wal.recordStepIntent(tool: "cu_type", target: "e4")
+    wal.recordStepFailed(intentSeq: i2, tool: "cu_type", errorCode: "STALE_REF", timingMs: 4.0)
+    _ = wal.recordStepIntent(tool: "cu_chrome", target: "upload_file") // crashed mid-flight!
+    let walFold = SessionJournal.foldJournal(atPath: wal.path)
+    check(walFold.inFlightIntents.count == 1 && (walFold.inFlightIntents[0]["tool"] as? String) == "cu_chrome", "SessionJournal WAL detects uncommitted in_flight_intent after crash")
+    check(walFold.failedSteps.count == 1 && (walFold.failedSteps[0]["error_code"] as? String) == "STALE_REF", "SessionJournal WAL tracks failed steps")
+    let faultSpec = SessionJournal.exportFaultSkeleton(atPath: wal.path)
+    check((faultSpec["crashed_without_session_end"] as? Bool) == true && (faultSpec["id"] as? String) == "FAULT-WAL1", "exportFaultSkeleton emits deterministic regression fault skeleton")
+
+    // 5. Narsil #2: Persistent DeadEndStore across restarts
+    let dePath = tmpDir + "/dead_ends.json"
+    let sdWriter = StuckDetector(deadEndStorePath: dePath)
+    sdWriter.recordDeadEnd(bundleId: "com.example.App", stateHash: "abc123", tool: "cu_click", targetKey: "e9", reason: "no-op 4x")
+    let sdReader = StuckDetector(deadEndStorePath: dePath)
+    check(sdReader.lookupDeadEnd(bundleId: "com.example.App", stateHash: "abc123", tool: "cu_click", targetKey: "e9") == "no-op 4x", "DeadEndStore persists and reloads dead ends across sessions")
+    sdReader.clearDeadEnd(bundleId: "com.example.App", stateHash: "abc123", tool: "cu_click", targetKey: "e9")
+    check(sdReader.lookupDeadEnd(bundleId: "com.example.App", stateHash: "abc123", tool: "cu_click", targetKey: "e9") == nil, "DeadEndStore clears dead end when state progresses")
+
+    // 6. Item 7: Persistent parameterized RecipeStore
+    let rStore = RecipeStore(rootDir: tmpDir + "/recipes")
+    let recipe = StoredRecipe(
+        name: "Search Doc",
+        bundleId: "com.apple.TextEdit",
+        kind: "cu_run",
+        description: "Type query and verify",
+        params: ["query"],
+        steps: [CompiledStep(action: "type", target: StepTargetSpec(role: "AXTextArea", label: "Editor"), text: "{{query}}", expect: StepExpectSpec(text: "{{query}}"))]
+    )
+    try rStore.save(recipe)
+    let loaded = rStore.load(bundleId: "com.apple.TextEdit", name: "Search Doc")
+    check(loaded != nil && loaded?.params == ["query"], "RecipeStore saves and reloads recipe cleanly")
+    let rendered = RecipeStore.renderSteps(loaded!.steps!, params: ["query": "Carmack"])
+    check(rendered[0].text == "Carmack" && rendered[0].expect?.text == "Carmack", "RecipeStore substitutes {{param}} safely in CompiledStep")
+    let jsWrapped = RecipeStore.renderScriptCode("return globalThis.params.q;", params: ["q": "a\"b\nc"])
+    check(jsWrapped.hasPrefix("globalThis.params = ") && jsWrapped.contains("return globalThis.params.q;"), "RecipeStore wraps JS recipe params via JSON serialization")
+    rStore.demote(bundleId: "com.apple.TextEdit", name: "Search Doc", reason: "PREDICATE_FAILED")
+    check(rStore.load(bundleId: "com.apple.TextEdit", name: "Search Doc")?.demoted == true, "RecipeStore auto-demotes recipe on failure")
+    rStore.recordSuccess(bundleId: "com.apple.TextEdit", name: "Search Doc")
+    check(rStore.load(bundleId: "com.apple.TextEdit", name: "Search Doc")?.demoted == false, "RecipeStore re-promotes recipe on verified success")
+    check(rStore.list().count == 1, "RecipeStore lists persisted recipes")
+
+    // 7. Item 8: Policy allow/ask/deny tiers (hard-denylist always wins) + taint + PhaseTimer OTel JSONL
+    let pol = SecurityPolicy(config: UserPolicyConfig(rules: [
+        PolicyRule(bundleId: "com.apple.terminal", decision: .allow, reason: "attempt override"),
+        PolicyRule(bundleId: "com.example.app", action: "cu_click", decision: .ask, reason: "confirm clicks"),
+        PolicyRule(domain: "bank.example", decision: .deny, reason: "sensitive domain")
+    ]))
+    check(pol.evaluateRule(bundleId: "com.apple.Terminal", action: "cu_click").decision == .deny, "PolicyRule immutable hard-denylist always overrides allow rule")
+    check(pol.evaluateRule(bundleId: "com.example.app", action: "cu_click").decision == .ask, "PolicyRule matches ask tier for bundleId+action")
+    check(pol.evaluateRule(domain: "sub.bank.example").decision == .deny, "PolicyRule matches deny tier for subdomain")
+    pol.addSessionRule(PolicyRule(bundleId: "com.example.safe", decision: .allow))
+    check(pol.evaluateRule(bundleId: "com.example.safe").decision == .allow, "PolicyRule supports session-scoped allow rule")
+
+    var tainted: [String: Any] = ["ok": true]
+    OutputGuard.attachTaintMetadata(&tainted, source: "chrome_extract_page")
+    check((tainted["content_trust"] as? String) == "untrusted_external" && (tainted["taint_boundary"] as? String) == "chrome_extract_page", "OutputGuard attaches untrusted-content taint envelope")
+
+    let otelPath = tmpDir + "/otel.jsonl"
+    let pt = PhaseTimer()
+    let v = pt.measure("ax_walk") { 42 }
+    PhaseTimer.emitOTelSpan(tool: "cu_observe", ok: true, phasesMs: pt.snapshot(), logPath: otelPath)
+    let otelLine = (try? String(contentsOfFile: otelPath, encoding: .utf8)) ?? ""
+    check(v == 42 && otelLine.contains("\"agy_cu.cu_observe\"") && otelLine.contains("\"ax_walk\""), "PhaseTimer emits OTLP-compatible JSONL span with phase attributes")
+
+    // 8. Item 9: DriverRegistry + RemoteNodeHub auth & forwarded tools/call round-trip
+    let reg = DriverRegistry.makeDefault(osaCache: OSAScriptCache(), cdpClient: ChromeCDPClient())
+    let summary = reg.statusSummary()
+    let driverIds = Set(summary.compactMap { $0["id"] as? String })
+    check(driverIds == Set(["native_ax", "chrome_apple_events", "chrome_cdp"]), "DriverRegistry exposes native_ax, chrome_apple_events, chrome_cdp")
+
+    var emptyTokenRejected = false
+    do { _ = try RemoteNodeHub(port: 0, authToken: "   ") } catch { emptyTokenRejected = true }
+    check(emptyTokenRejected, "RemoteNodeHub fails closed on empty auth token")
+
+    let hub = try RemoteNodeHub(port: 0, authToken: "secret-node-tok")
+    try hub.start()
+    defer { hub.stop() }
+    check(hub.boundPort > 0, "RemoteNodeHub binds loopback ephemeral port")
+
+    // Bad token must be rejected
+    let badFd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+    var hAddr = sockaddr_in()
+    hAddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    hAddr.sin_family = sa_family_t(AF_INET)
+    hAddr.sin_port = hub.boundPort.bigEndian
+    hAddr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+    let badConn = withUnsafePointer(to: &hAddr) { p in p.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(badFd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
+    check(badConn == 0, "RemoteNodeHub accepts loopback TCP client")
+    let badReg = "{\"type\":\"register\",\"node_id\":\"bad\",\"token\":\"wrong\"}\n"
+    _ = badReg.data(using: .utf8)!.withUnsafeBytes { Darwin.write(badFd, $0.baseAddress, $0.count) }
+    var bBuf = [UInt8](repeating: 0, count: 1024)
+    let bn = Darwin.read(badFd, &bBuf, bBuf.count)
+    let bReply = bn > 0 ? String(decoding: bBuf[0..<bn], as: UTF8.self) : ""
+    _ = Darwin.close(badFd)
+    check(bReply.contains("UNAUTHORIZED") && hub.listNodes().isEmpty, "RemoteNodeHub rejects invalid auth token")
+
+    // Good token registers & responds to forwarded tools/call
+    let goodFd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+    _ = withUnsafePointer(to: &hAddr) { p in p.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(goodFd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
+    let goodReg = "{\"type\":\"register\",\"node_id\":\"win-box\",\"token\":\"secret-node-tok\",\"capabilities\":[\"uia\"]}\n"
+    _ = goodReg.data(using: .utf8)!.withUnsafeBytes { Darwin.write(goodFd, $0.baseAddress, $0.count) }
+    let rn = Darwin.read(goodFd, &bBuf, bBuf.count)
+    let rReply = rn > 0 ? String(decoding: bBuf[0..<rn], as: UTF8.self) : ""
+    check(rReply.contains("registered") && hub.listNodes().count == 1, "RemoteNodeHub registers authenticated remote node")
+
+    let workerTask = Task.detached {
+        var reqBuf = [UInt8](repeating: 0, count: 4096)
+        let n = Darwin.read(goodFd, &reqBuf, reqBuf.count)
+        if n > 0, let obj = JSONCodec.parseObject(Data(reqBuf[0..<n])), let rid = obj["id"] as? Int {
+            let reply = "{\"jsonrpc\":\"2.0\",\"id\":\(rid),\"result\":{\"ok\":true,\"node\":\"win-box\"}}\n"
+            _ = reply.data(using: .utf8)!.withUnsafeBytes { Darwin.write(goodFd, $0.baseAddress, $0.count) }
+        }
+    }
+    let forwarded = try hub.callNode(nodeId: "win-box", toolName: "cu_status", args: [:], timeoutSec: 2.0)
+    await workerTask.value
+    _ = Darwin.close(goodFd)
+    check((forwarded["ok"] as? Bool) == true && (forwarded["node"] as? String) == "win-box", "RemoteNodeHub forwards tools/call and returns node response")
+}
+
 @main
 struct AgyCUTestsRunner {
     static func main() async {
@@ -2208,6 +2631,8 @@ struct AgyCUTestsRunner {
             await runV251ReviewFixTests()
             await runV252HardeningTests()
             await runV253DeepSeekAuditFixTests()
+            try await runV30Tests()
+            try await runV30FullSweepTests()
         } catch {
             failedTests += 1
             print("UNEXPECTED ERROR: \(error)")

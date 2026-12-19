@@ -6,11 +6,12 @@ import Foundation
 public enum StoragePaths {
     public static let rootDir = "/tmp/agy-cu"
     public static let capturesDir = "/tmp/agy-cu/captures"
+    public static let outputsDir = "/tmp/agy-cu/outputs"
     public static let auditLogPath = "/tmp/agy-cu/audit.jsonl"
 
     public static func ensureDirectories() {
         let fm = FileManager.default
-        for dir in [rootDir, capturesDir] {
+        for dir in [rootDir, capturesDir, outputsDir] {
             if !fm.fileExists(atPath: dir) {
                 try? fm.createDirectory(
                     atPath: dir,
@@ -27,14 +28,16 @@ public enum StoragePaths {
     public static func pruneExpiredCaptures(maxAgeSeconds: TimeInterval = 600) {
         ensureDirectories()
         let fm = FileManager.default
-        guard let entries = try? fm.contentsOfDirectory(atPath: capturesDir) else { return }
         let cutoff = Date().addingTimeInterval(-maxAgeSeconds)
-        for name in entries {
-            let full = (capturesDir as NSString).appendingPathComponent(name)
-            if let attrs = try? fm.attributesOfItem(atPath: full),
-               let mtime = attrs[.modificationDate] as? Date,
-               mtime < cutoff {
-                try? fm.removeItem(atPath: full)
+        for dir in [capturesDir, outputsDir] {
+            guard let entries = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+            for name in entries {
+                let full = (dir as NSString).appendingPathComponent(name)
+                if let attrs = try? fm.attributesOfItem(atPath: full),
+                   let mtime = attrs[.modificationDate] as? Date,
+                   mtime < cutoff {
+                    try? fm.removeItem(atPath: full)
+                }
             }
         }
     }

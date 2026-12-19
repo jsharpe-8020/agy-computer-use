@@ -22,6 +22,8 @@ public enum CUErrorCode: String, Sendable {
     case captureBusy = "CAPTURE_BUSY"
     case scriptError = "SCRIPT_ERROR"
     case scriptTimeout = "SCRIPT_TIMEOUT"
+    case stuckLoop = "STUCK_LOOP"
+    case cancelled = "CANCELLED"
     case actionFailed = "ACTION_FAILED"
 }
 

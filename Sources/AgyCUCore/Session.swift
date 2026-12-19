@@ -100,6 +100,32 @@ public final class ForegroundLock {
     }
 }
 
+/// Async FIFO serialization gate allowing independent read-only MCP calls to execute
+/// concurrently while strictly serializing window-mutating calls per session.
+private actor AsyncSerialGate {
+    private var locked = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func acquire() async {
+        if !locked {
+            locked = true
+            return
+        }
+        await withCheckedContinuation { cont in
+            waiters.append(cont)
+        }
+    }
+
+    func release() {
+        if waiters.isEmpty {
+            locked = false
+        } else {
+            let next = waiters.removeFirst()
+            next.resume()
+        }
+    }
+}
+
 /// Central stateful session controller orchestrating perception, actuation, policy,
 /// event-driven AXObserver, listen-only CGEventTap watchdog, transactional `cu_run`, and plan cache.
 public final class CUSession {
@@ -110,10 +136,23 @@ public final class CUSession {
     public let audit: AuditLogger
     public let eventObserver: EventObserver
     public let planCache: PlanCache
+    public let stuckDetector: StuckDetector
+    public let journal: SessionJournal
+    public let recipeStore: RecipeStore
+    public let drivers: DriverRegistry
+    public let leaseTable: ResourceLeaseTable?
+    public let clientId: String
     private let runner: ActionRunner
-    private let chromeBridge = ChromeBridge()
+    private let chromeBridge: ChromeBridge
     private let foregroundLock: ForegroundLock
+    private let mutationGate = AsyncSerialGate()
     public let ownedResources = OwnedResources()
+    private var cancelFlag = false
+    private var lastMutationTime: CFAbsoluteTime = 0
+    private var lastSnapshotTime: CFAbsoluteTime = 0
+    private var lastSnapshotObserverSeq: UInt64 = 0
+    private var lastSnapshotOptionsKey: String = ""
+    private var lastSnapshotBounds: GlobalRect?
     private lazy var scriptEngine: ScriptEngine = {
         ScriptEngine(watchdog: input.watchdog) { [weak self] toolName, toolArgs in
             guard let self else {
@@ -126,7 +165,8 @@ public final class CUSession {
                     sem.signal()
                     return
                 }
-                out = await self.callTool(name: toolName, args: toolArgs)
+                // Re-entrant bypass: outer cu_script call already holds mutationGate.
+                out = await self.callToolInternal(name: toolName, args: toolArgs, bypassGate: true)
                 sem.signal()
             }
             sem.wait()
@@ -166,6 +206,12 @@ public final class CUSession {
         audit: AuditLogger = AuditLogger(),
         eventObserver: EventObserver = EventObserver(),
         planCache: PlanCache = PlanCache(filePath: PlanCache.defaultCachePath),
+        recipeStore: RecipeStore = RecipeStore(),
+        chromeBridge: ChromeBridge = ChromeBridge(),
+        journal: SessionJournal? = nil,
+        stuckDetector: StuckDetector? = nil,
+        leaseTable: ResourceLeaseTable? = nil,
+        clientId: String = "local",
         foregroundLockPath: String = ForegroundLock.defaultLockPath,
         startEventTap: Bool = true
     ) {
@@ -176,6 +222,13 @@ public final class CUSession {
         self.audit = audit
         self.eventObserver = eventObserver
         self.planCache = planCache
+        self.recipeStore = recipeStore
+        self.chromeBridge = chromeBridge
+        self.drivers = DriverRegistry.makeDefault(osaCache: chromeBridge.osaCache, cdpClient: chromeBridge.cdpClient)
+        self.leaseTable = leaseTable
+        self.clientId = clientId
+        self.stuckDetector = stuckDetector ?? StuckDetector(deadEndStorePath: startEventTap ? StuckDetector.defaultDeadEndPath : nil)
+        self.journal = journal ?? SessionJournal(writeStartEvent: startEventTap)
         self.foregroundLock = ForegroundLock(path: foregroundLockPath)
         if let rawTTL = ProcessInfo.processInfo.environment["AGY_CU_TAB_IDLE_TTL_SEC"],
            let parsedTTL = Double(rawTTL.trimmingCharacters(in: .whitespacesAndNewlines)) {
@@ -193,6 +246,12 @@ public final class CUSession {
         )
         if startEventTap {
             _ = input.watchdog.startTap()
+            if ProcessInfo.processInfo.environment["AGY_CU_AUTO_REAP"] != "0" {
+                let cb = chromeBridge
+                DispatchQueue.global(qos: .background).async {
+                    _ = SessionJournal.reapOrphanedSessions(chromeBridge: cb, dryRun: false)
+                }
+            }
             if tabIdleTTLSeconds > 0 {
                 let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
                 timer.schedule(deadline: .now() + 30.0, repeating: 30.0)
@@ -203,6 +262,63 @@ public final class CUSession {
                 timer.resume()
             }
         }
+    }
+
+    public convenience init(sharedRuntime: SharedRuntime, clientId: String = "daemon-client", startEventTap: Bool = true) {
+        let bridge = ChromeBridge(osaCache: sharedRuntime.osaCache, cdpClient: sharedRuntime.cdpClient)
+        self.init(
+            capture: sharedRuntime.captureEngine,
+            audit: sharedRuntime.auditLogger,
+            planCache: sharedRuntime.planCache,
+            recipeStore: sharedRuntime.recipeStore,
+            chromeBridge: bridge,
+            leaseTable: sharedRuntime.leases,
+            clientId: clientId,
+            startEventTap: startEventTap
+        )
+    }
+
+    public func requestCancel() {
+        stateLock.withLock { cancelFlag = true }
+        scriptEngine.requestCancel()
+    }
+
+    public func clearCancel() {
+        stateLock.withLock { cancelFlag = false }
+    }
+
+    public func isCancelRequested() -> Bool {
+        stateLock.withLock { cancelFlag }
+    }
+
+    private func checkCancelled() throws {
+        if isCancelRequested() {
+            throw CUError(.cancelled, "Operation cancelled by client request.")
+        }
+    }
+
+    private static let readOnlyTools: Set<String> = [
+        "cu_status"
+    ]
+
+    private static let readOnlyChromeActions: Set<String> = [
+        "tabs", "extract_page", "dom_snapshot", "console_errors", "network_errors"
+    ]
+
+    private static let mutatingTools: Set<String> = [
+        "cu_click", "cu_type", "cu_key", "cu_scroll", "cu_drag", "cu_run", "cu_file_pick"
+    ]
+
+    private func isConcurrentEligible(name: String, args: [String: Any]) -> Bool {
+        if Self.readOnlyTools.contains(name) { return true }
+        if name == "cu_apps" {
+            return ((args["action"] as? String) ?? "list").lowercased() == "list"
+        }
+        if name == "cu_chrome" {
+            let act = ((args["action"] as? String) ?? "").lowercased()
+            return Self.readOnlyChromeActions.contains(act)
+        }
+        return false
     }
 
     /// Decide whether a tab close should skip if the user is actively viewing the tab.
@@ -278,6 +394,7 @@ public final class CUSession {
         input.releaseAllHeldInputs()
         scriptEngine.reset()
         clearScope(markHardKilled: hardKilled)
+        capture.stopWarmStream()
         eventObserver.stop()
         input.watchdog.stopTap()
 
@@ -298,10 +415,12 @@ public final class CUSession {
                 if let results = try? chromeBridge.closeOwnedTabsBatch(batch, timeoutSec: 2.5) {
                     for r in results where r.status == "CLOSED" || r.status == "ALREADY_CLOSED" {
                         ownedResources.removeChromeTab(tabId: r.tabId)
+                        journal.recordTabClosed(tabId: r.tabId)
                     }
                 }
             }
         }
+        journal.recordSessionEnd(reason: hardKilled ? "hard_kill" : "clean")
     }
 
     // MARK: - Tool Dispatch
@@ -321,74 +440,207 @@ public final class CUSession {
     }
 
     public func callTool(name: String, args: [String: Any]) async -> ToolResponse {
+        await callToolInternal(name: name, args: args, bypassGate: false)
+    }
+
+    private func callToolInternal(name: String, args: [String: Any], bypassGate: Bool) async -> ToolResponse {
+        let timer = PhaseTimer()
+        let needsGate = !bypassGate && !isConcurrentEligible(name: name, args: args)
+        if needsGate {
+            await mutationGate.acquire()
+        }
+        defer {
+            if needsGate {
+                Task { await mutationGate.release() }
+            }
+        }
+
+        let (preStateHash, curBundleId) = stateLock.withLock { (lastSnapshot?.stateHash ?? "", scopedBundleId ?? "") }
+        let targetKey = Self.stuckTargetKey(name: name, args: args)
+        let isMutating = Self.mutatingTools.contains(name)
+        var intentSeq: UInt64?
+        if isMutating {
+            clearCancel()
+            intentSeq = journal.recordStepIntent(tool: name, target: targetKey)
+            // Enforce tiered policy rules (`deny` / `ask` / `allow`) with immutable hard-denylist precedence.
+            let ruleRes = policy.evaluateRule(bundleId: curBundleId.isEmpty ? nil : curBundleId, action: name)
+            if ruleRes.decision == .deny {
+                let err = CUError(.deniedApp, ruleRes.reason ?? "Blocked by policy rule.")
+                if let iseq = intentSeq { journal.recordStepFailed(intentSeq: iseq, tool: name, errorCode: err.code.rawValue, timingMs: 0) }
+                return ToolResponse(payload: err.toDictionary(), isError: true)
+            }
+            if ruleRes.decision == .ask {
+                let err = CUError(.confirmRequired, ruleRes.reason ?? "Confirmation required by policy rule.")
+                if let iseq = intentSeq { journal.recordStepFailed(intentSeq: iseq, tool: name, errorCode: err.code.rawValue, timingMs: 0) }
+                return ToolResponse(payload: err.toDictionary(), isError: true)
+            }
+        }
+
+        let knownDeadEnd = (isMutating && !curBundleId.isEmpty && !preStateHash.isEmpty)
+            ? stuckDetector.lookupDeadEnd(bundleId: curBundleId, stateHash: preStateHash, tool: name, targetKey: targetKey)
+            : nil
+
+        func attachTiming(_ payload: [String: Any], phases: [String: Double]) -> [String: Any] {
+            var copy = payload
+            var t = (copy["timing_ms"] as? [String: Any]) ?? [:]
+            for (k, v) in phases { t[k] = v }
+            copy["timing_ms"] = t
+            if let de = knownDeadEnd, copy["dead_end_hint"] == nil {
+                copy["dead_end_hint"] = de
+            }
+            return copy
+        }
+
         do {
+            var resp: ToolResponse
             switch name {
             case "cu_status":
-                return try handleStatus()
+                resp = try handleStatus()
             case "cu_apps":
-                return try await handleApps(args)
+                resp = try await handleApps(args)
             case "cu_scope":
-                return try handleScope(args)
+                stuckDetector.reset()
+                resp = try handleScope(args)
             case "cu_observe":
-                return try await handleObserve(args)
+                resp = try await handleObserve(args)
             case "cu_click":
-                return try handleClick(args)
+                resp = try handleClick(args)
             case "cu_type":
-                return try handleType(args)
+                resp = try handleType(args)
             case "cu_key":
-                return try handleKey(args)
+                resp = try handleKey(args)
             case "cu_scroll":
-                return try handleScroll(args)
+                resp = try handleScroll(args)
             case "cu_drag":
-                return try handleDrag(args)
+                resp = try handleDrag(args)
             case "cu_wait":
-                return try await handleWait(args)
+                clearCancel()
+                resp = try await handleWait(args)
             case "cu_run":
-                return try handleRun(args)
+                resp = try handleRun(args)
             case "cu_chrome":
-                return try handleChrome(args)
+                resp = try handleChrome(args)
             case "cu_file_pick":
-                return try handleFilePick(args)
+                resp = try handleFilePick(args)
             case "cu_script":
-                return try handleScript(args)
+                clearCancel()
+                resp = try handleScript(args)
             case "cu_system":
-                return try handleSystem(args)
+                resp = try handleSystem(args)
             case "cu_release":
-                return try await handleRelease(args)
+                stuckDetector.reset()
+                resp = try await handleRelease(args)
             default:
                 throw CUError(.invalidParams, "Unknown tool '\(name)'.")
             }
+
+            let phases = timer.snapshot()
+            let elapsedMs = phases["total"] ?? 0
+            if isMutating {
+                stateLock.withLock { lastMutationTime = CFAbsoluteTimeGetCurrent() }
+                let postStateHash = stateLock.withLock { lastSnapshot?.stateHash ?? "" }
+                if !resp.isError && !curBundleId.isEmpty && !preStateHash.isEmpty && postStateHash != preStateHash {
+                    stuckDetector.clearDeadEnd(bundleId: curBundleId, stateHash: preStateHash, tool: name, targetKey: targetKey)
+                }
+                if let iseq = intentSeq {
+                    if resp.isError {
+                        journal.recordStepFailed(intentSeq: iseq, tool: name, errorCode: (resp.payload["error_code"] as? String) ?? "ERROR", timingMs: elapsedMs)
+                    } else {
+                        journal.recordStepCommitted(intentSeq: iseq, tool: name, timingMs: elapsedMs)
+                    }
+                }
+                let verdict = stuckDetector.record(
+                    tool: name,
+                    targetKey: targetKey,
+                    preStateHash: preStateHash,
+                    postStateHash: postStateHash,
+                    errorCode: resp.isError ? (resp.payload["error_code"] as? String) : nil
+                )
+                switch verdict {
+                case .ok:
+                    break
+                case .warn(let reason, let count, let hint):
+                    var p = resp.payload
+                    p["stuck_warning"] = ["reason": reason, "count": count, "hint": hint]
+                    resp = ToolResponse(payload: p, imageBase64: resp.imageBase64, imageMimeType: resp.imageMimeType, isError: resp.isError)
+                case .block(let reason, let count, let hint):
+                    if !curBundleId.isEmpty && !preStateHash.isEmpty {
+                        stuckDetector.recordDeadEnd(bundleId: curBundleId, stateHash: preStateHash, tool: name, targetKey: targetKey, reason: hint)
+                    }
+                    throw CUError(.stuckLoop, hint, details: ["reason": reason, "count": count, "target": targetKey])
+                }
+            }
+
+            PhaseTimer.emitOTelSpan(tool: name, ok: !resp.isError, phasesMs: phases, errorCode: resp.isError ? (resp.payload["error_code"] as? String) : nil)
+            let finalPayload = attachTiming(resp.payload, phases: phases)
+            return ToolResponse(payload: finalPayload, imageBase64: resp.imageBase64, imageMimeType: resp.imageMimeType, isError: resp.isError)
         } catch let err as CUError {
+            let phases = timer.snapshot()
+            let elapsedMs = phases["total"] ?? 0
+            if let iseq = intentSeq {
+                journal.recordStepFailed(intentSeq: iseq, tool: name, errorCode: err.code.rawValue, timingMs: elapsedMs)
+            }
             if err.code == .userTookOver {
                 watchdogTripped = true
                 ownedResources.pinAll(reason: "USER_TOOK_OVER")
+                journal.append(type: "tab_pinned", data: ["reason": "USER_TOOK_OVER"])
             } else if err.code == .sessionReleased {
                 ownedResources.pinAll(reason: "SESSION_RELEASED")
+                journal.append(type: "tab_pinned", data: ["reason": "SESSION_RELEASED"])
                 clearScope(markHardKilled: true)
             } else if err.code == .needsHuman || err.code == .confirmRequired {
                 ownedResources.pinAll(reason: err.code.rawValue)
+                journal.append(type: "tab_pinned", data: ["reason": err.code.rawValue])
             }
+            if isMutating && err.code != .stuckLoop && err.code != .userTookOver && err.code != .sessionReleased {
+                _ = stuckDetector.record(
+                    tool: name,
+                    targetKey: targetKey,
+                    preStateHash: preStateHash,
+                    postStateHash: preStateHash,
+                    errorCode: err.code.rawValue
+                )
+            }
+            PhaseTimer.emitOTelSpan(tool: name, ok: false, phasesMs: phases, errorCode: err.code.rawValue)
             audit.record(
                 tool: name,
                 windowId: scopedWindowId,
                 bundleId: scopedBundleId,
                 ok: false,
                 errorCode: err.code.rawValue,
-                targetSummary: err.message
+                targetSummary: err.message,
+                extra: ["timing_ms": (elapsedMs * 100.0).rounded() / 100.0]
             )
-            return ToolResponse(payload: err.toDictionary(), isError: true)
+            return ToolResponse(payload: attachTiming(err.toDictionary(), phases: phases), isError: true)
         } catch {
+            let phases = timer.snapshot()
+            let elapsedMs = phases["total"] ?? 0
             let err = CUError(.actionFailed, error.localizedDescription)
+            if let iseq = intentSeq {
+                journal.recordStepFailed(intentSeq: iseq, tool: name, errorCode: err.code.rawValue, timingMs: elapsedMs)
+            }
+            PhaseTimer.emitOTelSpan(tool: name, ok: false, phasesMs: phases, errorCode: err.code.rawValue)
             audit.record(
                 tool: name,
                 windowId: scopedWindowId,
                 bundleId: scopedBundleId,
                 ok: false,
                 errorCode: err.code.rawValue,
-                targetSummary: err.message
+                targetSummary: err.message,
+                extra: ["timing_ms": (elapsedMs * 100.0).rounded() / 100.0]
             )
-            return ToolResponse(payload: err.toDictionary(), isError: true)
+            return ToolResponse(payload: attachTiming(err.toDictionary(), phases: phases), isError: true)
         }
+    }
+
+    private static func stuckTargetKey(name: String, args: [String: Any]) -> String {
+        if let ref = args["ref"] as? String { return ref }
+        if let combo = args["combo"] as? String { return combo }
+        if let action = args["action"] as? String { return action }
+        if let x = (args["x"] as? NSNumber)?.intValue, let y = (args["y"] as? NSNumber)?.intValue {
+            return "\(x),\(y)"
+        }
+        return name
     }
 
     // MARK: - Tool Implementations
@@ -435,8 +687,13 @@ public final class CUSession {
             "policy_path": policy.policyPath,
             "policy_loaded": customPolicyLoaded,
             "custom_policy_loaded": customPolicyLoaded,
-            "policy_mode": customPolicyLoaded ? "builtin+custom" : "builtin_defaults"
+            "policy_mode": customPolicyLoaded ? "builtin+custom" : "builtin_defaults",
+            "drivers": drivers.statusSummary(),
+            "recipes_count": recipeStore.list().count
         ]
+        if let lt = leaseTable {
+            payload["leases"] = lt.snapshot()
+        }
         if let front {
             payload["frontmost"] = [
                 "pid": Int(front.pid),
@@ -617,6 +874,10 @@ public final class CUSession {
         let resolved = try ax.resolveWindow(windowId: wid, bundleId: bid, policy: policy)
         let desc = resolved.descriptor
 
+        if let lt = leaseTable {
+            try lt.acquireWindow(desc.windowId, clientId: clientId)
+        }
+
         if focus || !background {
             try foregroundLock.acquire()
             if focus {
@@ -727,8 +988,63 @@ public final class CUSession {
         let webOnly = (args["web_only"] as? Bool) ?? false
         let diffMode = (args["diff"] as? Bool) ?? false
         let includeMenus = (args["include_menus"] as? Bool) ?? false
+        let allowCache = (args["cache"] as? Bool) ?? true
         let isBrowser = AXEngine.isBrowserOrElectron(scope.descriptor.bundleId)
         scopedWebOnly = webOnly
+
+        let optionsKey = "\(webOnly)|\(includeMenus)|\(query ?? "")|\(verbose)|\(maxNodes)"
+        let curObsSeq = eventObserver.currentSequence()
+        let curObsCount = eventObserver.notificationCount()
+        let nowAbs = CFAbsoluteTimeGetCurrent()
+
+        if mode == "ax", allowCache,
+           eventObserver.isRunning,
+           curObsCount > 0,
+           curObsSeq == lastSnapshotObserverSeq,
+           lastSnapshotTime > lastMutationTime,
+           (nowAbs - lastSnapshotTime) < 0.250,
+           optionsKey == lastSnapshotOptionsKey,
+           let prev = lastSnapshot,
+           prev.windowId == scope.descriptor.windowId,
+           let prevBounds = lastSnapshotBounds,
+           abs(prevBounds.x - scope.descriptor.frame.x) <= 1.0,
+           abs(prevBounds.y - scope.descriptor.frame.y) <= 1.0,
+           abs(prevBounds.width - scope.descriptor.frame.width) <= 1.0,
+           abs(prevBounds.height - scope.descriptor.frame.height) <= 1.0 {
+            var cachedPayload: [String: Any] = [
+                "ok": true,
+                "mode": mode,
+                "cached": true,
+                "epoch": prev.epoch,
+                "state_hash": prev.stateHash,
+                "window_id": Int(scope.descriptor.windowId),
+                "bundle_id": scope.descriptor.bundleId,
+                "window_title": SecurityPolicy.sanitizeWindowTitle(prev.windowTitle, allowed: true).title,
+                "window_frame": prev.windowFrame.toArray(),
+                "focus_ref": prev.focusRef as Any,
+                "secret_fields_redacted": prev.secretCount,
+                "web_only": webOnly,
+                "web_root_found": prev.webRootFound,
+                "include_menus": includeMenus,
+                "ax_count": prev.nodes.count,
+                "ax_truncated": prev.truncated,
+                "ax_visited": prev.visitedCount
+            ]
+            if diffMode {
+                cachedPayload["diff_applied"] = true
+                cachedPayload["diff_from_epoch"] = prev.epoch
+                cachedPayload["unchanged"] = true
+                cachedPayload["ax_diff"] = [] as [String]
+                cachedPayload["ax_diff_count"] = 0
+            } else {
+                cachedPayload["diff_applied"] = false
+                cachedPayload["ax_lines"] = prev.nodes.map { $0.compactLine }
+            }
+            let d = t0.duration(to: clock.now)
+            let ms = Double(d.components.seconds) * 1000.0 + Double(d.components.attoseconds) / 1e15
+            cachedPayload["os_ms"] = (ms * 1000.0).rounded() / 1000.0
+            return ToolResponse(payload: cachedPayload)
+        }
 
         if enableEnhancedUI || (webOnly && isBrowser) {
             trackAndEnableEnhancedUI(pid: scope.descriptor.pid)
@@ -756,6 +1072,10 @@ public final class CUSession {
             throw CUError(.needsHuman, sensitive, details: ["window_id": Int(scope.descriptor.windowId)])
         }
         lastSnapshot = snap
+        lastSnapshotTime = CFAbsoluteTimeGetCurrent()
+        lastSnapshotObserverSeq = eventObserver.currentSequence()
+        lastSnapshotOptionsKey = optionsKey
+        lastSnapshotBounds = scope.descriptor.frame
 
         var payload: [String: Any] = [
             "ok": true,
@@ -772,6 +1092,7 @@ public final class CUSession {
             "web_root_found": snap.webRootFound,
             "include_menus": includeMenus
         ]
+        OutputGuard.attachTaintMetadata(&payload, source: "ax_tree")
         if scope.descriptor.bundleId == "com.google.Chrome" {
             payload["routing_hint"] = "Google Chrome web content detected: prefer cu_chrome(action:'tabs'|'extract_page'|'dom_snapshot'|'eval'|'upload_file') for page content and web interactions; reserve cu_observe for native Chrome UI or modal dialogs."
         }
@@ -817,6 +1138,7 @@ public final class CUSession {
                 }
             }
 
+            let mutTime = stateLock.withLock { lastMutationTime }
             let cap = try await capture.captureWindow(
                 windowId: scope.descriptor.windowId,
                 windowFrame: snap.windowFrame,
@@ -825,7 +1147,8 @@ public final class CUSession {
                 maxEdge: 1568,
                 format: format,
                 grid: grid,
-                secretRects: snap.secretRects
+                secretRects: snap.secretRects,
+                lastMutationTime: mutTime
             )
             stateLock.withLock {
                 imageTransforms[cap.imageId] = cap.transform
@@ -838,6 +1161,7 @@ public final class CUSession {
                 "mime_type": cap.mimeType,
                 "width": cap.width,
                 "height": cap.height,
+                "capture_source": cap.captureSource,
                 "pixel_secrets_redacted": cap.redactedSecretCount,
                 "transform": cap.transform.toMetadataDict()
             ]
@@ -870,9 +1194,25 @@ public final class CUSession {
 
         let includeMenus = ((args["include_menus"] as? Bool) ?? false) || ActionRunner.rawStepsTargetMenu(args["steps"])
         let initialSnap = ensureSnapshot(for: scope, includeMenus: includeMenus)
+        var runArgs = args
+        let recipeName = (args["recipe"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let rName = recipeName, !rName.isEmpty,
+           let stored = recipeStore.load(bundleId: scope.descriptor.bundleId, name: rName),
+           !stored.demoted,
+           let rawSteps = stored.steps {
+            let paramDict = (args["params"] as? [String: Any]) ?? [:]
+            var strParams: [String: String] = [:]
+            for (k, v) in paramDict { strParams[k] = "\(v)" }
+            let rendered = RecipeStore.renderSteps(rawSteps, params: strParams)
+            if let encoded = try? JSONEncoder().encode(rendered),
+               let jsonArr = try? JSONSerialization.jsonObject(with: encoded) {
+                runArgs["steps"] = jsonArr
+            }
+        }
+
         let initialEpoch = currentEpoch()
         let res = try runner.execute(
-            rawArgs: args,
+            rawArgs: runArgs,
             windowId: scope.descriptor.windowId,
             pid: scope.descriptor.pid,
             bundleId: scope.descriptor.bundleId,
@@ -884,8 +1224,28 @@ public final class CUSession {
             epochBumper: { [weak self] in self?.bumpEpoch() ?? (initialEpoch + 1) },
             background: scopedBackground,
             webOnly: scopedWebOnly,
-            includeMenus: includeMenus
+            includeMenus: includeMenus,
+            isCancelled: { [weak self] in self?.isCancelRequested() ?? false }
         )
+        if let rName = recipeName, !rName.isEmpty {
+            if res.isError {
+                recipeStore.demote(bundleId: scope.descriptor.bundleId, name: rName, reason: (res.payload["error_code"] as? String) ?? "RUN_FAILED")
+            } else {
+                recipeStore.recordSuccess(bundleId: scope.descriptor.bundleId, name: rName)
+            }
+        }
+        if !res.isError, let saveName = (args["recipe_save"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !saveName.isEmpty,
+           let stepsObj = runArgs["steps"],
+           let sData = try? JSONSerialization.data(withJSONObject: stepsObj),
+           let decodedSteps = try? JSONDecoder().decode([CompiledStep].self, from: sData) {
+            try? recipeStore.save(StoredRecipe(
+                name: saveName,
+                bundleId: scope.descriptor.bundleId,
+                kind: "cu_run",
+                params: Array(((args["params"] as? [String: Any]) ?? [:]).keys).sorted(),
+                steps: decodedSteps
+            ))
+        }
         lastSnapshot = res.finalSnapshot
         if res.hardKilled || input.watchdog.isHardKilled {
             ownedResources.pinAll(reason: "SESSION_RELEASED")
@@ -1354,6 +1714,7 @@ public final class CUSession {
 
         let isBrowser = AXEngine.isBrowserOrElectron(scope.descriptor.bundleId)
         while true {
+            try checkCancelled()
             try input.watchdog.checkForUserTakeover()
             let seqBefore = eventObserver.currentSequence()
             let newEpoch = bumpEpoch()
@@ -1664,12 +2025,21 @@ public final class CUSession {
         let maxCalls = (args["max_calls"] as? NSNumber)?.intValue ?? 64
         let resetBefore = (args["reset"] as? Bool) ?? false
 
-        let result = try scriptEngine.execute(
+        var result = try scriptEngine.execute(
             code: code,
             timeoutMs: timeoutMs,
             maxCalls: maxCalls,
             resetBefore: resetBefore
         )
+        if let retStr = result["result"] as? String {
+            let tr = OutputGuard.truncateIfNeeded(retStr, label: "script-result")
+            if tr.truncated {
+                result["result"] = tr.text
+                result["truncated"] = true
+                result["total_bytes"] = tr.totalBytes
+                if let fp = tr.fullPath { result["full_output_path"] = fp }
+            }
+        }
         audit.record(
             tool: "cu_script",
             windowId: scopedWindowId,
@@ -1734,6 +2104,7 @@ public final class CUSession {
                             switch res.status {
                             case "CLOSED", "ALREADY_CLOSED":
                                 ownedResources.removeChromeTab(tabId: res.tabId)
+                                journal.recordTabClosed(tabId: res.tabId)
                                 closedTabIds.append(res.tabId)
                             case "SKIPPED_USER_VIEWING":
                                 ownedResources.pinChromeTab(tabId: res.tabId, reason: "user_viewing")
@@ -2142,6 +2513,10 @@ public final class CUSession {
     private func clearScope(markHardKilled: Bool = false) {
         input.releaseAllHeldInputs()
         foregroundLock.release()
+        if let wid = scopedWindowId, let lt = leaseTable {
+            lt.releaseWindow(wid, clientId: clientId)
+        }
+        capture.stopWarmStream()
         eventObserver.stop()
         stateLock.lock()
         scopedWindowId = nil
@@ -2152,6 +2527,10 @@ public final class CUSession {
         scopedBackground = false
         scopedWebOnly = false
         lastSnapshot = nil
+        lastSnapshotTime = 0
+        lastSnapshotObserverSeq = 0
+        lastSnapshotOptionsKey = ""
+        lastSnapshotBounds = nil
         imageTransforms.removeAll()
         sessionCapturePaths.removeAll()
         watchdogTripped = false
@@ -2550,6 +2929,9 @@ public final class CUSession {
                     ephemeral: ephemeral,
                     openedInForeground: !bg
                 )
+                if let entry = ownedResources.ownedChromeTab(tid) {
+                    journal.recordTabOpened(entry)
+                }
             }
             out["owned"] = true
             out["ephemeral"] = ephemeral
@@ -2586,6 +2968,9 @@ public final class CUSession {
                     ephemeral: ephemeral,
                     openedInForeground: !bg
                 )
+                if let entry = ownedResources.ownedChromeTab(tid) {
+                    journal.recordTabOpened(entry)
+                }
             }
             out["owned"] = true
             out["ephemeral"] = ephemeral
@@ -2667,8 +3052,10 @@ public final class CUSession {
             let isClosed = (closeRes.status == "CLOSED" || closeRes.status == "ALREADY_CLOSED")
             if isClosed {
                 ownedResources.removeChromeTab(tabId: targetTid)
+                journal.recordTabClosed(tabId: targetTid)
             } else if closeRes.status == "SKIPPED_USER_VIEWING" || closeRes.status == "SKIPPED_USER_NAVIGATED" {
                 ownedResources.pinChromeTab(tabId: targetTid, reason: closeRes.status.lowercased())
+                journal.recordTabPinned(tabId: targetTid, reason: closeRes.status.lowercased())
             }
             out = [
                 "ok": isClosed,
@@ -2710,8 +3097,32 @@ public final class CUSession {
                     }
                 }
             }
+        case "console_errors":
+            let urlContains = args["url_contains"] as? String
+            out = chromeBridge.consoleErrors(urlContains: urlContains, windowIndex: wIdx, tabIndex: tIdx, tabId: tabId)
+        case "network_errors":
+            let urlContains = args["url_contains"] as? String
+            out = chromeBridge.networkErrors(urlContains: urlContains, windowIndex: wIdx, tabIndex: tIdx, tabId: tabId)
         default:
-            throw CUError(.invalidParams, "Unsupported cu_chrome action '\(action)'. Expected tabs|focus_tab|new_tab|new_window|navigate|dom_snapshot|extract_page|eval|upload_file|close_tab|close_window.")
+            throw CUError(.invalidParams, "Unsupported cu_chrome action '\(action)'. Expected tabs|focus_tab|new_tab|new_window|navigate|dom_snapshot|extract_page|eval|upload_file|close_tab|close_window|console_errors|network_errors.")
+        }
+
+        // Guard oversized Chrome outputs via spill-to-file truncation + untrusted taint envelope.
+        if action == "extract_page" || action == "dom_snapshot" || action == "eval" {
+            if action == "extract_page" || action == "dom_snapshot" {
+                OutputGuard.attachTaintMetadata(&out, source: "chrome_\(action)")
+            }
+            for key in ["text", "raw", "result"] {
+                if let s = out[key] as? String {
+                    let tr = OutputGuard.truncateIfNeeded(s, label: "chrome-\(action)-\(key)")
+                    if tr.truncated {
+                        out[key] = tr.text
+                        out["truncated"] = true
+                        out["total_bytes"] = tr.totalBytes
+                        if let fp = tr.fullPath { out["full_output_path"] = fp }
+                    }
+                }
+            }
         }
 
         if closeAfter && tabTargetedActions.contains(action),

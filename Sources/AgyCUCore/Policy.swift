@@ -5,14 +5,50 @@ import Foundation
 @_silgen_name("proc_pidpath")
 private func agy_proc_pidpath(_ pid: Int32, _ buffer: UnsafeMutableRawPointer, _ buffersize: UInt32) -> Int32
 
+/// Policy decision tier for scoped rules (inspired by `google-gemini/gemini-cli`).
+public enum PolicyDecision: String, Codable, Sendable {
+    case allow
+    case ask
+    case deny
+}
+
+/// Optional rule scoping `allow` / `ask` / `deny` by bundle ID, domain, action, or risk tier.
+/// Immutable hard-denylist blocks ALWAYS supersede any `allow` rule.
+public struct PolicyRule: Codable, Sendable {
+    public var bundleId: String?
+    public var domain: String?
+    public var action: String?
+    public var riskTier: String?
+    public var decision: PolicyDecision
+    public var reason: String?
+
+    public init(
+        bundleId: String? = nil,
+        domain: String? = nil,
+        action: String? = nil,
+        riskTier: String? = nil,
+        decision: PolicyDecision,
+        reason: String? = nil
+    ) {
+        self.bundleId = bundleId
+        self.domain = domain
+        self.action = action
+        self.riskTier = riskTier
+        self.decision = decision
+        self.reason = reason
+    }
+}
+
 /// User-optional policy file loaded from `~/.config/agy-cu/policy.json`.
 public struct UserPolicyConfig: Codable, Sendable {
     public var allowedBundleIds: [String]?
     public var extraDeniedBundleIds: [String]?
+    public var rules: [PolicyRule]?
 
-    public init(allowedBundleIds: [String]? = nil, extraDeniedBundleIds: [String]? = nil) {
+    public init(allowedBundleIds: [String]? = nil, extraDeniedBundleIds: [String]? = nil, rules: [PolicyRule]? = nil) {
         self.allowedBundleIds = allowedBundleIds
         self.extraDeniedBundleIds = extraDeniedBundleIds
+        self.rules = rules
     }
 }
 
@@ -126,6 +162,65 @@ public final class SecurityPolicy: @unchecked Sendable {
     public let userConfig: UserPolicyConfig
     public let policyPath: String
     public let policyLoadError: String?
+    private let rulesLock = NSLock()
+    private var sessionRules: [PolicyRule] = []
+
+    public func addSessionRule(_ rule: PolicyRule) {
+        rulesLock.lock()
+        sessionRules.append(rule)
+        rulesLock.unlock()
+    }
+
+    public func clearSessionRules() {
+        rulesLock.lock()
+        sessionRules.removeAll()
+        rulesLock.unlock()
+    }
+
+    /// Evaluate tiered policy rules (`deny` > `ask` > `allow`) with immutable hard-denylist precedence.
+    public func evaluateRule(
+        bundleId: String? = nil,
+        domain: String? = nil,
+        action: String? = nil,
+        riskTier: String? = nil
+    ) -> (decision: PolicyDecision, reason: String?) {
+        // Hard denylist ALWAYS wins over any rule.
+        if let bid = bundleId,
+           let denied = deniedReason(pid: 0, bundleId: bid, appName: nil, executablePath: nil, checkAncestry: false) {
+            return (.deny, denied)
+        }
+        rulesLock.lock()
+        let combined = (userConfig.rules ?? []) + sessionRules
+        rulesLock.unlock()
+
+        func matches(_ rule: PolicyRule) -> Bool {
+            if let rb = rule.bundleId?.lowercased(), !rb.isEmpty {
+                guard let bid = bundleId?.lowercased(), bid == rb || bid.hasPrefix(rb + ".") else { return false }
+            }
+            if let rd = rule.domain?.lowercased(), !rd.isEmpty {
+                guard let d = domain?.lowercased(), d == rd || d.hasSuffix("." + rd) else { return false }
+            }
+            if let ra = rule.action?.lowercased(), !ra.isEmpty {
+                guard let a = action?.lowercased(), a == ra else { return false }
+            }
+            if let rt = rule.riskTier?.lowercased(), !rt.isEmpty {
+                guard let t = riskTier?.lowercased(), t == rt else { return false }
+            }
+            return true
+        }
+
+        let matched = combined.filter(matches)
+        if let denyRule = matched.first(where: { $0.decision == .deny }) {
+            return (.deny, denyRule.reason ?? "Blocked by policy rule.")
+        }
+        if let askRule = matched.first(where: { $0.decision == .ask }) {
+            return (.ask, askRule.reason ?? "Confirmation required by policy rule.")
+        }
+        if let allowRule = matched.first(where: { $0.decision == .allow }) {
+            return (.allow, allowRule.reason)
+        }
+        return (.allow, nil)
+    }
 
     public init(policyPath: String = SecurityPolicy.defaultPolicyPath) {
         self.policyPath = policyPath
