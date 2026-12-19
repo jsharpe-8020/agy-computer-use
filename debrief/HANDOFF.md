@@ -12,7 +12,7 @@ Updated 2026-12-19. Read with `NEXT-STEPS.md` and `LEARNINGS.md` in this folder.
 | v3.0 benchmark harness | `benchmarks/bench_v3.mjs` | Measures schema bytes, concurrent reads, Unix-socket daemon IPC, journal replay, and warm `--osa-worker` vs subprocess Chrome `tabs` |
 | Antigravity plugin & skill | `plugin/plugin.json`, `plugin/skills/computer-use/SKILL.md`, `scripts/install.sh` | Installs v3.0.0 (`16` full / `4` minimal MCP tools) to `~/.gemini/config/plugins/computer-use/` |
 | Repros | `debrief/repros/smoke-v24-chrome-lifecycle.py`, `debrief/repros/verify-v25-deepseek-launch.py`, `debrief/repros/5-plancache-menu-statehash.swift` | Live Chrome lifecycle check, public URL verifier, and `PlanCache` menu `stateHash` repro |
-| Backup zip archive | Pending Step 5 run (filled in next commit) | Offline archive in `~/Backups/agy-computer-use/` (`--no-drive`) |
+| Backup zip archive | `/Users/johnsharpe/Backups/agy-computer-use/agy-computer-use-20261219-1143-efdc4e9.zip` | Offline archive (`1636 KB`, `61 files` at `efdc4e9`, `--no-drive`) |
 
 ## Key SHAs (`main`)
 
