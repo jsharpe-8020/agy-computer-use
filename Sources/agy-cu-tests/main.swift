@@ -1271,6 +1271,7 @@ private func runV24LifecycleAndHardeningTests() async {
         ("newTab(bg:true)", ChromeBridge.newTabScript(background: true)),
         ("newWindow(bg:false)", ChromeBridge.newWindowScript(background: false)),
         ("newWindow(bg:true)", ChromeBridge.newWindowScript(background: true)),
+        ("navigate", ChromeBridge.navigateScript()),
         ("atomicJS", ChromeBridge.atomicJSScript()),
         ("atomicJSFile", ChromeBridge.atomicJSFileScript()),
         ("closeTab", ChromeBridge.closeTabScript()),
@@ -1696,6 +1697,68 @@ func runV251DeepSeekFrictionTests() async {
     check(protoOk, "validateJavaScript prototype block stays deniedApp and explains security policy")
 }
 
+func runV251ReviewFixTests() async {
+    let tmpDir = "/private/tmp/agy-cu-review-fixes-\(getpid())"
+    try? FileManager.default.createDirectory(atPath: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(atPath: tmpDir) }
+    let sess = CUSession(foregroundLockPath: (tmpDir as NSString).appendingPathComponent("fg.lock"), startEventTap: false)
+
+    // 1. cu_script try/catch must NOT execute further cu.* calls or inspect() after DENIED_APP
+    let bypassAttempt = await sess.callTool(name: "cu_script", args: [
+        "code": "let caught = null; try { cu.apps({action:'open', bundle_id:'com.apple.Terminal'}); } catch (e) { caught = String(e); } const st = cu.status(); inspect({caught: caught, after_ok: st.ok}); return 'done';"
+    ])
+    let bypassDetails = (bypassAttempt.payload["details"] as? [String: Any]) ?? [:]
+    let bypassTrace = (bypassDetails["tool_trace"] as? [[String: Any]]) ?? []
+    let bypassInspected = (bypassDetails["inspected"] as? [Any]) ?? []
+    check(
+        bypassAttempt.isError &&
+        (bypassAttempt.payload["error_code"] as? String) == CUErrorCode.deniedApp.rawValue &&
+        (bypassDetails["calls_executed"] as? Int) == 1 &&
+        bypassTrace.count == 1 &&
+        bypassInspected.isEmpty,
+        "cu_script try/catch blocks further cu.* calls and inspect() after DENIED_APP"
+    )
+
+    // 2. cu_script must preserve the first fatal error instead of overwriting with CONFIRM_REQUIRED
+    let overwriteAttempt = await sess.callTool(name: "cu_script", args: [
+        "code": "try { cu.apps({action:'open', bundle_id:'com.apple.Terminal'}); } catch (e) {} try { cu.system({action:'shut_down'}); } catch (e) {} return 'done';"
+    ])
+    let owDetails = (overwriteAttempt.payload["details"] as? [String: Any]) ?? [:]
+    check(
+        overwriteAttempt.isError &&
+        (overwriteAttempt.payload["error_code"] as? String) == CUErrorCode.deniedApp.rawValue &&
+        (owDetails["calls_executed"] as? Int) == 1,
+        "cu_script preserves first fatal error DENIED_APP instead of overwriting with CONFIRM_REQUIRED"
+    )
+
+    // 3. focusTabScript(bg:false) and newTabScript(bg:false) capture IDs BEFORE set index to 1
+    let focusFg = ChromeBridge.focusTabScript(background: false)
+    let newTabFg = ChromeBridge.newTabScript(background: false)
+    let focusCapIdx = focusFg.range(of: "set winId to (id of targetWin) as text")?.lowerBound
+    let focusSetIdx = focusFg.range(of: "set index of targetWin to 1")?.lowerBound
+    let focusWIdxCap = focusFg.range(of: "set winId to (id of window wIdx) as text")?.lowerBound
+    let focusWIdxSet = focusFg.range(of: "set index of window wIdx to 1")?.lowerBound
+    let newTabCapIdx = newTabFg.range(of: "set winId to (id of targetWin) as text")?.lowerBound
+    let newTabSetIdx = newTabFg.range(of: "set index of targetWin to 1")?.lowerBound
+    check(
+        focusCapIdx != nil && focusSetIdx != nil && focusCapIdx! < focusSetIdx! &&
+        focusWIdxCap != nil && focusWIdxSet != nil && focusWIdxCap! < focusWIdxSet! &&
+        newTabCapIdx != nil && newTabSetIdx != nil && newTabCapIdx! < newTabSetIdx!,
+        "focusTabScript(bg:false) and newTabScript(bg:false) capture window/tab IDs before set index to 1"
+    )
+
+    // 4. navigateScript captures matchedTabId/matchedWinId before set URL and re-resolves by ID
+    let navSrc = ChromeBridge.navigateScript()
+    let navCap = navSrc.range(of: "set matchedTabId to (id of targetTab) as text")?.lowerBound
+    let navSet = navSrc.range(of: "set URL of targetTab to targetUrl")?.lowerBound
+    check(
+        navCap != nil && navSet != nil && navCap! < navSet! &&
+        navSrc.contains("((id of tItem) as text) = matchedTabId") &&
+        navSrc.contains("return outTitle & us & outUrl & us & matchedTabId & us & matchedWinId & us & preUrl"),
+        "navigateScript captures matchedTabId/matchedWinId before set URL and re-resolves by ID"
+    )
+}
+
 @main
 struct AgyCUTestsRunner {
     static func main() async {
@@ -1717,6 +1780,7 @@ struct AgyCUTestsRunner {
             await runV25OpenDiveFastCUTests()
             runV25TabLifecycleTests()
             await runV251DeepSeekFrictionTests()
+            await runV251ReviewFixTests()
         } catch {
             failedTests += 1
             print("UNEXPECTED ERROR: \(error)")

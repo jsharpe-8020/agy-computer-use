@@ -547,20 +547,24 @@ public final class ChromeBridge {
                             end if
                         end repeat
                     end ignoring
+                    set winId to (id of targetWin) as text
+                    set tabId to (id of t) as text
                     set active tab index of targetWin to targetTabIdx
                     set index of targetWin to 1
                     activate
-                    return "OK" & us & "1" & us & (targetTabIdx as text) & us & ((id of targetWin) as text) & us & ((id of t) as text) & us & u & us & ttl
+                    return "OK" & us & "1" & us & (targetTabIdx as text) & us & winId & us & tabId & us & u & us & ttl
                 end if
                 if wIdx > (count of windows) then error "NO_CHROME_WINDOW"
                 if tIdx > (count of tabs of window wIdx) then error "NO_CHROME_TAB"
                 set t to tab tIdx of window wIdx
                 set u to URL of t
                 set ttl to title of t
+                set winId to (id of window wIdx) as text
+                set tabId to (id of t) as text
                 set active tab index of window wIdx to tIdx
                 set index of window wIdx to 1
                 activate
-                return "OK" & us & "1" & us & (tIdx as text) & us & ((id of window wIdx) as text) & us & ((id of t) as text) & us & u & us & ttl
+                return "OK" & us & "1" & us & (tIdx as text) & us & winId & us & tabId & us & u & us & ttl
             end tell
         end run
         """
@@ -774,13 +778,25 @@ public final class ChromeBridge {
                     set newIdx to count of tabs of targetWin
                     set active tab index of targetWin to newIdx
                 end if
-                set index of targetWin to 1
-                activate
                 set winId to (id of targetWin) as text
                 set tabId to (id of newTab) as text
+                set index of targetWin to 1
+                activate
                 set us to character id 31
                 if not skipDelay then delay 0.08
-                return "1" & us & (newIdx as text) & us & (title of newTab) & us & (URL of newTab) & us & winId & us & tabId & us & (createdWin as text)
+                set outTitle to ""
+                set outUrl to targetUrl
+                repeat with w in windows
+                    repeat with tItem in tabs of w
+                        if ((id of tItem) as text) = tabId then
+                            set outTitle to title of tItem
+                            set outUrl to URL of tItem
+                            exit repeat
+                        end if
+                    end repeat
+                    if outTitle is not "" then exit repeat
+                end repeat
+                return "1" & us & (newIdx as text) & us & outTitle & us & outUrl & us & winId & us & tabId & us & (createdWin as text)
             end tell
         end run
         """#
@@ -1068,26 +1084,8 @@ public final class ChromeBridge {
         return out
     }
 
-    public func navigate(
-        url: String,
-        windowIndex: Int? = nil,
-        tabIndex: Int? = nil,
-        tabId: Int? = nil,
-        expectedUrlContains: String? = nil,
-        waitReady: Bool = false,
-        timeoutMs: Int = 8000
-    ) throws -> [String: Any] {
-        try ChromeBridge.validatePositiveIndices(windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId)
-        if case .failure(let err) = ChromeBridge.validateNavigationURL(url) {
-            throw err
-        }
-
-        let wIdx = windowIndex ?? 0
-        let tIdx = tabIndex ?? 0
-        let tId = tabId ?? 0
-        let expNeedle = expectedUrlContains?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let skipDelayStr = waitReady ? "1" : "0"
-        let script = #"""
+    public static func navigateScript() -> String {
+        #"""
         on run argv
             set targetUrl to item 1 of argv
             set wIdx to (item 2 of argv) as integer
@@ -1125,6 +1123,8 @@ public final class ChromeBridge {
                         set targetTab to tab tIdx of targetWin
                     end if
                 end if
+                set matchedWinId to (id of targetWin) as text
+                set matchedTabId to (id of targetTab) as text
                 set preUrl to URL of targetTab
                 if expNeedle is not "" then
                     ignoring case
@@ -1134,11 +1134,47 @@ public final class ChromeBridge {
                 set us to character id 31
                 set URL of targetTab to targetUrl
                 if not skipDelay then delay 0.08
-                return (title of targetTab) & us & (URL of targetTab) & us & ((id of targetTab) as text) & us & ((id of targetWin) as text) & us & preUrl
+                set outTitle to ""
+                set outUrl to targetUrl
+                set foundAfter to false
+                repeat with w in windows
+                    repeat with tItem in tabs of w
+                        if ((id of tItem) as text) = matchedTabId then
+                            set outTitle to title of tItem
+                            set outUrl to URL of tItem
+                            set matchedWinId to (id of w) as text
+                            set foundAfter to true
+                            exit repeat
+                        end if
+                    end repeat
+                    if foundAfter then exit repeat
+                end repeat
+                return outTitle & us & outUrl & us & matchedTabId & us & matchedWinId & us & preUrl
             end tell
         end run
         """#
-        let res = try runAppleScript(script, args: [url, String(wIdx), String(tIdx), String(tId), expNeedle, skipDelayStr], timeoutSec: 6.0)
+    }
+
+    public func navigate(
+        url: String,
+        windowIndex: Int? = nil,
+        tabIndex: Int? = nil,
+        tabId: Int? = nil,
+        expectedUrlContains: String? = nil,
+        waitReady: Bool = false,
+        timeoutMs: Int = 8000
+    ) throws -> [String: Any] {
+        try ChromeBridge.validatePositiveIndices(windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId)
+        if case .failure(let err) = ChromeBridge.validateNavigationURL(url) {
+            throw err
+        }
+
+        let wIdx = windowIndex ?? 0
+        let tIdx = tabIndex ?? 0
+        let tId = tabId ?? 0
+        let expNeedle = expectedUrlContains?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let skipDelayStr = waitReady ? "1" : "0"
+        let res = try runAppleScript(ChromeBridge.navigateScript(), args: [url, String(wIdx), String(tIdx), String(tId), expNeedle, skipDelayStr], timeoutSec: 6.0)
         if res.exitCode != 0 {
             throw mapAppleScriptError(res.stderr)
         }

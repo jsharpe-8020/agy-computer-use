@@ -22,23 +22,89 @@ public final class ScriptEngine {
     ]
 
     private let lock = NSLock()
+    private let execLock = NSLock()
     private var context: JSContext?
     private var needsReset = false
     private let watchdog: EventTapWatchdog
     private let invoker: ToolInvoker
 
     private final class RunState {
+        private let stateLock = NSLock()
         let deadline: Date
         let maxCalls: Int
-        var callsExecuted = 0
-        var inspected: [Any] = []
-        var toolTrace: [[String: Any]] = []
-        var fatalError: CUError?
-        var cancelled = false
+        private var callsExecuted = 0
+        private var inspected: [Any] = []
+        private var toolTrace: [[String: Any]] = []
+        private var fatalError: CUError?
+        private var cancelled = false
 
         init(deadline: Date, maxCalls: Int) {
             self.deadline = deadline
             self.maxCalls = maxCalls
+        }
+
+        func isCancelled() -> Bool {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return cancelled
+        }
+
+        func setCancelled() {
+            stateLock.lock()
+            cancelled = true
+            stateLock.unlock()
+        }
+
+        func getFatalError() -> CUError? {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return fatalError
+        }
+
+        func setFatalErrorIfNil(_ err: CUError) {
+            stateLock.lock()
+            if fatalError == nil {
+                fatalError = err
+            }
+            stateLock.unlock()
+        }
+
+        func tryReserveCall() -> Bool {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            if cancelled || fatalError != nil || callsExecuted >= maxCalls {
+                return false
+            }
+            callsExecuted += 1
+            return true
+        }
+
+        func canAppendInspected(limit: Int) -> Bool {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return !cancelled && fatalError == nil && inspected.count < limit
+        }
+
+        func appendInspected(_ val: Any, limit: Int) {
+            stateLock.lock()
+            if !cancelled && fatalError == nil && inspected.count < limit {
+                inspected.append(val)
+            }
+            stateLock.unlock()
+        }
+
+        func appendTrace(_ entry: [String: Any]) {
+            stateLock.lock()
+            if !cancelled {
+                toolTrace.append(entry)
+            }
+            stateLock.unlock()
+        }
+
+        func snapshot() -> (calls: Int, inspected: [Any], trace: [[String: Any]], fatal: CUError?) {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return (callsExecuted, inspected, toolTrace, fatalError)
         }
     }
 
@@ -71,16 +137,15 @@ public final class ScriptEngine {
             self.lock.lock()
             let run = self.activeRun
             self.lock.unlock()
-            guard let run, !run.cancelled else { return }
-            guard run.inspected.count < ScriptEngine.maxInspectedItems else { return }
+            guard let run, run.canAppendInspected(limit: ScriptEngine.maxInspectedItems) else { return }
             let obj = val.toObject() ?? NSNull()
             if JSONSerialization.isValidJSONObject(["v": obj]),
                let data = try? JSONSerialization.data(withJSONObject: ["v": obj]),
                data.count <= ScriptEngine.maxInspectedItemBytes {
-                run.inspected.append(obj)
+                run.appendInspected(obj, limit: ScriptEngine.maxInspectedItems)
             } else {
                 let s = String(val.toString()?.prefix(4096) ?? "undefined")
-                run.inspected.append(s)
+                run.appendInspected(s, limit: ScriptEngine.maxInspectedItems)
             }
         }
         ctx.setObject(inspectBlock, forKeyedSubscript: "inspect" as NSString)
@@ -94,7 +159,13 @@ public final class ScriptEngine {
                 self.lock.lock()
                 let run = self.activeRun
                 self.lock.unlock()
-                if let run, (run.cancelled || Date() >= run.deadline) {
+                if let run, let priorFatal = run.getFatalError() {
+                    if let cur = JSContext.current() {
+                        cur.exception = JSValue(newErrorFromMessage: "\(priorFatal.code.rawValue): \(priorFatal.message)", in: cur)
+                    }
+                    return
+                }
+                if let run, (run.isCancelled() || Date() >= run.deadline) {
                     if let cur = JSContext.current() {
                         cur.exception = JSValue(newErrorFromMessage: "SCRIPT_TIMEOUT: exceeded timeout during sleep", in: cur)
                     }
@@ -103,7 +174,7 @@ public final class ScriptEngine {
                 do {
                     try self.watchdog.checkForUserTakeover()
                 } catch let err as CUError {
-                    if let run { run.fatalError = err }
+                    if let run { run.setFatalErrorIfNil(err) }
                     if let cur = JSContext.current() {
                         cur.exception = JSValue(newErrorFromMessage: "\(err.code.rawValue): \(err.message)", in: cur)
                     }
@@ -122,15 +193,21 @@ public final class ScriptEngine {
             self.lock.lock()
             let run = self.activeRun
             self.lock.unlock()
-            guard let run, !run.cancelled else {
+            guard let run, !run.isCancelled() else {
                 if let cur = JSContext.current() {
                     cur.exception = JSValue(newErrorFromMessage: "SCRIPT_TIMEOUT: script cancelled", in: cur)
                 }
                 return "{}"
             }
+            if let priorFatal = run.getFatalError() {
+                if let cur = JSContext.current() {
+                    cur.exception = JSValue(newErrorFromMessage: "\(priorFatal.code.rawValue): \(priorFatal.message)", in: cur)
+                }
+                return "{}"
+            }
             if toolName == "cu_script" {
                 let err = CUError(.invalidParams, "Recursive cu_script calls are blocked.")
-                run.fatalError = err
+                run.setFatalErrorIfNil(err)
                 if let cur = JSContext.current() {
                     cur.exception = JSValue(newErrorFromMessage: "\(err.code.rawValue): \(err.message)", in: cur)
                 }
@@ -142,18 +219,10 @@ public final class ScriptEngine {
                 }
                 return "{}"
             }
-            if run.callsExecuted >= run.maxCalls {
-                let err = CUError(.scriptTimeout, "cu_script exceeded max_calls (\(run.maxCalls)).")
-                run.fatalError = err
-                if let cur = JSContext.current() {
-                    cur.exception = JSValue(newErrorFromMessage: "\(err.code.rawValue): \(err.message)", in: cur)
-                }
-                return "{}"
-            }
             do {
                 try self.watchdog.checkForUserTakeover()
             } catch let err as CUError {
-                run.fatalError = err
+                run.setFatalErrorIfNil(err)
                 if let cur = JSContext.current() {
                     cur.exception = JSValue(newErrorFromMessage: "\(err.code.rawValue): \(err.message)", in: cur)
                 }
@@ -171,11 +240,38 @@ public final class ScriptEngine {
                 return err.toJSONString()
             }
 
-            run.callsExecuted += 1
+            guard run.tryReserveCall() else {
+                if let priorFatal = run.getFatalError() {
+                    if let cur = JSContext.current() {
+                        cur.exception = JSValue(newErrorFromMessage: "\(priorFatal.code.rawValue): \(priorFatal.message)", in: cur)
+                    }
+                    return "{}"
+                }
+                if run.isCancelled() {
+                    if let cur = JSContext.current() {
+                        cur.exception = JSValue(newErrorFromMessage: "SCRIPT_TIMEOUT: script cancelled", in: cur)
+                    }
+                    return "{}"
+                }
+                let err = CUError(.scriptTimeout, "cu_script exceeded max_calls (\(run.maxCalls)).")
+                run.setFatalErrorIfNil(err)
+                if let cur = JSContext.current() {
+                    cur.exception = JSValue(newErrorFromMessage: "\(err.code.rawValue): \(err.message)", in: cur)
+                }
+                return "{}"
+            }
+
             let t0 = ContinuousClock.now
             let result = self.invoker(toolName, parsedArgs)
             let dur = t0.duration(to: ContinuousClock.now)
             let ms = Double(dur.components.seconds) * 1000.0 + Double(dur.components.attoseconds) / 1e15
+
+            if run.isCancelled() {
+                if let cur = JSContext.current() {
+                    cur.exception = JSValue(newErrorFromMessage: "SCRIPT_TIMEOUT: script cancelled", in: cur)
+                }
+                return "{}"
+            }
 
             var trace: [String: Any] = [
                 "tool": toolName,
@@ -185,14 +281,14 @@ public final class ScriptEngine {
             if let ec = result.payload["error_code"] as? String {
                 trace["error_code"] = ec
             }
-            run.toolTrace.append(trace)
+            run.appendTrace(trace)
 
             if result.isError, let ec = result.payload["error_code"] as? String,
                ScriptEngine.fatalCodes.contains(ec) {
                 let msg = (result.payload["message"] as? String) ?? ec
                 let code = CUErrorCode(rawValue: ec) ?? .actionFailed
                 let err = CUError(code, msg, details: (result.payload["details"] as? [String: Any]) ?? [:])
-                run.fatalError = err
+                run.setFatalErrorIfNil(err)
                 if let cur = JSContext.current() {
                     cur.exception = JSValue(newErrorFromMessage: "\(ec): \(msg)", in: cur)
                 }
@@ -243,6 +339,8 @@ public final class ScriptEngine {
         guard code.utf8.count <= ScriptEngine.maxCodeBytes else {
             throw CUError(.invalidParams, "cu_script code exceeds max size (\(ScriptEngine.maxCodeBytes) bytes).")
         }
+        execLock.lock()
+        defer { execLock.unlock() }
         let clampedTimeout = max(100, min(60_000, timeoutMs))
         let clampedCalls = max(1, min(200, maxCalls))
 
@@ -295,27 +393,29 @@ public final class ScriptEngine {
         let wallMs = ((Double(dur.components.seconds) * 1000.0 + Double(dur.components.attoseconds) / 1e15) * 10.0).rounded() / 10.0
 
         if waitResult == .timedOut {
-            run.cancelled = true
+            run.setCancelled()
             lock.lock()
             needsReset = true
             context = nil
             lock.unlock()
+            let snap = run.snapshot()
             throw CUError(
                 .scriptTimeout,
                 "cu_script timed out after \(clampedTimeout) ms. Context reset on next call.",
                 details: [
-                    "calls_executed": run.callsExecuted,
-                    "tool_trace": run.toolTrace,
+                    "calls_executed": snap.calls,
+                    "tool_trace": snap.trace,
                     "wall_ms": wallMs
                 ]
             )
         }
 
-        if let fatal = run.fatalError {
+        let snap = run.snapshot()
+        if let fatal = snap.fatal {
             var details = fatal.details
-            details["calls_executed"] = run.callsExecuted
-            details["tool_trace"] = run.toolTrace
-            details["inspected"] = run.inspected
+            details["calls_executed"] = snap.calls
+            details["tool_trace"] = snap.trace
+            details["inspected"] = snap.inspected
             details["wall_ms"] = wallMs
             throw CUError(fatal.code, fatal.message, details: details)
         }
@@ -326,9 +426,9 @@ public final class ScriptEngine {
                 code,
                 excMsg,
                 details: [
-                    "calls_executed": run.callsExecuted,
-                    "tool_trace": run.toolTrace,
-                    "inspected": run.inspected,
+                    "calls_executed": snap.calls,
+                    "tool_trace": snap.trace,
+                    "inspected": snap.inspected,
                     "wall_ms": wallMs
                 ]
             )
@@ -337,9 +437,9 @@ public final class ScriptEngine {
         return [
             "ok": true,
             "result": capturedValue,
-            "inspected": run.inspected,
-            "calls_executed": run.callsExecuted,
-            "tool_trace": run.toolTrace,
+            "inspected": snap.inspected,
+            "calls_executed": snap.calls,
+            "tool_trace": snap.trace,
             "wall_ms": wallMs
         ]
     }

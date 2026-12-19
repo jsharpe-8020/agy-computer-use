@@ -2490,7 +2490,7 @@ public final class CUSession {
             }
             let ownedSet = Set(ownedInWin.map(\.tabId))
             let hostByTabId: [Int: String] = Dictionary(uniqueKeysWithValues: ownedInWin.map {
-                ($0.tabId, ChromeBridge.normalizedHost(for: $0.lastAgentURL))
+                ($0.tabId, ChromeBridge.expectedHostForClose(initialURL: $0.initialURL, lastAgentURL: $0.lastAgentURL))
             })
             out = try chromeBridge.closeWindow(
                 chromeWindowId: targetWinId,
