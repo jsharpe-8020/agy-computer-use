@@ -1970,6 +1970,91 @@ func runV252HardeningTests() async {
         CUSession.shouldCheckUserViewing(openedInForeground: false, implicitCleanup: true, force: true) == false,
         "#13 shouldCheckUserViewing always protects active user tabs during implicit cleanup"
     )
+
+    // Item #6: Menu nodes excluded from stateHash, PlanCache hits across include_menus,
+    // ActionRunner.execute sets include_menus=true on menu steps, and cu_scope surfaces chrome_window_id hint.
+    let baseNode = AXNodeInfo(
+        ref: "e1", fingerprint: "AXButton|OK||0.0", pathTag: "0.0",
+        role: "AXButton", subrole: nil, title: "OK", descriptionText: "", valueText: "",
+        enabled: true, focused: false, isSecret: false,
+        frame: CoordinateSpace.globalRect(x: 10, y: 10, width: 60, height: 24), actions: ["AXPress"]
+    )
+    let altNode = AXNodeInfo(
+        ref: "e1", fingerprint: "AXButton|Cancel||0.0", pathTag: "0.0",
+        role: "AXButton", subrole: nil, title: "Cancel", descriptionText: "", valueText: "",
+        enabled: true, focused: false, isSecret: false,
+        frame: CoordinateSpace.globalRect(x: 10, y: 10, width: 60, height: 24), actions: ["AXPress"]
+    )
+    let menuNode = AXNodeInfo(
+        ref: "e2", fingerprint: "AXMenuBarItem|File||menu.0", pathTag: "menu.0",
+        role: "AXMenuBarItem", subrole: nil, title: "File", descriptionText: "", valueText: "",
+        enabled: true, focused: false, isSecret: false,
+        frame: CoordinateSpace.globalRect(x: 40, y: 0, width: 40, height: 24), actions: ["AXPress"]
+    )
+    let snapWithMenus = AXSnapshot(
+        epoch: 1, windowId: 100, pid: 999,
+        windowFrame: CoordinateSpace.globalRect(x: 0, y: 0, width: 800, height: 600),
+        windowTitle: "Untitled", urlHint: nil, nodes: [baseNode, menuNode], elementsByRef: [:], focusRef: nil,
+        secretRects: [], secretCount: 0, truncated: false, visitedCount: 2
+    )
+    let snapWithoutMenus = AXSnapshot(
+        epoch: 2, windowId: 100, pid: 999,
+        windowFrame: CoordinateSpace.globalRect(x: 0, y: 0, width: 800, height: 600),
+        windowTitle: "Untitled", urlHint: nil, nodes: [baseNode], elementsByRef: [:], focusRef: nil,
+        secretRects: [], secretCount: 0, truncated: false, visitedCount: 1
+    )
+    let snapAlt = AXSnapshot(
+        epoch: 3, windowId: 100, pid: 999,
+        windowFrame: CoordinateSpace.globalRect(x: 0, y: 0, width: 800, height: 600),
+        windowTitle: "Untitled", urlHint: nil, nodes: [altNode], elementsByRef: [:], focusRef: nil,
+        secretRects: [], secretCount: 0, truncated: false, visitedCount: 1
+    )
+    let menuCache = PlanCache(filePath: nil)
+    let menuStep = CompiledStep(action: "click", target: StepTargetSpec(role: "MenuBarItem", label: "File"))
+    menuCache.recordSuccess(bundleId: "com.apple.TextEdit", stateHash: snapWithMenus.stateHash, goal: "open file menu", steps: [menuStep])
+    check(
+        snapWithMenus.stateHash == snapWithoutMenus.stateHash &&
+        snapWithoutMenus.stateHash != snapAlt.stateHash &&
+        menuCache.lookup(bundleId: "com.apple.TextEdit", stateHash: snapWithoutMenus.stateHash, goal: "open file menu") != nil,
+        "#6 computeStateHash ignores menu.* chrome nodes while preserving non-menu D5 hash distinction"
+    )
+
+    let menuRunner = ActionRunner(
+        ax: AXEngine(),
+        input: InputEngine(),
+        policy: SecurityPolicy(config: UserPolicyConfig(allowedBundleIds: ["com.example.App"])),
+        audit: AuditLogger(logPath: (tmpDir as NSString).appendingPathComponent("menu-runner-audit.jsonl")),
+        eventObserver: EventObserver(),
+        planCache: menuCache
+    )
+    let menuExecRes = try? menuRunner.execute(
+        rawArgs: ["steps": [["action": "assert", "target": ["role": "AXMenuItem", "label": "Save"], "expect": ["text": "OK"]]]],
+        windowId: 100, pid: 999, bundleId: "com.example.App", axWindow: AXUIElementCreateSystemWide(),
+        initialEpoch: 1, initialSnapshot: snapWithoutMenus, imageTransforms: [:],
+        epochProvider: { 1 }, epochBumper: { 2 }, background: true, webOnly: false, includeMenus: false
+    )
+    check(
+        (menuExecRes?.payload["include_menus"] as? Bool) == true,
+        "#6 ActionRunner.execute auto-enables include_menus on menu-targeting steps"
+    )
+
+    let scopeAX = AXEngine()
+    let scopeResp = await sysSess.callTool(name: "cu_scope", args: ["window_id": 1012618218])
+    if scopeAX.isTrusted() {
+        let scopeMsg = (scopeResp.payload["message"] as? String) ?? ""
+        check(
+            scopeResp.isError &&
+            (scopeResp.payload["error_code"] as? String) == CUErrorCode.outOfScope.rawValue &&
+            scopeMsg.contains("chrome_window_id"),
+            "#6 cu_scope(window_id: 1012618218) returns OUT_OF_SCOPE with chrome_window_id hint"
+        )
+    } else {
+        check(
+            scopeResp.isError &&
+            (scopeResp.payload["error_code"] as? String) == CUErrorCode.needsPermission.rawValue,
+            "#6 cu_scope returns NEEDS_PERMISSION when AX is untrusted"
+        )
+    }
 }
 
 @main

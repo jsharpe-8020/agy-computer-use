@@ -2518,14 +2518,14 @@ public final class CUSession {
             }
             let waitReady = (args["wait_ready"] as? Bool) ?? false
             let timeoutMs = try parseStrictInt(args["timeout_ms"]) ?? 8000
-            let preCgIds = chromeProc.map { ax.allWindowIds(forPid: $0.pid) } ?? Set<CGWindowID>()
+            let preCgIds = chromeProc.map { ax.allWindowIds(forPid: $0.pid, minDimension: 50) } ?? Set<CGWindowID>()
             out = try chromeBridge.newWindow(url: url, background: bg, waitReady: waitReady, timeoutMs: timeoutMs)
             if let proc = chromeProc {
-                var newIds = ax.allWindowIds(forPid: proc.pid).subtracting(preCgIds)
+                var newIds = ax.allWindowIds(forPid: proc.pid, minDimension: 50).subtracting(preCgIds)
                 var attempts = 0
                 while newIds.isEmpty && attempts < 6 {
                     Thread.sleep(forTimeInterval: 0.05)
-                    newIds = ax.allWindowIds(forPid: proc.pid).subtracting(preCgIds)
+                    newIds = ax.allWindowIds(forPid: proc.pid, minDimension: 50).subtracting(preCgIds)
                     attempts += 1
                 }
                 if !newIds.isEmpty {

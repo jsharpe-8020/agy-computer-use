@@ -132,6 +132,22 @@ public final class ActionRunner {
         var executedCount = 0
         var stepResults: [[String: Any]] = []
 
+        if cacheHit && effectiveIncludeMenus && !includeMenus {
+            let axT0 = clock.now
+            currentEpoch = epochBumper()
+            currentSnap = ax.captureSnapshot(
+                windowId: windowId,
+                pid: pid,
+                axWindow: axWindow,
+                epoch: currentEpoch,
+                maxNodes: 200,
+                webOnly: webOnly,
+                isBrowser: isBrowser,
+                includeMenus: true
+            )
+            totalAXMs += elapsedMs(since: axT0, clock: clock)
+        }
+
         // Bind epoch-0 refs before any mutation so positional ref shifts cannot alias later steps (D2)
         var initialRefBindings: [Int: (node: AXNodeInfo, el: AXUIElement)] = [:]
         for (idx, step) in stepsToRun.enumerated() {
@@ -182,6 +198,7 @@ public final class ActionRunner {
                 "state_hash": latestSnap.stateHash,
                 "ax_diff": diffLines,
                 "ax_lines": latestSnap.nodes.prefix(60).map { $0.compactLine },
+                "include_menus": effectiveIncludeMenus,
                 "step_results": stepResults,
                 "timing": [
                     "total_ms": round3(totalMs),

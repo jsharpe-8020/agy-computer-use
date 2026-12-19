@@ -207,11 +207,11 @@ public final class AXSnapshot {
     }
 
     /// Compute a deterministic SHA-256 hash over window structure (roles, labels, paths, enabled state)
-    /// to guard plan-cache replay without conflating live editable field values.
+    /// to guard plan-cache replay without conflating live editable field values or optional menu-bar nodes.
     public static func computeStateHash(windowTitle: String, nodes: [AXNodeInfo]) -> String {
         var lines: [String] = ["TITLE|\(windowTitle)"]
         lines.reserveCapacity(nodes.count + 1)
-        for n in nodes {
+        for n in nodes where !n.pathTag.hasPrefix("menu") {
             lines.append("\(n.role)|\(n.title)|\(n.descriptionText)|\(n.pathTag)|\(n.enabled ? 1 : 0)")
         }
         let joined = lines.joined(separator: "\n")
@@ -613,7 +613,8 @@ public final class AXEngine {
     }
 
     /// Collect ALL layer-0 CGWindowIDs for `pid` across all Spaces/minimized state via `.optionAll` + AX.
-    public func allWindowIds(forPid pid: pid_t) -> Set<CGWindowID> {
+    /// Pass `minDimension > 0` to ignore tiny helper/tooltip windows (e.g. when matching Chrome `cg_window_id`).
+    public func allWindowIds(forPid pid: pid_t, minDimension: Double = 0) -> Set<CGWindowID> {
         var ids = Set<CGWindowID>()
         guard pid > 0 else { return ids }
         if let rawList = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
@@ -622,6 +623,13 @@ public final class AXEngine {
                 guard ownerPid == pid else { continue }
                 let layer = entry[kCGWindowLayer as String] as? Int ?? -1
                 guard layer == 0 else { continue }
+                if minDimension > 0 {
+                    guard let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
+                          let rect = CGRect(dictionaryRepresentation: boundsDict),
+                          rect.width >= minDimension, rect.height >= minDimension else {
+                        continue
+                    }
+                }
                 if let widNum = entry[kCGWindowNumber as String] as? UInt32, widNum != 0 {
                     ids.insert(CGWindowID(widNum))
                 }
@@ -631,6 +639,12 @@ public final class AXEngine {
             let appEl = AXUIElementCreateApplication(pid)
             if let wins = copyAttribute(appEl, kAXWindowsAttribute) as? [AXUIElement] {
                 for w in wins {
+                    if minDimension > 0 {
+                        guard let frame = copyFrame(w),
+                              frame.width >= minDimension, frame.height >= minDimension else {
+                            continue
+                        }
+                    }
                     var wid: CGWindowID = 0
                     if agy_AXUIElementGetWindow(w, &wid) == .success, wid != 0 {
                         ids.insert(wid)
