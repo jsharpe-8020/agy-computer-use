@@ -1574,6 +1574,65 @@ func runV25OpenDiveFastCUTests() async {
     check(!sysVol.isError && Int((sysVol.payload["value"] as? String) ?? "") != nil, "cu_system volume_get reads live macOS output volume")
 }
 
+func runV25TabLifecycleTests() {
+    let ledger = OwnedResources()
+    let baseTime = Date(timeIntervalSince1970: 1_700_000_000)
+
+    ledger.recordChromeTab(
+        tabId: 501,
+        chromeWindowId: 50,
+        createdWindow: false,
+        initialURL: "https://lnkd.in/p/gN-uzYAc",
+        ephemeral: true,
+        openedInForeground: true
+    )
+    ledger.recordChromeTab(
+        tabId: 502,
+        chromeWindowId: 50,
+        createdWindow: false,
+        initialURL: "https://example.com/page",
+        ephemeral: true,
+        openedInForeground: false
+    )
+
+    if let t1 = ledger.ownedChromeTab(501), let t2 = ledger.ownedChromeTab(502) {
+        check(t1.openedInForeground == true && t2.openedInForeground == false, "OwnedChromeTab stores openedInForeground flag")
+        check((t1.toDict()["opened_in_foreground"] as? Bool) == true, "OwnedChromeTab.toDict includes opened_in_foreground")
+    } else {
+        check(false, "OwnedChromeTab records 501 and 502 exist")
+    }
+    check(ledger.ephemeralUnpinnedChromeTabCount() == 2, "ephemeralUnpinnedChromeTabCount reports unpinned ephemeral count")
+
+    // Idle check with future clock
+    let future = Date().addingTimeInterval(605)
+    check(ledger.idleEphemeralUnpinnedChromeTabs(olderThan: 600, now: future).map(\.tabId) == [501, 502], "idleEphemeralUnpinnedChromeTabs finds tabs past TTL")
+    check(ledger.idleEphemeralUnpinnedChromeTabs(olderThan: 600, now: baseTime).isEmpty, "idleEphemeralUnpinnedChromeTabs skips fresh tabs")
+
+    ledger.touchChromeTab(tabId: 502, url: "https://example.com/updated", markForeground: true)
+    if let t2 = ledger.ownedChromeTab(502) {
+        check(t2.lastAgentURL == "https://example.com/updated" && t2.openedInForeground == true, "touchChromeTab updates URL and markForeground")
+    } else {
+        check(false, "OwnedChromeTab 502 still exists after touch")
+    }
+
+    // expectedHostForClose skips host check for un-waited URL shorteners
+    check(ChromeBridge.expectedHostForClose(initialURL: "https://lnkd.in/p/gN-uzYAc", lastAgentURL: "https://lnkd.in/p/gN-uzYAc") == "", "expectedHostForClose clears host for un-waited lnkd.in redirect")
+    check(ChromeBridge.expectedHostForClose(initialURL: "https://t.co/abc123", lastAgentURL: "https://t.co/abc123") == "", "expectedHostForClose clears host for un-waited t.co redirect")
+    check(ChromeBridge.expectedHostForClose(initialURL: "https://lnkd.in/p/gN-uzYAc", lastAgentURL: "https://github.com/sahilmahendrakar/opendive") == "github.com", "expectedHostForClose enforces destination host after redirect")
+    check(ChromeBridge.expectedHostForClose(initialURL: "https://www.example.com/a", lastAgentURL: "https://www.example.com/a") == "example.com", "expectedHostForClose returns normalized host for normal URLs")
+
+    let closeSingle = ChromeBridge.closeTabScript()
+    let closeBatch = ChromeBridge.closeTabsBatchScript()
+    check(closeSingle.contains("chrome://newtab/") && closeBatch.contains("chrome://newtab/"), "close tab scripts treat chrome://newtab/ and empty URLs like about:blank")
+
+    let toolMap = Dictionary(uniqueKeysWithValues: MCPServer.toolDefinitions.compactMap { def -> (String, [String: Any])? in
+        guard let n = def["name"] as? String else { return nil }
+        return (n, def)
+    })
+    let chromeProps = ((toolMap["cu_chrome"]?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]) ?? [:]
+    check(chromeProps["close_after"] != nil, "MCPServer toolDefinitions expose close_after on cu_chrome")
+}
+
 @main
 struct AgyCUTestsRunner {
     static func main() async {
@@ -1593,6 +1652,7 @@ struct AgyCUTestsRunner {
             await runV24LifecycleAndHardeningTests()
             await runV25ScriptAndCarmackTests()
             await runV25OpenDiveFastCUTests()
+            runV25TabLifecycleTests()
         } catch {
             failedTests += 1
             print("UNEXPECTED ERROR: \(error)")

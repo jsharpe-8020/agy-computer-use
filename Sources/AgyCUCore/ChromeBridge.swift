@@ -334,6 +334,20 @@ public final class ChromeBridge {
         return host
     }
 
+    private static let knownRedirectShorteners: Set<String> = [
+        "lnkd.in", "t.co", "bit.ly", "tinyurl.com", "goo.gl", "youtu.be", "ow.ly", "buff.ly"
+    ]
+
+    /// Determine expected host when safely closing an owned tab.
+    /// If an un-waited tab is still recorded at a known URL shortener, skip host pinning so redirects can close cleanly.
+    public static func expectedHostForClose(initialURL: String, lastAgentURL: String) -> String {
+        let initHost = normalizedHost(for: initialURL)
+        if lastAgentURL == initialURL && knownRedirectShorteners.contains(initHost) {
+            return ""
+        }
+        return normalizedHost(for: lastAgentURL)
+    }
+
     private static func chromeSensitiveAppleScriptList() -> String {
         // AppleScript `contains` lacks negative-lookahead regex, so keep `.env` word-boundary enforcement in Swift `validateTargetURL`
         // while preserving `.env` in `SecurityPolicy.chromeSensitiveSignals` for full catalog parity.
@@ -1205,7 +1219,7 @@ public final class ChromeBridge {
                 end if
                 if (not skipHostCheck) and expectedHost is not "" then
                     ignoring case
-                        if (curUrl is not "about:blank") and (curUrl does not contain expectedHost) then
+                        if (curUrl is not "") and (curUrl is not "about:blank") and (curUrl is not "chrome://newtab/") and (curUrl does not contain expectedHost) then
                             return "SKIPPED_USER_NAVIGATED" & us & curUrl
                         end if
                     end ignoring
@@ -1276,7 +1290,7 @@ public final class ChromeBridge {
                             set hostOk to true
                             if expHost is not "" then
                                 ignoring case
-                                    if (curUrl is not "about:blank") and (curUrl does not contain expHost) then
+                                    if (curUrl is not "") and (curUrl is not "about:blank") and (curUrl is not "chrome://newtab/") and (curUrl does not contain expHost) then
                                         set hostOk to false
                                     end if
                                 end ignoring
@@ -1377,13 +1391,11 @@ public final class ChromeBridge {
     }
 
     public func closeOwnedTabsBatch(
-        _ tabs: [(tabId: Int, expectedHost: String)],
-        checkUserViewing: Bool = true,
+        _ tabs: [(tabId: Int, expectedHost: String, checkUserViewing: Bool)],
         timeoutSec: Double = 2.0
     ) throws -> [(tabId: Int, status: String, url: String)] {
         guard !tabs.isEmpty else { return [] }
-        let chkFlag = checkUserViewing ? "1" : "0"
-        let args = tabs.map { "\($0.tabId)|\($0.expectedHost)|\(chkFlag)" }
+        let args = tabs.map { "\($0.tabId)|\($0.expectedHost)|\($0.checkUserViewing ? "1" : "0")" }
         let res = try runAppleScript(ChromeBridge.closeTabsBatchScript(), args: args, timeoutSec: timeoutSec)
         if res.exitCode != 0 {
             throw mapAppleScriptError(res.stderr)
@@ -1400,6 +1412,15 @@ public final class ChromeBridge {
             out.append((tid, status, url))
         }
         return out
+    }
+
+    public func closeOwnedTabsBatch(
+        _ tabs: [(tabId: Int, expectedHost: String)],
+        checkUserViewing: Bool = true,
+        timeoutSec: Double = 2.0
+    ) throws -> [(tabId: Int, status: String, url: String)] {
+        let expanded = tabs.map { ($0.tabId, $0.expectedHost, checkUserViewing) }
+        return try closeOwnedTabsBatch(expanded, timeoutSec: timeoutSec)
     }
 
     public func closeWindow(

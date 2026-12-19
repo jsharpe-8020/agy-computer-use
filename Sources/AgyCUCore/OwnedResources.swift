@@ -9,8 +9,10 @@ public struct OwnedChromeTab: Sendable {
     public let initialURL: String
     public var lastAgentURL: String
     public var ephemeral: Bool
+    public var openedInForeground: Bool
     public var pinnedReason: String?
     public let createdAt: Date
+    public var lastTouchedAt: Date
 
     public init(
         tabId: Int,
@@ -19,8 +21,10 @@ public struct OwnedChromeTab: Sendable {
         initialURL: String,
         lastAgentURL: String? = nil,
         ephemeral: Bool = true,
+        openedInForeground: Bool = false,
         pinnedReason: String? = nil,
-        createdAt: Date = Date()
+        createdAt: Date = Date(),
+        lastTouchedAt: Date? = nil
     ) {
         self.tabId = tabId
         self.chromeWindowId = chromeWindowId
@@ -28,8 +32,10 @@ public struct OwnedChromeTab: Sendable {
         self.initialURL = initialURL
         self.lastAgentURL = lastAgentURL ?? initialURL
         self.ephemeral = ephemeral
+        self.openedInForeground = openedInForeground
         self.pinnedReason = pinnedReason
         self.createdAt = createdAt
+        self.lastTouchedAt = lastTouchedAt ?? createdAt
     }
 
     public func toDict() -> [String: Any] {
@@ -38,7 +44,8 @@ public struct OwnedChromeTab: Sendable {
             "created_window": createdWindow,
             "initial_url": initialURL,
             "last_agent_url": lastAgentURL,
-            "ephemeral": ephemeral
+            "ephemeral": ephemeral,
+            "opened_in_foreground": openedInForeground
         ]
         if let chromeWindowId { dict["chrome_window_id"] = chromeWindowId }
         if let pinnedReason { dict["pinned_reason"] = pinnedReason }
@@ -111,7 +118,8 @@ public final class OwnedResources: @unchecked Sendable {
         chromeWindowId: Int?,
         createdWindow: Bool,
         initialURL: String,
-        ephemeral: Bool = true
+        ephemeral: Bool = true,
+        openedInForeground: Bool = false
     ) {
         guard tabId > 0 else { return }
         lock.lock()
@@ -125,7 +133,8 @@ public final class OwnedResources: @unchecked Sendable {
             createdWindow: createdWindow,
             initialURL: initialURL,
             lastAgentURL: initialURL,
-            ephemeral: ephemeral
+            ephemeral: ephemeral,
+            openedInForeground: openedInForeground
         )
     }
 
@@ -135,6 +144,22 @@ public final class OwnedResources: @unchecked Sendable {
         defer { lock.unlock() }
         guard var rec = chromeTabs[tabId] else { return }
         rec.lastAgentURL = url
+        rec.lastTouchedAt = Date()
+        chromeTabs[tabId] = rec
+    }
+
+    public func touchChromeTab(tabId: Int, url: String? = nil, markForeground: Bool = false) {
+        guard tabId > 0 else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        guard var rec = chromeTabs[tabId] else { return }
+        if let url, !url.isEmpty {
+            rec.lastAgentURL = url
+        }
+        if markForeground {
+            rec.openedInForeground = true
+        }
+        rec.lastTouchedAt = Date()
         chromeTabs[tabId] = rec
     }
 
@@ -168,6 +193,27 @@ public final class OwnedResources: @unchecked Sendable {
         defer { lock.unlock() }
         return chromeTabOrder.compactMap { id in
             guard let t = chromeTabs[id], t.ephemeral, t.pinnedReason == nil else { return nil }
+            return t
+        }
+    }
+
+    public func ephemeralUnpinnedChromeTabCount() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return chromeTabOrder.reduce(0) { count, id in
+            guard let t = chromeTabs[id], t.ephemeral, t.pinnedReason == nil else { return count }
+            return count + 1
+        }
+    }
+
+    public func idleEphemeralUnpinnedChromeTabs(olderThan seconds: TimeInterval, now: Date = Date()) -> [OwnedChromeTab] {
+        lock.lock()
+        defer { lock.unlock() }
+        return chromeTabOrder.compactMap { id in
+            guard let t = chromeTabs[id],
+                  t.ephemeral,
+                  t.pinnedReason == nil,
+                  now.timeIntervalSince(t.lastTouchedAt) >= seconds else { return nil }
             return t
         }
     }

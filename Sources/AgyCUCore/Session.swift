@@ -152,6 +152,8 @@ public final class CUSession {
     private var watchdogTripped: Bool = false
     private var sessionReleasedByHardKill: Bool = false
     private var originalAXFlagsByPid: [pid_t: (enhanced: Bool, manual: Bool)] = [:]
+    private let tabIdleTTLSeconds: TimeInterval
+    private var tabReaperTimer: DispatchSourceTimer?
 
     public init(
         policy: SecurityPolicy = SecurityPolicy(),
@@ -172,6 +174,12 @@ public final class CUSession {
         self.eventObserver = eventObserver
         self.planCache = planCache
         self.foregroundLock = ForegroundLock(path: foregroundLockPath)
+        if let rawTTL = ProcessInfo.processInfo.environment["AGY_CU_TAB_IDLE_TTL_SEC"],
+           let parsedTTL = Double(rawTTL.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            self.tabIdleTTLSeconds = max(0, parsedTTL)
+        } else {
+            self.tabIdleTTLSeconds = 600.0
+        }
         self.runner = ActionRunner(
             ax: ax,
             input: input,
@@ -182,6 +190,42 @@ public final class CUSession {
         )
         if startEventTap {
             _ = input.watchdog.startTap()
+            if tabIdleTTLSeconds > 0 {
+                let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+                timer.schedule(deadline: .now() + 30.0, repeating: 30.0)
+                timer.setEventHandler { [weak self] in
+                    self?.reapIdleEphemeralTabs()
+                }
+                self.tabReaperTimer = timer
+                timer.resume()
+            }
+        }
+    }
+
+    private func reapIdleEphemeralTabs() {
+        let hardKilled = stateLock.withLock { sessionReleasedByHardKill || input.watchdog.isHardKilled }
+        guard !hardKilled, tabIdleTTLSeconds > 0 else { return }
+        let stale = ownedResources.idleEphemeralUnpinnedChromeTabs(olderThan: tabIdleTTLSeconds)
+        guard !stale.isEmpty else { return }
+        let batch = stale.map {
+            (
+                tabId: $0.tabId,
+                expectedHost: ChromeBridge.expectedHostForClose(initialURL: $0.initialURL, lastAgentURL: $0.lastAgentURL),
+                checkUserViewing: !$0.openedInForeground
+            )
+        }
+        guard let results = try? chromeBridge.closeOwnedTabsBatch(batch, timeoutSec: 2.5) else { return }
+        for r in results {
+            switch r.status {
+            case "CLOSED", "ALREADY_CLOSED":
+                ownedResources.removeChromeTab(tabId: r.tabId)
+            case "SKIPPED_USER_VIEWING":
+                ownedResources.pinChromeTab(tabId: r.tabId, reason: "user_viewing")
+            case "SKIPPED_USER_NAVIGATED":
+                ownedResources.pinChromeTab(tabId: r.tabId, reason: "user_navigated")
+            default:
+                ownedResources.pinChromeTab(tabId: r.tabId, reason: "close_blocked")
+            }
         }
     }
 
@@ -209,6 +253,9 @@ public final class CUSession {
             ? ownedResources.ephemeralUnpinnedChromeTabs()
             : []
 
+        tabReaperTimer?.cancel()
+        tabReaperTimer = nil
+
         StoragePaths.deleteFiles(pathsToDelete)
         input.releaseAllHeldInputs()
         scriptEngine.reset()
@@ -217,8 +264,14 @@ public final class CUSession {
         input.watchdog.stopTap()
 
         if !ephemeralTabs.isEmpty {
-            let pairs = ephemeralTabs.map { ($0.tabId, ChromeBridge.normalizedHost(for: $0.lastAgentURL)) }
-            if let results = try? chromeBridge.closeOwnedTabsBatch(pairs, timeoutSec: 1.0) {
+            let batch = ephemeralTabs.map {
+                (
+                    tabId: $0.tabId,
+                    expectedHost: ChromeBridge.expectedHostForClose(initialURL: $0.initialURL, lastAgentURL: $0.lastAgentURL),
+                    checkUserViewing: !$0.openedInForeground
+                )
+            }
+            if let results = try? chromeBridge.closeOwnedTabsBatch(batch, timeoutSec: 2.5) {
                 for r in results where r.status == "CLOSED" || r.status == "ALREADY_CLOSED" {
                     ownedResources.removeChromeTab(tabId: r.tabId)
                 }
@@ -1538,8 +1591,14 @@ public final class CUSession {
                     ])
                 }
                 if !toClose.isEmpty {
-                    let pairs = toClose.map { ($0.tabId, ChromeBridge.normalizedHost(for: $0.lastAgentURL)) }
-                    if let results = try? chromeBridge.closeOwnedTabsBatch(pairs, timeoutSec: 2.5) {
+                    let batch = toClose.map {
+                        (
+                            tabId: $0.tabId,
+                            expectedHost: ChromeBridge.expectedHostForClose(initialURL: $0.initialURL, lastAgentURL: $0.lastAgentURL),
+                            checkUserViewing: !$0.openedInForeground
+                        )
+                    }
+                    if let results = try? chromeBridge.closeOwnedTabsBatch(batch, timeoutSec: 2.5) {
                         for res in results {
                             switch res.status {
                             case "CLOSED", "ALREADY_CLOSED":
@@ -2257,6 +2316,7 @@ public final class CUSession {
 
         let keepOpenParam = args["keep_open"] as? Bool
         let ephemeral = (args["ephemeral"] as? Bool) ?? (keepOpenParam.map { !$0 } ?? true)
+        let closeAfter = (args["close_after"] as? Bool) ?? false
         let allowUnowned = (args["allow_unowned"] as? Bool) ?? false
         let forceClose = (args["force"] as? Bool) ?? false
 
@@ -2270,6 +2330,9 @@ public final class CUSession {
         case "focus_tab":
             let urlContains = args["url_contains"] as? String
             out = try chromeBridge.focusTab(windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, urlContains: urlContains, background: bg)
+            if let tid = out["tab_id"] as? Int, ownedResources.isChromeTabOwned(tid) {
+                ownedResources.touchChromeTab(tabId: tid, url: out["url"] as? String, markForeground: !bg)
+            }
         case "new_tab":
             guard let url = args["url"] as? String else {
                 throw CUError(.invalidParams, "cu_chrome(action:'new_tab') requires url.")
@@ -2284,7 +2347,8 @@ public final class CUSession {
                     chromeWindowId: out["chrome_window_id"] as? Int,
                     createdWindow: (out["created_window"] as? Bool) ?? false,
                     initialURL: (out["url"] as? String) ?? url,
-                    ephemeral: ephemeral
+                    ephemeral: ephemeral,
+                    openedInForeground: !bg
                 )
             }
             out["owned"] = true
@@ -2302,7 +2366,8 @@ public final class CUSession {
                     chromeWindowId: out["chrome_window_id"] as? Int,
                     createdWindow: true,
                     initialURL: (out["url"] as? String) ?? url,
-                    ephemeral: ephemeral
+                    ephemeral: ephemeral,
+                    openedInForeground: !bg
                 )
             }
             out["owned"] = true
@@ -2362,6 +2427,8 @@ public final class CUSession {
                 targetTid = explicitTabId
             } else if wIdx != nil || tIdx != nil {
                 targetTid = try chromeBridge.resolveTabId(windowIndex: wIdx, tabIndex: tIdx)
+            } else if let recentTid = ownedResources.mostRecentOwnedTabId() {
+                targetTid = recentTid
             } else {
                 throw CUError(.invalidParams, "cu_chrome(action:'close_tab') requires tab_id (or window_index/tab_index).")
             }
@@ -2369,11 +2436,11 @@ public final class CUSession {
             if ownedEntry == nil && !allowUnowned {
                 throw CUError(.outOfScope, "Chrome tab \(targetTid) was not opened by this session. Pass allow_unowned: true to close it explicitly.")
             }
-            let expectedHost = ownedEntry.map { ChromeBridge.normalizedHost(for: $0.lastAgentURL) }
+            let expectedHost = ownedEntry.map { ChromeBridge.expectedHostForClose(initialURL: $0.initialURL, lastAgentURL: $0.lastAgentURL) }
             let closeRes = try chromeBridge.closeTab(
                 tabId: targetTid,
                 expectedHost: expectedHost,
-                checkUserViewing: !forceClose,
+                checkUserViewing: !forceClose && !(ownedEntry?.openedInForeground ?? false),
                 skipHostCheck: forceClose || allowUnowned
             )
             let isClosed = (closeRes.status == "CLOSED" || closeRes.status == "ALREADY_CLOSED")
@@ -2424,6 +2491,39 @@ public final class CUSession {
             }
         default:
             throw CUError(.invalidParams, "Unsupported cu_chrome action '\(action)'. Expected tabs|focus_tab|new_tab|new_window|navigate|dom_snapshot|extract_page|eval|upload_file|close_tab|close_window.")
+        }
+
+        if closeAfter && tabTargetedActions.contains(action),
+           let targetTid = (out["tab_id"] as? Int) ?? tabId,
+           let ownedEntry = ownedResources.ownedChromeTab(targetTid),
+           ownedEntry.ephemeral,
+           ownedEntry.pinnedReason == nil {
+            let expectedHost = ChromeBridge.expectedHostForClose(initialURL: ownedEntry.initialURL, lastAgentURL: ownedEntry.lastAgentURL)
+            if let closeRes = try? chromeBridge.closeTab(
+                tabId: targetTid,
+                expectedHost: expectedHost,
+                checkUserViewing: !ownedEntry.openedInForeground,
+                skipHostCheck: false
+            ) {
+                let isClosed = (closeRes.status == "CLOSED" || closeRes.status == "ALREADY_CLOSED")
+                if isClosed {
+                    ownedResources.removeChromeTab(tabId: targetTid)
+                } else if closeRes.status == "SKIPPED_USER_VIEWING" || closeRes.status == "SKIPPED_USER_NAVIGATED" {
+                    ownedResources.pinChromeTab(tabId: targetTid, reason: closeRes.status.lowercased())
+                }
+                out["auto_closed"] = isClosed
+                if !isClosed {
+                    out["auto_close_reason"] = closeRes.status.lowercased()
+                }
+            } else {
+                out["auto_closed"] = false
+                out["auto_close_reason"] = "close_failed"
+            }
+        }
+
+        let openOwnedCount = ownedResources.ephemeralUnpinnedChromeTabCount()
+        if openOwnedCount > 0 {
+            out["open_owned_tabs"] = openOwnedCount
         }
 
         if isForegroundChrome {
