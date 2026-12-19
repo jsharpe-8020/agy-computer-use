@@ -1235,18 +1235,22 @@ public final class ChromeBridge {
             set skipHostCheck to (item 4 of argv) is "1"
             tell application "Google Chrome"
                 if (count of windows) = 0 then return "ALREADY_CLOSED" & (character id 31) & ""
-                set foundTab to missing value
+                set matchedWinId to ""
+                set curUrl to ""
+                set foundTab to false
                 repeat with w in windows
+                    set wIdCandidate to (id of w) as text
                     repeat with tItem in tabs of w
                         if ((id of tItem) as text) = tIdStr then
-                            set foundTab to tItem
+                            set matchedWinId to wIdCandidate
+                            set curUrl to URL of tItem
+                            set foundTab to true
                             exit repeat
                         end if
                     end repeat
-                    if foundTab is not missing value then exit repeat
+                    if foundTab then exit repeat
                 end repeat
-                if foundTab is missing value then return "ALREADY_CLOSED" & (character id 31) & ""
-                set curUrl to URL of foundTab
+                if not foundTab then return "ALREADY_CLOSED" & (character id 31) & ""
                 set us to character id 31
                 if checkViewing and frontmost then
                     if ((id of (active tab of front window)) as text) = tIdStr then
@@ -1260,10 +1264,20 @@ public final class ChromeBridge {
                         end if
                     end ignoring
                 end if
-                try
-                    close foundTab
-                on error
-                end try
+                set closedAttempted to false
+                repeat with w in windows
+                    repeat with tItem in tabs of w
+                        if ((id of tItem) as text) = tIdStr then
+                            try
+                                close tItem
+                            on error
+                            end try
+                            set closedAttempted to true
+                            exit repeat
+                        end if
+                    end repeat
+                    if closedAttempted then exit repeat
+                end repeat
                 set stillExists to false
                 repeat with w in windows
                     repeat with tItem in tabs of w
@@ -1291,11 +1305,6 @@ public final class ChromeBridge {
             set outLines to ""
             tell application "Google Chrome"
                 if (count of windows) = 0 then return ""
-                set isFront to frontmost
-                set frontActiveId to ""
-                if isFront and (count of windows) > 0 then
-                    set frontActiveId to (id of (active tab of front window)) as text
-                end if
                 repeat with pairStr in argv
                     set AppleScript's text item delimiters to "|"
                     set parts to text items of (pairStr as text)
@@ -1305,21 +1314,27 @@ public final class ChromeBridge {
                     if (count of parts) >= 2 then set expHost to item 2 of parts
                     set chkViewing to true
                     if (count of parts) >= 3 and (item 3 of parts) is "0" then set chkViewing to false
-                    set foundTab to missing value
+                    set isFront to frontmost
+                    set frontActiveId to ""
+                    if isFront and (count of windows) > 0 then
+                        set frontActiveId to (id of (active tab of front window)) as text
+                    end if
+                    set foundTab to false
+                    set curUrl to ""
                     repeat with w in windows
                         repeat with tItem in tabs of w
                             if ((id of tItem) as text) = tIdStr then
-                                set foundTab to tItem
+                                set curUrl to URL of tItem
+                                set foundTab to true
                                 exit repeat
                             end if
                         end repeat
-                        if foundTab is not missing value then exit repeat
+                        if foundTab then exit repeat
                     end repeat
                     set lineOut to ""
-                    if foundTab is missing value then
+                    if not foundTab then
                         set lineOut to tIdStr & us & "ALREADY_CLOSED" & us & ""
                     else
-                        set curUrl to URL of foundTab
                         if chkViewing and isFront and frontActiveId = tIdStr then
                             set lineOut to tIdStr & us & "SKIPPED_USER_VIEWING" & us & curUrl
                         else
@@ -1334,10 +1349,20 @@ public final class ChromeBridge {
                             if not hostOk then
                                 set lineOut to tIdStr & us & "SKIPPED_USER_NAVIGATED" & us & curUrl
                             else
-                                try
-                                    close foundTab
-                                on error
-                                end try
+                                set closedAttempted to false
+                                repeat with w in windows
+                                    repeat with tItem in tabs of w
+                                        if ((id of tItem) as text) = tIdStr then
+                                            try
+                                                close tItem
+                                            on error
+                                            end try
+                                            set closedAttempted to true
+                                            exit repeat
+                                        end if
+                                    end repeat
+                                    if closedAttempted then exit repeat
+                                end repeat
                                 set stillExists to false
                                 repeat with w in windows
                                     repeat with tItem in tabs of w
@@ -1459,6 +1484,61 @@ public final class ChromeBridge {
         return try closeOwnedTabsBatch(expanded, timeoutSec: timeoutSec)
     }
 
+    public static func closeWindowAllowUnownedScript() -> String {
+        #"""
+        on run argv
+            set winIdStr to item 1 of argv
+            tell application "Google Chrome"
+                set found to false
+                repeat with w in windows
+                    if ((id of w) as text) = winIdStr then
+                        set tabCount to count of tabs of w
+                        try
+                            close w
+                        on error
+                        end try
+                        set found to true
+                        exit repeat
+                    end if
+                end repeat
+                if not found then return "ALREADY_CLOSED"
+                repeat with w in windows
+                    if ((id of w) as text) = winIdStr then return "CLOSE_BLOCKED"
+                end repeat
+                return "WINDOW_CLOSED"
+            end tell
+        end run
+        """#
+    }
+
+    public static func listWindowTabsScript() -> String {
+        #"""
+        on run argv
+            set winIdStr to item 1 of argv
+            tell application "Google Chrome"
+                set found to false
+                set outStr to ""
+                repeat with w in windows
+                    if ((id of w) as text) = winIdStr then
+                        set found to true
+                        repeat with t in tabs of w
+                            set tidText to (id of t) as text
+                            if outStr is "" then
+                                set outStr to tidText
+                            else
+                                set outStr to outStr & "," & tidText
+                            end if
+                        end repeat
+                        exit repeat
+                    end if
+                end repeat
+                if not found then return "ALREADY_CLOSED"
+                return outStr
+            end tell
+        end run
+        """#
+    }
+
     public func closeWindow(
         chromeWindowId: Int,
         ownedTabIds: Set<Int>,
@@ -1470,30 +1550,7 @@ public final class ChromeBridge {
             throw CUError(.invalidParams, "chrome_window_id must be >= 1.")
         }
         if allowUnowned {
-            let script = #"""
-            on run argv
-                set winIdStr to item 1 of argv
-                tell application "Google Chrome"
-                    set foundWin to missing value
-                    repeat with w in windows
-                        if ((id of w) as text) = winIdStr then
-                            set foundWin to w
-                            exit repeat
-                        end if
-                    end repeat
-                    if foundWin is missing value then return "ALREADY_CLOSED"
-                    try
-                        close foundWin
-                    on error
-                    end try
-                    repeat with w in windows
-                        if ((id of w) as text) = winIdStr then return "CLOSE_BLOCKED"
-                    end repeat
-                    return "WINDOW_CLOSED"
-                end tell
-            end run
-            """#
-            let res = try runAppleScript(script, args: [String(chromeWindowId)], timeoutSec: 4.0)
+            let res = try runAppleScript(ChromeBridge.closeWindowAllowUnownedScript(), args: [String(chromeWindowId)], timeoutSec: 4.0)
             if res.exitCode != 0 {
                 throw mapAppleScriptError(res.stderr)
             }
@@ -1510,32 +1567,7 @@ public final class ChromeBridge {
         }
 
         // Safe provenance mode: inspect all tabs in chromeWindowId; close ONLY owned tabs so user-added sibling tabs survive!
-        let listScript = #"""
-        on run argv
-            set winIdStr to item 1 of argv
-            tell application "Google Chrome"
-                set foundWin to missing value
-                repeat with w in windows
-                    if ((id of w) as text) = winIdStr then
-                        set foundWin to w
-                        exit repeat
-                    end if
-                end repeat
-                if foundWin is missing value then return "ALREADY_CLOSED"
-                set tIds to id of tabs of foundWin
-                set outStr to ""
-                repeat with tid in tIds
-                    if outStr is "" then
-                        set outStr to (tid as text)
-                    else
-                        set outStr to outStr & "," & (tid as text)
-                    end if
-                end repeat
-                return outStr
-            end tell
-        end run
-        """#
-        let listRes = try runAppleScript(listScript, args: [String(chromeWindowId)], timeoutSec: 4.0)
+        let listRes = try runAppleScript(ChromeBridge.listWindowTabsScript(), args: [String(chromeWindowId)], timeoutSec: 4.0)
         if listRes.exitCode != 0 {
             throw mapAppleScriptError(listRes.stderr)
         }
@@ -1979,6 +2011,8 @@ public final class ChromeBridge {
                         set t to tab tIdx of targetWin
                     end if
                 end if
+                set matchedWinId to (id of targetWin) as text
+                set matchedTabId to (id of t) as text
                 set u to URL of t
                 set rawTtl to title of t
                 set us to character id 31
@@ -2005,9 +2039,21 @@ public final class ChromeBridge {
                         end if
                     end repeat
                 end ignoring
+                set reFound to false
+                repeat with w in windows
+                    repeat with tItem in tabs of w
+                        if ((id of tItem) as text) = matchedTabId then
+                            set t to tItem
+                            set reFound to true
+                            exit repeat
+                        end if
+                    end repeat
+                    if reFound then exit repeat
+                end repeat
+                if not reFound then error "Chrome tab vanished before JS execution."
                 set jsOut to execute t javascript jsCode
                 if jsOut is missing value then set jsOut to ""
-                return "OK" & us & ((id of targetWin) as text) & us & ((id of t) as text) & us & u & us & ttl & us & jsOut
+                return "OK" & us & matchedWinId & us & matchedTabId & us & u & us & ttl & us & jsOut
             end tell
         end run
         """
@@ -2431,6 +2477,8 @@ public final class ChromeBridge {
                         set t to tab tIdx of targetWin
                     end if
                 end if
+                set matchedWinId to (id of targetWin) as text
+                set matchedTabId to (id of t) as text
                 set u to URL of t
                 set rawTtl to title of t
                 set us to character id 31
@@ -2457,9 +2505,21 @@ public final class ChromeBridge {
                         end if
                     end repeat
                 end ignoring
+                set reFound to false
+                repeat with w in windows
+                    repeat with tItem in tabs of w
+                        if ((id of tItem) as text) = matchedTabId then
+                            set t to tItem
+                            set reFound to true
+                            exit repeat
+                        end if
+                    end repeat
+                    if reFound then exit repeat
+                end repeat
+                if not reFound then error "Chrome tab vanished before JS execution."
                 set jsOut to execute t javascript jsCode
                 if jsOut is missing value then set jsOut to ""
-                return "OK" & us & ((id of targetWin) as text) & us & ((id of t) as text) & us & u & us & ttl & us & jsOut
+                return "OK" & us & matchedWinId & us & matchedTabId & us & u & us & ttl & us & jsOut
             end tell
         end run
         """

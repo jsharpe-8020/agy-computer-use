@@ -144,7 +144,10 @@ public final class CUSession {
 
     private let stateLock = NSLock()
     private let cleanupLock = NSLock()
-    private var cleanupCompleted = false
+    private let chromeCleanupLock = NSLock()
+    private var cleanupStarted = false
+    private let cleanupDoneGroup = DispatchGroup()
+    public var onShutdownCleanupHook: (() -> Void)?
     private var epoch: Int = 0
     private var lastSnapshot: AXSnapshot?
     private var imageTransforms: [String: ImageTransform] = [:]
@@ -202,16 +205,31 @@ public final class CUSession {
         }
     }
 
+    /// Decide whether a tab close should skip if the user is actively viewing the tab.
+    /// Implicit background/exit cleanups always guard active user-viewed tabs.
+    public static func shouldCheckUserViewing(
+        openedInForeground: Bool,
+        implicitCleanup: Bool,
+        force: Bool = false
+    ) -> Bool {
+        if force { return false }
+        if implicitCleanup { return true }
+        return !openedInForeground
+    }
+
     private func reapIdleEphemeralTabs() {
+        chromeCleanupLock.lock()
+        defer { chromeCleanupLock.unlock() }
+        let isCleaning = cleanupLock.withLock { cleanupStarted }
         let hardKilled = stateLock.withLock { sessionReleasedByHardKill || input.watchdog.isHardKilled }
-        guard !hardKilled, tabIdleTTLSeconds > 0 else { return }
+        guard !isCleaning, !hardKilled, tabIdleTTLSeconds > 0 else { return }
         let stale = ownedResources.idleEphemeralUnpinnedChromeTabs(olderThan: tabIdleTTLSeconds)
         guard !stale.isEmpty else { return }
         let batch = stale.map {
             (
                 tabId: $0.tabId,
                 expectedHost: ChromeBridge.expectedHostForClose(initialURL: $0.initialURL, lastAgentURL: $0.lastAgentURL),
-                checkUserViewing: !$0.openedInForeground
+                checkUserViewing: CUSession.shouldCheckUserViewing(openedInForeground: $0.openedInForeground, implicitCleanup: true)
             )
         }
         guard let results = try? chromeBridge.closeOwnedTabsBatch(batch, timeoutSec: 2.5) else { return }
@@ -235,23 +253,23 @@ public final class CUSession {
 
     /// Deterministically and idempotently releases locks, restores AXEnhancedUserInterface/AXManualAccessibility,
     /// deletes captures, stops background threads, and optionally sweeps unpinned ephemeral Chrome tabs on clean EOF.
+    /// Concurrent callers wait until the first cleanup completes before returning (preventing premature `_exit(0)` on signals).
     public func shutdownCleanup(closeEphemeralTabs: Bool = false) {
         cleanupLock.lock()
-        if cleanupCompleted {
+        if cleanupStarted {
             cleanupLock.unlock()
+            cleanupDoneGroup.wait()
             return
         }
-        cleanupCompleted = true
+        cleanupStarted = true
+        cleanupDoneGroup.enter()
         cleanupLock.unlock()
+        defer { cleanupDoneGroup.leave() }
 
         stateLock.lock()
         let hardKilled = sessionReleasedByHardKill || input.watchdog.isHardKilled
         let pathsToDelete = sessionCapturePaths
         stateLock.unlock()
-
-        let ephemeralTabs = (closeEphemeralTabs && !hardKilled)
-            ? ownedResources.ephemeralUnpinnedChromeTabs()
-            : []
 
         tabReaperTimer?.cancel()
         tabReaperTimer = nil
@@ -263,17 +281,24 @@ public final class CUSession {
         eventObserver.stop()
         input.watchdog.stopTap()
 
-        if !ephemeralTabs.isEmpty {
-            let batch = ephemeralTabs.map {
-                (
-                    tabId: $0.tabId,
-                    expectedHost: ChromeBridge.expectedHostForClose(initialURL: $0.initialURL, lastAgentURL: $0.lastAgentURL),
-                    checkUserViewing: !$0.openedInForeground
-                )
-            }
-            if let results = try? chromeBridge.closeOwnedTabsBatch(batch, timeoutSec: 2.5) {
-                for r in results where r.status == "CLOSED" || r.status == "ALREADY_CLOSED" {
-                    ownedResources.removeChromeTab(tabId: r.tabId)
+        onShutdownCleanupHook?()
+
+        if closeEphemeralTabs && !hardKilled {
+            chromeCleanupLock.lock()
+            defer { chromeCleanupLock.unlock() }
+            let ephemeralTabs = ownedResources.ephemeralUnpinnedChromeTabs()
+            if !ephemeralTabs.isEmpty {
+                let batch = ephemeralTabs.map {
+                    (
+                        tabId: $0.tabId,
+                        expectedHost: ChromeBridge.expectedHostForClose(initialURL: $0.initialURL, lastAgentURL: $0.lastAgentURL),
+                        checkUserViewing: CUSession.shouldCheckUserViewing(openedInForeground: $0.openedInForeground, implicitCleanup: true)
+                    )
+                }
+                if let results = try? chromeBridge.closeOwnedTabsBatch(batch, timeoutSec: 2.5) {
+                    for r in results where r.status == "CLOSED" || r.status == "ALREADY_CLOSED" {
+                        ownedResources.removeChromeTab(tabId: r.tabId)
+                    }
                 }
             }
         }
@@ -928,22 +953,26 @@ public final class CUSession {
                 input.watchdog.markSyntheticEvent()
             } else {
                 try requireForegroundAccess(for: "cu_click CGEvent fallback")
-                try verifyWindowGeometryUnchanged(scope: scope, beforeSnap: beforeSnap)
-                let pt = node.frame.center
-                try validatePointInWindow(pt, windowFrame: scope.descriptor.frame)
+                let liveFrame = try verifyWindowGeometryUnchanged(scope: scope, beforeSnap: beforeSnap)
+                let effectiveFrame = liveFrame ?? scope.descriptor.frame
+                let pt = CUSession.translatedPoint(node.frame.center, snapshotWindowFrame: beforeSnap.windowFrame, liveWindowFrame: liveFrame)
+                try validatePointInWindow(pt, windowFrame: effectiveFrame)
                 try input.ensureFocusedForHID(pid: scope.descriptor.pid, axWindow: scope.axWindow)
                 try input.click(at: pt, button: button, count: count, modifiers: modFlags, restoreCursor: true)
                 method = "cgevent_at_ref"
             }
         } else {
             try requireForegroundAccess(for: "cu_click pixel coordinates")
-            try verifyWindowGeometryUnchanged(scope: scope, beforeSnap: beforeSnap)
-            let pt = try resolvePixelTarget(args: args, prefix: "", scope: scope)
-            try validatePointInWindow(pt, windowFrame: scope.descriptor.frame)
+            let liveFrame = try verifyWindowGeometryUnchanged(scope: scope, beforeSnap: beforeSnap)
+            let effectiveFrame = liveFrame ?? scope.descriptor.frame
+            let isRelative = (args["relative"] as? Bool) == true
+            let rawPt = try resolvePixelTarget(args: args, prefix: "", scope: scope, windowFrameOverride: effectiveFrame)
+            let pt = isRelative ? rawPt : CUSession.translatedPoint(rawPt, snapshotWindowFrame: beforeSnap.windowFrame, liveWindowFrame: liveFrame)
+            try validatePointInWindow(pt, windowFrame: effectiveFrame)
             resolvedTarget = "point(\(Int(pt.x.rounded())),\(Int(pt.y.rounded())))"
             try input.ensureFocusedForHID(pid: scope.descriptor.pid, axWindow: scope.axWindow)
             try input.click(at: pt, button: button, count: count, modifiers: modFlags, restoreCursor: true)
-            method = ((args["relative"] as? Bool) == true) ? "cgevent_relative" : "cgevent_pixel"
+            method = isRelative ? "cgevent_relative" : "cgevent_pixel"
         }
 
         let obsWait = waitViaObserver(since: obsSeq, timeoutMs: 12)
@@ -1189,24 +1218,29 @@ public final class CUSession {
         let epochBefore = currentEpoch()
         let obsSeq = eventObserver.currentSequence()
 
+        let liveFrame = try verifyWindowGeometryUnchanged(scope: scope, beforeSnap: beforeSnap)
+        let effectiveFrame = liveFrame ?? scope.descriptor.frame
+
         let point: GlobalPoint
         let targetDesc: String
         if let ref = args["ref"] as? String {
             let (node, _) = try resolveRef(ref, in: beforeSnap)
-            point = node.frame.center
+            point = CUSession.translatedPoint(node.frame.center, snapshotWindowFrame: beforeSnap.windowFrame, liveWindowFrame: liveFrame)
             targetDesc = "\(ref) center"
         } else if args["image_id"] != nil || ((args["relative"] as? Bool) == true) {
-            point = try resolvePixelTarget(args: args, prefix: "", scope: scope)
-            targetDesc = ((args["relative"] as? Bool) == true) ? "relative_point" : "image_point"
+            let isRelative = (args["relative"] as? Bool) == true
+            let rawPt = try resolvePixelTarget(args: args, prefix: "", scope: scope, windowFrameOverride: effectiveFrame)
+            point = isRelative ? rawPt : CUSession.translatedPoint(rawPt, snapshotWindowFrame: beforeSnap.windowFrame, liveWindowFrame: liveFrame)
+            targetDesc = isRelative ? "relative_point" : "image_point"
         } else if let xNum = args["x"] as? NSNumber, let yNum = args["y"] as? NSNumber {
             point = CoordinateSpace.globalPoint(x: xNum.doubleValue, y: yNum.doubleValue)
             targetDesc = "global_point(\(Int(point.x)),\(Int(point.y)))"
         } else {
-            point = scope.descriptor.frame.center
+            point = effectiveFrame.center
             targetDesc = "window_center"
         }
 
-        try validatePointInWindow(point, windowFrame: scope.descriptor.frame)
+        try validatePointInWindow(point, windowFrame: effectiveFrame)
         let method: String
         if scopedBackground {
             try input.scrollBackground(pid: scope.descriptor.pid, dx: dx, dy: dy, at: point)
@@ -1244,25 +1278,32 @@ public final class CUSession {
         let epochBefore = currentEpoch()
         let obsSeq = eventObserver.currentSequence()
 
+        try requireForegroundAccess(for: "cu_drag")
+        let liveFrame = try verifyWindowGeometryUnchanged(scope: scope, beforeSnap: beforeSnap)
+        let effectiveFrame = liveFrame ?? scope.descriptor.frame
+        let isRelative = (args["relative"] as? Bool) == true
+
         let fromPt: GlobalPoint
         if let ref = args["from_ref"] as? String {
-            fromPt = try resolveRef(ref, in: beforeSnap).node.frame.center
+            let rawPt = try resolveRef(ref, in: beforeSnap).node.frame.center
+            fromPt = CUSession.translatedPoint(rawPt, snapshotWindowFrame: beforeSnap.windowFrame, liveWindowFrame: liveFrame)
         } else {
-            fromPt = try resolvePixelTarget(args: args, prefix: "from_", scope: scope)
+            let rawPt = try resolvePixelTarget(args: args, prefix: "from_", scope: scope, windowFrameOverride: effectiveFrame)
+            fromPt = isRelative ? rawPt : CUSession.translatedPoint(rawPt, snapshotWindowFrame: beforeSnap.windowFrame, liveWindowFrame: liveFrame)
         }
 
         let toPt: GlobalPoint
         if let ref = args["to_ref"] as? String {
-            toPt = try resolveRef(ref, in: beforeSnap).node.frame.center
+            let rawPt = try resolveRef(ref, in: beforeSnap).node.frame.center
+            toPt = CUSession.translatedPoint(rawPt, snapshotWindowFrame: beforeSnap.windowFrame, liveWindowFrame: liveFrame)
         } else {
-            toPt = try resolvePixelTarget(args: args, prefix: "to_", scope: scope)
+            let rawPt = try resolvePixelTarget(args: args, prefix: "to_", scope: scope, windowFrameOverride: effectiveFrame)
+            toPt = isRelative ? rawPt : CUSession.translatedPoint(rawPt, snapshotWindowFrame: beforeSnap.windowFrame, liveWindowFrame: liveFrame)
         }
 
-        try validatePointInWindow(fromPt, windowFrame: scope.descriptor.frame)
-        try validatePointInWindow(toPt, windowFrame: scope.descriptor.frame)
+        try validatePointInWindow(fromPt, windowFrame: effectiveFrame)
+        try validatePointInWindow(toPt, windowFrame: effectiveFrame)
 
-        try requireForegroundAccess(for: "cu_drag")
-        try verifyWindowGeometryUnchanged(scope: scope, beforeSnap: beforeSnap)
         try input.ensureFocusedForHID(pid: scope.descriptor.pid, axWindow: scope.axWindow)
         try input.drag(from: fromPt, to: toPt, durationMs: durationMs, restoreCursor: true)
 
@@ -1410,7 +1451,14 @@ public final class CUSession {
         "log_out", "restart", "shut_down", "sleep_now", "erase"
     ]
 
-    private func runOsascriptSimple(_ script: String) throws -> String {
+    private static let knownSystemActions: Set<String> = [
+        "volume_get", "volume_up", "volume_down", "volume_set", "mute_toggle",
+        "dark_mode_get", "dark_mode_toggle", "dark_mode_set",
+        "play_pause", "next_track", "previous_track",
+        "log_out", "restart", "shut_down", "sleep_now", "erase"
+    ]
+
+    public static func runOsascriptSimple(_ script: String, timeoutSec: TimeInterval = 4.0) throws -> String {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         proc.arguments = ["-e", script]
@@ -1418,10 +1466,39 @@ public final class CUSession {
         let errPipe = Pipe()
         proc.standardOutput = outPipe
         proc.standardError = errPipe
+
+        let doneSem = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in doneSem.signal() }
+
+        var outData = Data()
+        var errData = Data()
+        let drainGroup = DispatchGroup()
+        drainGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            drainGroup.leave()
+        }
+        drainGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            drainGroup.leave()
+        }
+
         try proc.run()
-        proc.waitUntilExit()
-        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        let waitRes = doneSem.wait(timeout: .now() + timeoutSec)
+        if waitRes == .timedOut {
+            proc.terminate()
+            if doneSem.wait(timeout: .now() + 0.2) == .timedOut && proc.isRunning {
+                kill(proc.processIdentifier, SIGKILL)
+                _ = doneSem.wait(timeout: .now() + 0.2)
+            }
+            _ = drainGroup.wait(timeout: .now() + 0.5)
+            throw CUError(
+                .actionFailed,
+                "cu_system osascript timed out after \(timeoutSec)s (a macOS Automation prompt may be waiting or System Events is unresponsive)."
+            )
+        }
+        drainGroup.wait()
         guard proc.terminationStatus == 0 else {
             let errMsg = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "osascript error"
             throw CUError(.actionFailed, "cu_system command failed: \(errMsg)")
@@ -1454,6 +1531,30 @@ public final class CUSession {
         }
     }
 
+    private static func parseVolumeValue(_ raw: Any?) throws -> Int {
+        if let str = raw as? String, let v = Int(str.trimmingCharacters(in: .whitespacesAndNewlines)), (0...100).contains(v) {
+            return v
+        }
+        if let num = raw as? NSNumber,
+           CFGetTypeID(num) != CFBooleanGetTypeID(),
+           floor(num.doubleValue) == num.doubleValue {
+            let v = num.intValue
+            if (0...100).contains(v) {
+                return v
+            }
+        }
+        throw CUError(.invalidParams, "volume_set requires 'value' integer (or numeric string) in 0..100.")
+    }
+
+    private static func parseDarkModeValue(_ raw: Any?) throws -> Bool {
+        if let b = raw as? Bool { return b }
+        if let str = (raw as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            if str == "on" || str == "true" { return true }
+            if str == "off" || str == "false" { return false }
+        }
+        throw CUError(.invalidParams, "dark_mode_set requires value 'on' or 'off'.")
+    }
+
     private func handleSystem(_ args: [String: Any]) throws -> ToolResponse {
         try checkKillLatch(for: "cu_system")
         guard let action = (args["action"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
@@ -1462,12 +1563,34 @@ public final class CUSession {
         }
         let dryRun = (args["dry_run"] as? Bool) ?? false
 
+        guard CUSession.knownSystemActions.contains(action) else {
+            throw CUError(.invalidParams, "Unsupported cu_system action '\(action)'.")
+        }
+
         if CUSession.finalSystemActions.contains(action) {
+            if dryRun {
+                return ToolResponse(payload: [
+                    "ok": true,
+                    "dry_run": true,
+                    "action": action,
+                    "risk_tier": SecurityPolicy.ActionRiskTier.final.rawValue,
+                    "would_block": true,
+                    "block_code": CUErrorCode.confirmRequired.rawValue
+                ])
+            }
             throw CUError(
                 .confirmRequired,
                 "System action '\(action)' is classified as final-tier (irreversible or ends your session) and requires explicit human approval.",
                 details: ["action": action, "risk_tier": SecurityPolicy.ActionRiskTier.final.rawValue]
             )
+        }
+
+        var validatedVolume: Int?
+        var validatedDarkMode: Bool?
+        if action == "volume_set" {
+            validatedVolume = try CUSession.parseVolumeValue(args["value"])
+        } else if action == "dark_mode_set" {
+            validatedDarkMode = try CUSession.parseDarkModeValue(args["value"])
         }
 
         let isLook = (action == "volume_get" || action == "dark_mode_get")
@@ -1485,29 +1608,23 @@ public final class CUSession {
         var resultText = ""
         switch action {
         case "volume_get":
-            resultText = try runOsascriptSimple("output volume of (get volume settings)")
+            resultText = try CUSession.runOsascriptSimple("output volume of (get volume settings)")
         case "volume_up":
-            resultText = try runOsascriptSimple("set v to (output volume of (get volume settings)) + 10\nif v > 100 then set v to 100\nset volume output volume v\nreturn v")
+            resultText = try CUSession.runOsascriptSimple("set v to (output volume of (get volume settings)) + 10\nif v > 100 then set v to 100\nset volume output volume v\nreturn v")
         case "volume_down":
-            resultText = try runOsascriptSimple("set v to (output volume of (get volume settings)) - 10\nif v < 0 then set v to 0\nset volume output volume v\nreturn v")
+            resultText = try CUSession.runOsascriptSimple("set v to (output volume of (get volume settings)) - 10\nif v < 0 then set v to 0\nset volume output volume v\nreturn v")
         case "volume_set":
-            guard let valStr = args["value"] as? String, let v = Int(valStr), v >= 0, v <= 100 else {
-                throw CUError(.invalidParams, "volume_set requires 'value' integer string in 0..100.")
-            }
-            resultText = try runOsascriptSimple("set volume output volume \(v)\nreturn \(v)")
+            let v = validatedVolume!
+            resultText = try CUSession.runOsascriptSimple("set volume output volume \(v)\nreturn \(v)")
         case "mute_toggle":
-            resultText = try runOsascriptSimple("set m to output muted of (get volume settings)\nset volume output muted (not m)\nreturn (not m)")
+            resultText = try CUSession.runOsascriptSimple("set m to output muted of (get volume settings)\nset volume output muted (not m)\nreturn (not m)")
         case "dark_mode_get":
-            resultText = try runOsascriptSimple("tell application \"System Events\" to tell appearance preferences to return dark mode")
+            resultText = try CUSession.runOsascriptSimple("tell application \"System Events\" to tell appearance preferences to return dark mode")
         case "dark_mode_toggle":
-            resultText = try runOsascriptSimple("tell application \"System Events\" to tell appearance preferences\nset dark mode to not dark mode\nreturn dark mode\nend tell")
+            resultText = try CUSession.runOsascriptSimple("tell application \"System Events\" to tell appearance preferences\nset dark mode to not dark mode\nreturn dark mode\nend tell")
         case "dark_mode_set":
-            let v = ((args["value"] as? String) ?? "").lowercased()
-            guard v == "on" || v == "off" || v == "true" || v == "false" else {
-                throw CUError(.invalidParams, "dark_mode_set requires value 'on' or 'off'.")
-            }
-            let b = (v == "on" || v == "true") ? "true" : "false"
-            resultText = try runOsascriptSimple("tell application \"System Events\" to tell appearance preferences\nset dark mode to \(b)\nreturn dark mode\nend tell")
+            let b = validatedDarkMode! ? "true" : "false"
+            resultText = try CUSession.runOsascriptSimple("tell application \"System Events\" to tell appearance preferences\nset dark mode to \(b)\nreturn dark mode\nend tell")
         case "play_pause":
             try postMediaKey(keyType: 16)
             resultText = "media_play_pause_sent"
@@ -1597,10 +1714,13 @@ public final class CUSession {
                         (
                             tabId: $0.tabId,
                             expectedHost: ChromeBridge.expectedHostForClose(initialURL: $0.initialURL, lastAgentURL: $0.lastAgentURL),
-                            checkUserViewing: !$0.openedInForeground
+                            checkUserViewing: CUSession.shouldCheckUserViewing(openedInForeground: $0.openedInForeground, implicitCleanup: false)
                         )
                     }
-                    if let results = try? chromeBridge.closeOwnedTabsBatch(batch, timeoutSec: 2.5) {
+                    let batchResults = chromeCleanupLock.withLock {
+                        try? chromeBridge.closeOwnedTabsBatch(batch, timeoutSec: 2.5)
+                    }
+                    if let results = batchResults {
                         for res in results {
                             switch res.status {
                             case "CLOSED", "ALREADY_CLOSED":
@@ -2118,10 +2238,28 @@ public final class CUSession {
         }
     }
 
+    /// Translate a snapshot-space point by any pure window-origin shift between `snapshotWindowFrame` and `liveWindowFrame`.
+    public static func translatedPoint(
+        _ point: GlobalPoint,
+        snapshotWindowFrame: GlobalRect,
+        liveWindowFrame: GlobalRect?
+    ) -> GlobalPoint {
+        guard let live = liveWindowFrame,
+              snapshotWindowFrame.width > 0, snapshotWindowFrame.height > 0,
+              live.width > 0, live.height > 0 else {
+            return point
+        }
+        return GlobalPoint(
+            x: point.x + (live.x - snapshotWindowFrame.x),
+            y: point.y + (live.y - snapshotWindowFrame.y)
+        )
+    }
+
+    @discardableResult
     private func verifyWindowGeometryUnchanged(
         scope: (descriptor: WindowDescriptor, axWindow: AXUIElement),
         beforeSnap: AXSnapshot
-    ) throws {
+    ) throws -> GlobalRect? {
         let liveAX = ax.copyFrame(scope.axWindow)
         let liveSrv = ax.liveWindowServerBounds(scope.descriptor.windowId)
         try CUSession.validateWindowGeometry(
@@ -2129,6 +2267,7 @@ public final class CUSession {
             liveAXFrame: liveAX,
             liveServerFrame: liveSrv
         )
+        return liveAX
     }
 
     /// Map normalized 0..999 thousandths of window bounds to a GlobalPoint without requiring a screenshot image_id.
@@ -2152,15 +2291,17 @@ public final class CUSession {
     private func resolvePixelTarget(
         args: [String: Any],
         prefix: String,
-        scope: (descriptor: WindowDescriptor, axWindow: AXUIElement)
+        scope: (descriptor: WindowDescriptor, axWindow: AXUIElement),
+        windowFrameOverride: GlobalRect? = nil
     ) throws -> GlobalPoint {
+        let effectiveFrame = windowFrameOverride ?? scope.descriptor.frame
         if ((args["relative"] as? Bool) == true),
            let xNum = args["\(prefix)x"] as? NSNumber,
            let yNum = args["\(prefix)y"] as? NSNumber {
             return try CUSession.resolveRelativePoint(
                 rx: xNum.doubleValue,
                 ry: yNum.doubleValue,
-                windowFrame: scope.descriptor.frame
+                windowFrame: effectiveFrame
             )
         }
         guard let imageId = args["\(prefix)image_id"] as? String,
@@ -2326,6 +2467,18 @@ public final class CUSession {
         let allowUnowned = (args["allow_unowned"] as? Bool) ?? false
         let forceClose = (args["force"] as? Bool) ?? false
 
+        let inFlightTid: Int? = (tabTargetedActions.contains(action) ? tabId : nil)
+        if let inFlightTid {
+            ownedResources.beginChromeTabWork(tabId: inFlightTid)
+        } else if let explicitTabId, (action == "focus_tab" || action == "close_tab"), ownedResources.isChromeTabOwned(explicitTabId) {
+            ownedResources.touchChromeTab(tabId: explicitTabId)
+        }
+        defer {
+            if let inFlightTid {
+                ownedResources.endChromeTabWork(tabId: inFlightTid)
+            }
+        }
+
         var out: [String: Any]
         switch action {
         case "tabs":
@@ -2463,7 +2616,11 @@ public final class CUSession {
             let closeRes = try chromeBridge.closeTab(
                 tabId: targetTid,
                 expectedHost: expectedHost,
-                checkUserViewing: !forceClose && !(ownedEntry?.openedInForeground ?? false),
+                checkUserViewing: CUSession.shouldCheckUserViewing(
+                    openedInForeground: ownedEntry?.openedInForeground ?? false,
+                    implicitCleanup: false,
+                    force: forceClose
+                ),
                 skipHostCheck: forceClose || allowUnowned
             )
             let isClosed = (closeRes.status == "CLOSED" || closeRes.status == "ALREADY_CLOSED")
@@ -2525,7 +2682,10 @@ public final class CUSession {
             if let closeRes = try? chromeBridge.closeTab(
                 tabId: targetTid,
                 expectedHost: expectedHost,
-                checkUserViewing: !ownedEntry.openedInForeground,
+                checkUserViewing: CUSession.shouldCheckUserViewing(
+                    openedInForeground: ownedEntry.openedInForeground,
+                    implicitCleanup: false
+                ),
                 skipHostCheck: false
             ) {
                 let isClosed = (closeRes.status == "CLOSED" || closeRes.status == "ALREADY_CLOSED")

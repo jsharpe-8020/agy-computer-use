@@ -21,12 +21,41 @@ public final class ScriptEngine {
         CUErrorCode.confirmRequired.rawValue
     ]
 
+    public static let defaultMaxLeakedWorkers = 4
+
     private let lock = NSLock()
     private let execLock = NSLock()
+    private let maxLeakedWorkers: Int
+    private var activeTimedOutWorkers: Int = 0
     private var context: JSContext?
     private var needsReset = false
     private let watchdog: EventTapWatchdog
     private let invoker: ToolInvoker
+
+    private final class WorkerBox {
+        private let stateLock = NSLock()
+        var timedOut = false
+
+        func markTimedOut() -> Bool {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            if timedOut { return false }
+            timedOut = true
+            return true
+        }
+
+        func isTimedOut() -> Bool {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return timedOut
+        }
+    }
+
+    public var leakedWorkerCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeTimedOutWorkers
+    }
 
     private final class RunState {
         private let stateLock = NSLock()
@@ -110,9 +139,14 @@ public final class ScriptEngine {
 
     private var activeRun: RunState?
 
-    public init(watchdog: EventTapWatchdog, invoker: @escaping ToolInvoker) {
+    public init(
+        watchdog: EventTapWatchdog,
+        invoker: @escaping ToolInvoker,
+        maxLeakedWorkers: Int = ScriptEngine.defaultMaxLeakedWorkers
+    ) {
         self.watchdog = watchdog
         self.invoker = invoker
+        self.maxLeakedWorkers = max(1, maxLeakedWorkers)
     }
 
     public func reset() {
@@ -345,6 +379,15 @@ public final class ScriptEngine {
         let clampedCalls = max(1, min(200, maxCalls))
 
         lock.lock()
+        if activeTimedOutWorkers >= maxLeakedWorkers {
+            let count = activeTimedOutWorkers
+            lock.unlock()
+            throw CUError(
+                .scriptTimeout,
+                "cu_script blocked: \(count) prior timed-out JS worker thread(s) are still running. Wait for them to exit or restart the MCP process.",
+                details: ["leaked_worker_count": count, "max_leaked_workers": maxLeakedWorkers]
+            )
+        }
         if resetBefore {
             context = nil
             needsReset = false
@@ -365,13 +408,22 @@ public final class ScriptEngine {
 
         let t0 = ContinuousClock.now
         let sem = DispatchSemaphore(value: 0)
+        let workerBox = WorkerBox()
         var capturedValue: Any = NSNull()
         var capturedException: String?
         let wrapped = "(function() {\n\(code)\n})()"
 
-        let worker = Thread {
+        let worker = Thread { [weak self] in
             ctx.exception = nil
             let res = ctx.evaluateScript(wrapped)
+            if workerBox.isTimedOut() {
+                if let self {
+                    self.lock.lock()
+                    self.activeTimedOutWorkers = max(0, self.activeTimedOutWorkers - 1)
+                    self.lock.unlock()
+                }
+                return
+            }
             if let exc = ctx.exception {
                 capturedException = exc.toString() ?? "JavaScript execution error"
                 ctx.exception = nil
@@ -395,8 +447,12 @@ public final class ScriptEngine {
         if waitResult == .timedOut {
             run.setCancelled()
             lock.lock()
+            if workerBox.markTimedOut() {
+                activeTimedOutWorkers += 1
+            }
             needsReset = true
             context = nil
+            let leakedCount = activeTimedOutWorkers
             lock.unlock()
             let snap = run.snapshot()
             throw CUError(
@@ -405,7 +461,8 @@ public final class ScriptEngine {
                 details: [
                     "calls_executed": snap.calls,
                     "tool_trace": snap.trace,
-                    "wall_ms": wallMs
+                    "wall_ms": wallMs,
+                    "leaked_worker_count": leakedCount
                 ]
             )
         }

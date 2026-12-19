@@ -61,7 +61,8 @@ def main():
     # --- Flow A: new_tab -> omitted tab_id eval -> cu_release ---
     c1 = MCPClient()
     init = c1.call("initialize", {"protocolVersion": "2024-11-05"})["result"]
-    assert init["serverInfo"]["version"] == "2.4.0", init
+    ver = tuple(int(p) for p in init["serverInfo"]["version"].split(".")[:3])
+    assert ver >= (2, 4, 0), init
 
     tools = c1.call("tools/list", {})["result"]["tools"]
     by_name = {t["name"]: t["inputSchema"]["properties"] for t in tools}

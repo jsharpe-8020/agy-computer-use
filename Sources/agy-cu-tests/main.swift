@@ -1275,7 +1275,9 @@ private func runV24LifecycleAndHardeningTests() async {
         ("atomicJS", ChromeBridge.atomicJSScript()),
         ("atomicJSFile", ChromeBridge.atomicJSFileScript()),
         ("closeTab", ChromeBridge.closeTabScript()),
-        ("closeTabsBatch", ChromeBridge.closeTabsBatchScript())
+        ("closeTabsBatch", ChromeBridge.closeTabsBatchScript()),
+        ("closeWindowAllowUnowned", ChromeBridge.closeWindowAllowUnownedScript()),
+        ("listWindowTabs", ChromeBridge.listWindowTabsScript())
     ]
     var allCompiled = true
     var failedScriptName = ""
@@ -1318,7 +1320,7 @@ private func runV24LifecycleAndHardeningTests() async {
     check(
         ajs.contains("set AppleScript's text item delimiters to us") &&
         afjs.contains("set AppleScript's text item delimiters to us") &&
-        ajs.contains("return \"OK\" & us & ((id of targetWin) as text) & us & ((id of t) as text) & us & u & us & ttl & us & jsOut"),
+        ajs.contains("return \"OK\" & us & matchedWinId & us & matchedTabId & us & u & us & ttl & us & jsOut"),
         "atomicJS/atomicJSFile sanitize delimiter bytes in title and emit trusted IDs/URL first"
     )
 
@@ -1760,6 +1762,216 @@ func runV251ReviewFixTests() async {
     )
 }
 
+func runV252HardeningTests() async {
+    let tmpDir = "/private/tmp/agy-cu-v252-hardening-\(getpid())"
+    try? FileManager.default.createDirectory(atPath: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(atPath: tmpDir) }
+
+    // #2 Remaining AppleScript ID-pinning & per-iteration frontActiveId refresh
+    let closeSingle = ChromeBridge.closeTabScript()
+    let closeSingleReResolve = closeSingle.range(of: "set closedAttempted to false")?.lowerBound
+    check(
+        closeSingle.contains("set matchedWinId to wIdCandidate") &&
+        closeSingleReResolve != nil &&
+        !closeSingle.contains("close foundTab"),
+        "#2 closeTabScript pins matchedWinId and re-resolves by ID before close"
+    )
+
+    let closeBatch = ChromeBridge.closeTabsBatchScript()
+    let loopStart = closeBatch.range(of: "repeat with pairStr in argv")?.lowerBound
+    let frontActivePos = closeBatch.range(of: "set frontActiveId to \"\"")?.lowerBound
+    check(
+        loopStart != nil && frontActivePos != nil && frontActivePos! > loopStart! &&
+        !closeBatch.contains("close foundTab"),
+        "#2 closeTabsBatchScript refreshes frontActiveId inside loop and re-resolves by ID"
+    )
+
+    let closeWinUnowned = ChromeBridge.closeWindowAllowUnownedScript()
+    let listWinTabs = ChromeBridge.listWindowTabsScript()
+    check(
+        closeWinUnowned.contains("if ((id of w) as text) = winIdStr then") && !closeWinUnowned.contains("foundWin") &&
+        listWinTabs.contains("if ((id of w) as text) = winIdStr then") && !listWinTabs.contains("foundWin"),
+        "#2 closeWindowAllowUnownedScript and listWindowTabsScript avoid stale foundWin references"
+    )
+
+    let ajs = ChromeBridge.atomicJSScript()
+    let ajsf = ChromeBridge.atomicJSFileScript()
+    check(
+        ajs.contains("set matchedWinId to (id of targetWin) as text") &&
+        ajs.contains("((id of tItem) as text) = matchedTabId") &&
+        ajs.contains("matchedWinId & us & matchedTabId") &&
+        ajsf.contains("set matchedWinId to (id of targetWin) as text") &&
+        ajsf.contains("((id of tItem) as text) = matchedTabId") &&
+        ajsf.contains("matchedWinId & us & matchedTabId"),
+        "#2 atomicJSScript and atomicJSFileScript pin IDs and re-resolve before execute"
+    )
+
+    // #4 Runaway JSC worker thread cap
+    let cappedEngine = ScriptEngine(
+        watchdog: EventTapWatchdog(),
+        invoker: { _, _ in (["ok": true], false) },
+        maxLeakedWorkers: 1
+    )
+    var firstTimedOut = false
+    do {
+        _ = try cappedEngine.execute(
+            code: "var end = Date.now() + 260; while (Date.now() < end) {} return 1;",
+            timeoutMs: 100
+        )
+    } catch let err as CUError {
+        firstTimedOut = (err.code == .scriptTimeout)
+    } catch {}
+    let leakedAfterFirst = cappedEngine.leakedWorkerCount
+    var secondBlockedByCap = false
+    do {
+        _ = try cappedEngine.execute(code: "return 2;", timeoutMs: 500)
+    } catch let err as CUError {
+        secondBlockedByCap = (err.code == .scriptTimeout && err.message.contains("still running"))
+    } catch {}
+    try? await Task.sleep(nanoseconds: 350_000_000)
+    let leakedAfterExit = cappedEngine.leakedWorkerCount
+    var thirdSucceeded = false
+    if let res = try? cappedEngine.execute(code: "return 3;", timeoutMs: 500) {
+        thirdSucceeded = ((res["result"] as? Int) == 3)
+    }
+    check(
+        firstTimedOut && leakedAfterFirst == 1 && secondBlockedByCap && leakedAfterExit == 0 && thirdSucceeded,
+        "#4 ScriptEngine caps runaway timed-out workers and recovers once thread exits"
+    )
+
+    // #5 In-flight Chrome tab protection in OwnedResources
+    let ledger = OwnedResources()
+    ledger.recordChromeTab(tabId: 901, chromeWindowId: 90, createdWindow: false, initialURL: "https://example.com", ephemeral: true)
+    ledger.beginChromeTabWork(tabId: 901)
+    let skippedWhileInFlight = ledger.idleEphemeralUnpinnedChromeTabs(olderThan: 0, now: Date().addingTimeInterval(3600))
+    ledger.endChromeTabWork(tabId: 901)
+    let eligibleAfterEnd = ledger.idleEphemeralUnpinnedChromeTabs(olderThan: 0, now: Date().addingTimeInterval(3600))
+    check(
+        skippedWhileInFlight.isEmpty && eligibleAfterEnd.map(\.tabId) == [901],
+        "#5 OwnedResources excludes in-flight Chrome tabs from idle reaper until work ends"
+    )
+
+    // #6 shutdownCleanup blocks concurrent caller until first cleanup completes
+    func testShutdownCleanupWaits(lockPath: String) -> Bool {
+        let waitSess = CUSession(foregroundLockPath: lockPath, startEventTap: false)
+        let flagLock = NSLock()
+        var firstCompleted = false
+        var secondSawFirstComplete = false
+        waitSess.onShutdownCleanupHook = {
+            Thread.sleep(forTimeInterval: 0.15)
+            flagLock.lock()
+            firstCompleted = true
+            flagLock.unlock()
+        }
+        let grp = DispatchGroup()
+        grp.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            waitSess.shutdownCleanup(closeEphemeralTabs: false)
+            grp.leave()
+        }
+        Thread.sleep(forTimeInterval: 0.025)
+        grp.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            waitSess.shutdownCleanup(closeEphemeralTabs: false)
+            flagLock.lock()
+            secondSawFirstComplete = firstCompleted
+            flagLock.unlock()
+            grp.leave()
+        }
+        grp.wait()
+        return secondSawFirstComplete
+    }
+    check(
+        testShutdownCleanupWaits(lockPath: (tmpDir as NSString).appendingPathComponent("wait-fg.lock")),
+        "#6 shutdownCleanup waits for in-progress cleanup before returning"
+    )
+
+    // #7 translatedPoint adjusts snapshot coordinates by pure window origin shift
+    let shifted = CUSession.translatedPoint(
+        CoordinateSpace.globalPoint(x: 110, y: 220),
+        snapshotWindowFrame: CoordinateSpace.globalRect(x: 100, y: 200, width: 800, height: 600),
+        liveWindowFrame: CoordinateSpace.globalRect(x: 250, y: 150, width: 800, height: 600)
+    )
+    let unshiftedNil = CUSession.translatedPoint(
+        CoordinateSpace.globalPoint(x: 110, y: 220),
+        snapshotWindowFrame: CoordinateSpace.globalRect(x: 100, y: 200, width: 800, height: 600),
+        liveWindowFrame: nil
+    )
+    check(
+        abs(shifted.x - 260) < 0.01 && abs(shifted.y - 170) < 0.01 &&
+        abs(unshiftedNil.x - 110) < 0.01 && abs(unshiftedNil.y - 220) < 0.01,
+        "#7 translatedPoint shifts coordinates by pure window translation delta"
+    )
+
+    // #8 runOsascriptSimple timeout and normal execution
+    let t0 = Date()
+    var osaTimedOut = false
+    do {
+        _ = try CUSession.runOsascriptSimple("delay 2", timeoutSec: 0.25)
+    } catch {
+        osaTimedOut = true
+    }
+    let elapsed = Date().timeIntervalSince(t0)
+    let osaOk = (try? CUSession.runOsascriptSimple("return 42", timeoutSec: 2.0)) == "42"
+    check(osaTimedOut && elapsed < 1.2 && osaOk, "#8 runOsascriptSimple enforces timeout without hanging and returns normal output")
+
+    // #9 performAction advertised-only membership & AXDelete block
+    check(
+        AXEngine.resolveAdvertisedAction(named: "press", availableActions: ["AXPress"]) == "AXPress" &&
+        AXEngine.resolveAdvertisedAction(named: "AXCancel", availableActions: ["AXPress"]) == nil &&
+        AXEngine.resolveAdvertisedAction(named: "AXDelete", availableActions: ["AXDelete", "AXPress"]) == nil &&
+        AXEngine.resolveAdvertisedAction(named: "delete", availableActions: ["AXDelete"]) == nil,
+        "#9 resolveAdvertisedAction restricts to advertised actions and blocks AXDelete"
+    )
+
+    // #10 BFS clipRect exemption for overlay and menu roles
+    check(
+        AXEngine.shouldExemptFromClipRect(role: "AXMenu", pathTag: "root.0") &&
+        AXEngine.shouldExemptFromClipRect(role: "AXMenuItem", pathTag: "root.0") &&
+        AXEngine.shouldExemptFromClipRect(role: "AXSheet", pathTag: "root.0") &&
+        AXEngine.shouldExemptFromClipRect(role: "AXPopover", pathTag: "root.0") &&
+        AXEngine.shouldExemptFromClipRect(role: "AXDrawer", pathTag: "root.0") &&
+        AXEngine.shouldExemptFromClipRect(role: "AXGroup", pathTag: "menu.0.1") &&
+        !AXEngine.shouldExemptFromClipRect(role: "AXButton", pathTag: "root.0") &&
+        !AXEngine.shouldExemptFromClipRect(role: "AXStaticText", pathTag: "root.0"),
+        "#10 shouldExemptFromClipRect exempts overlays and menus while clipping ordinary controls"
+    )
+
+    // #11 cu_system dry_run validation (int value, invalid args) and final-tier contract
+    let sysSess = CUSession(foregroundLockPath: (tmpDir as NSString).appendingPathComponent("sys-fg.lock"), startEventTap: false)
+    let volIntDry = await sysSess.callTool(name: "cu_system", args: ["action": "volume_set", "value": 50, "dry_run": true])
+    let volOobDry = await sysSess.callTool(name: "cu_system", args: ["action": "volume_set", "value": 150, "dry_run": true])
+    let volMissingDry = await sysSess.callTool(name: "cu_system", args: ["action": "volume_set", "dry_run": true])
+    let darkBadDry = await sysSess.callTool(name: "cu_system", args: ["action": "dark_mode_set", "value": "maybe", "dry_run": true])
+    let bogusDry = await sysSess.callTool(name: "cu_system", args: ["action": "bogus", "dry_run": true])
+    let shutDownDry = await sysSess.callTool(name: "cu_system", args: ["action": "shut_down", "dry_run": true])
+    let shutDownLive = await sysSess.callTool(name: "cu_system", args: ["action": "shut_down"])
+    check(
+        !volIntDry.isError && (volIntDry.payload["dry_run"] as? Bool) == true &&
+        volOobDry.isError && (volOobDry.payload["error_code"] as? String) == CUErrorCode.invalidParams.rawValue &&
+        volMissingDry.isError && (volMissingDry.payload["error_code"] as? String) == CUErrorCode.invalidParams.rawValue &&
+        darkBadDry.isError && (darkBadDry.payload["error_code"] as? String) == CUErrorCode.invalidParams.rawValue &&
+        bogusDry.isError && (bogusDry.payload["error_code"] as? String) == CUErrorCode.invalidParams.rawValue &&
+        !shutDownDry.isError &&
+        (shutDownDry.payload["risk_tier"] as? String) == "final" &&
+        (shutDownDry.payload["would_block"] as? Bool) == true &&
+        (shutDownDry.payload["block_code"] as? String) == CUErrorCode.confirmRequired.rawValue &&
+        shutDownLive.isError &&
+        (shutDownLive.payload["error_code"] as? String) == CUErrorCode.confirmRequired.rawValue,
+        "#11 cu_system validates int/enum values on dry_run and classifies final tier without throwing on dry_run"
+    )
+
+    // #13 shouldCheckUserViewing policy
+    check(
+        CUSession.shouldCheckUserViewing(openedInForeground: true, implicitCleanup: true) == true &&
+        CUSession.shouldCheckUserViewing(openedInForeground: false, implicitCleanup: true) == true &&
+        CUSession.shouldCheckUserViewing(openedInForeground: true, implicitCleanup: false) == false &&
+        CUSession.shouldCheckUserViewing(openedInForeground: false, implicitCleanup: false) == true &&
+        CUSession.shouldCheckUserViewing(openedInForeground: false, implicitCleanup: true, force: true) == false,
+        "#13 shouldCheckUserViewing always protects active user tabs during implicit cleanup"
+    )
+}
+
 @main
 struct AgyCUTestsRunner {
     static func main() async {
@@ -1782,6 +1994,7 @@ struct AgyCUTestsRunner {
             runV25TabLifecycleTests()
             await runV251DeepSeekFrictionTests()
             await runV251ReviewFixTests()
+            await runV252HardeningTests()
         } catch {
             failedTests += 1
             print("UNEXPECTED ERROR: \(error)")

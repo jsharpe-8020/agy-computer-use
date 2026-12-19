@@ -107,6 +107,7 @@ public final class OwnedResources: @unchecked Sendable {
     private let lock = NSLock()
     private var chromeTabs: [Int: OwnedChromeTab] = [:]
     private var chromeTabOrder: [Int] = []
+    private var inFlightChromeTabIds: [Int: Int] = [:]
     private var appsByPid: [pid_t: OwnedAppRecord] = [:]
 
     public init() {}
@@ -206,6 +207,34 @@ public final class OwnedResources: @unchecked Sendable {
         }
     }
 
+    public func beginChromeTabWork(tabId: Int) {
+        guard tabId > 0 else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        inFlightChromeTabIds[tabId, default: 0] += 1
+        if var rec = chromeTabs[tabId] {
+            rec.lastTouchedAt = Date()
+            chromeTabs[tabId] = rec
+        }
+    }
+
+    public func endChromeTabWork(tabId: Int) {
+        guard tabId > 0 else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        if let count = inFlightChromeTabIds[tabId] {
+            if count <= 1 {
+                inFlightChromeTabIds.removeValue(forKey: tabId)
+            } else {
+                inFlightChromeTabIds[tabId] = count - 1
+            }
+        }
+        if var rec = chromeTabs[tabId] {
+            rec.lastTouchedAt = Date()
+            chromeTabs[tabId] = rec
+        }
+    }
+
     public func idleEphemeralUnpinnedChromeTabs(olderThan seconds: TimeInterval, now: Date = Date()) -> [OwnedChromeTab] {
         lock.lock()
         defer { lock.unlock() }
@@ -213,6 +242,7 @@ public final class OwnedResources: @unchecked Sendable {
             guard let t = chromeTabs[id],
                   t.ephemeral,
                   t.pinnedReason == nil,
+                  (inFlightChromeTabIds[id] ?? 0) == 0,
                   now.timeIntervalSince(t.lastTouchedAt) >= seconds else { return nil }
             return t
         }

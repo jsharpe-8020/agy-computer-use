@@ -895,9 +895,9 @@ public final class AXEngine {
             let mightBeInteractive = AXEngine.interactiveRoles.contains(role) || (!AXEngine.displayRoles.contains(role) && role != "AXGroup" && role != "AXScrollArea" && role != "AXWindow")
             let actions = (mightBeInteractive || verbose) ? copyActionNames(el) : []
 
-            let isMenuNode = pathTag.hasPrefix("menu") || role == "AXMenuBarItem" || role == "AXMenuItem"
-            // Clip-rect pruning: skip offscreen non-menu subtrees cleanly
-            if !isMenuNode, depth > 0, elFrame.width > 0, elFrame.height > 0,
+            let isUnclippedOverlay = AXEngine.shouldExemptFromClipRect(role: role, pathTag: pathTag)
+            // Clip-rect pruning: skip offscreen non-overlay/non-menu subtrees cleanly
+            if !isUnclippedOverlay, depth > 0, elFrame.width > 0, elFrame.height > 0,
                let clip = clipRect, !elFrame.intersects(clip) {
                 continue
             }
@@ -939,10 +939,10 @@ public final class AXEngine {
             let hasLabel = !title.isEmpty || !desc.isEmpty || (!rawValue.isEmpty && !isSecret)
             let isInteractive = AXEngine.interactiveRoles.contains(role) || !actions.isEmpty
             let isDisplay = AXEngine.displayRoles.contains(role) && hasLabel
-            let onScreen = isMenuNode || (elFrame.width >= 2 && elFrame.height >= 2 &&
+            let onScreen = isUnclippedOverlay || (elFrame.width >= 2 && elFrame.height >= 2 &&
                 (windowFrame.width == 0 || elFrame.intersects(windowFrame)))
 
-            let includeByKind = depth > 0 && onScreen && (role == kAXSheetRole || isMenuNode || (verbose ? (isInteractive || isDisplay || hasLabel) : (isInteractive || isDisplay)))
+            let includeByKind = depth > 0 && onScreen && (role == kAXSheetRole || isUnclippedOverlay || (verbose ? (isInteractive || isDisplay || hasLabel) : (isInteractive || isDisplay)))
 
             var matchesQuery = true
             if hasQuery, let q = queryLower {
@@ -1000,10 +1000,12 @@ public final class AXEngine {
                 }
             }
 
-            if depth < maxDepth && (isMenuNode || !AXEngine.shouldPruneDescend(role: role, title: title, description: desc)) {
-                let nextClip: GlobalRect? = (!isMenuNode && AXEngine.clipContainerRoles.contains(role) && elFrame.width > 0 && elFrame.height > 0)
-                    ? AXEngine.intersectClipRect(clipRect, elFrame)
-                    : clipRect
+            if depth < maxDepth && (isUnclippedOverlay || !AXEngine.shouldPruneDescend(role: role, title: title, description: desc)) {
+                let nextClip: GlobalRect? = isUnclippedOverlay
+                    ? nil
+                    : ((AXEngine.clipContainerRoles.contains(role) && elFrame.width > 0 && elFrame.height > 0)
+                        ? AXEngine.intersectClipRect(clipRect, elFrame)
+                        : clipRect)
 
                 var childrenOpt: [AXUIElement]?
                 if AXEngine.visibleRowsParents.contains(role),
@@ -1172,27 +1174,38 @@ public final class AXEngine {
         return nil
     }
 
-    /// Invoke a specific advertised Accessibility action (e.g. AXShowMenu, AXIncrement, AXConfirm).
-    public func performAction(_ el: AXUIElement, named rawAction: String, availableActions: [String]) -> String? {
-        let trimmed = rawAction.trimmingCharacters(in: .whitespacesAndNewlines)
+    /// Overlay and menu roles exempt from parent `clipRect` and `windowFrame` pruning (and whose subtrees inherit `clipRect = nil`).
+    public static let unclippedOverlayRoles: Set<String> = [
+        "AXMenu", "AXMenuBar", "AXMenuBarItem", "AXMenuItem", "AXSheet", "AXPopover", "AXDrawer"
+    ]
+
+    public static func shouldExemptFromClipRect(role: String, pathTag: String) -> Bool {
+        pathTag.hasPrefix("menu") || unclippedOverlayRoles.contains(role)
+    }
+
+    /// Resolve a requested Accessibility action strictly against advertised actions (blocking AXDelete/delete).
+    public static func resolveAdvertisedAction(named requested: String, availableActions: [String]) -> String? {
+        let trimmed = requested.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         let lower = trimmed.lowercased()
-        let withPrefixLower = lower.hasPrefix("ax") ? lower : "ax" + lower
-
-        var candidates: [String] = []
-        if let exact = availableActions.first(where: { $0.lowercased() == lower || $0.lowercased() == withPrefixLower }) {
-            candidates.append(exact)
+        if lower == "delete" || lower == "axdelete" { return nil }
+        if availableActions.contains(trimmed) { return trimmed }
+        if !trimmed.hasPrefix("AX") && availableActions.contains("AX" + trimmed) {
+            return "AX" + trimmed
         }
-        candidates.append(trimmed)
-        if !trimmed.hasPrefix("AX") {
-            candidates.append("AX" + trimmed)
+        if let ci = availableActions.first(where: { $0.lowercased() == lower || $0.lowercased() == "ax" + lower }) {
+            return ci
         }
+        return nil
+    }
 
-        var seen = Set<String>()
-        for candidate in candidates where seen.insert(candidate).inserted {
-            if AXUIElementPerformAction(el, candidate as CFString) == .success {
-                return candidate
-            }
+    /// Invoke a specific advertised Accessibility action (e.g. AXShowMenu, AXIncrement, AXConfirm).
+    public func performAction(_ el: AXUIElement, named rawAction: String, availableActions: [String]) -> String? {
+        guard let action = AXEngine.resolveAdvertisedAction(named: rawAction, availableActions: availableActions) else {
+            return nil
+        }
+        if AXUIElementPerformAction(el, action as CFString) == .success {
+            return action
         }
         return nil
     }

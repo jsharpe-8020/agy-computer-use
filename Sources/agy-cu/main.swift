@@ -30,19 +30,19 @@ struct AgyCUEntrypoint {
         let sigTermSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global(qos: .utility))
         sigTermSrc.setEventHandler {
             session.shutdownCleanup(closeEphemeralTabs: true)
-            exit(0)
+            _exit(0)
         }
         sigTermSrc.resume()
         let sigIntSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global(qos: .utility))
         sigIntSrc.setEventHandler {
             session.shutdownCleanup(closeEphemeralTabs: true)
-            exit(0)
+            _exit(0)
         }
         sigIntSrc.resume()
         let sigHupSrc = DispatchSource.makeSignalSource(signal: SIGHUP, queue: .global(qos: .utility))
         sigHupSrc.setEventHandler {
             session.shutdownCleanup(closeEphemeralTabs: true)
-            exit(0)
+            _exit(0)
         }
         sigHupSrc.resume()
 
