@@ -19,17 +19,46 @@ public struct WindowDescriptor: Sendable {
     public let allowed: Bool
     public let deniedReason: String?
 
+    public init(
+        windowId: CGWindowID,
+        pid: pid_t,
+        bundleId: String,
+        appName: String,
+        title: String,
+        frame: GlobalRect,
+        isFrontmost: Bool,
+        allowed: Bool,
+        deniedReason: String?
+    ) {
+        self.windowId = windowId
+        self.pid = pid
+        self.bundleId = bundleId
+        self.appName = appName
+        self.title = title
+        self.frame = frame
+        self.isFrontmost = isFrontmost
+        self.allowed = allowed
+        self.deniedReason = deniedReason
+    }
+
     public func toDict() -> [String: Any] {
+        let sanitized = SecurityPolicy.sanitizeWindowTitle(title, allowed: allowed)
         var dict: [String: Any] = [
             "window_id": Int(windowId),
             "pid": Int(pid),
             "bundle_id": bundleId,
             "app_name": appName,
-            "title": title,
+            "title": sanitized.title,
             "frame": frame.toArray(),
             "is_frontmost": isFrontmost,
             "allowed": allowed
         ]
+        if sanitized.redacted {
+            dict["title_redacted"] = true
+        }
+        if allowed && bundleId == "com.google.Chrome" {
+            dict["preferred_tool"] = "cu_chrome"
+        }
         if let reason = deniedReason {
             dict["denied_reason"] = reason
         }

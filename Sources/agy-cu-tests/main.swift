@@ -1271,6 +1271,7 @@ private func runV24LifecycleAndHardeningTests() async {
         ("newTab(bg:true)", ChromeBridge.newTabScript(background: true)),
         ("newWindow(bg:false)", ChromeBridge.newWindowScript(background: false)),
         ("newWindow(bg:true)", ChromeBridge.newWindowScript(background: true)),
+        ("tabs", ChromeBridge.tabsScript()),
         ("navigate", ChromeBridge.navigateScript()),
         ("atomicJS", ChromeBridge.atomicJSScript()),
         ("atomicJSFile", ChromeBridge.atomicJSFileScript()),
@@ -2057,6 +2058,132 @@ func runV252HardeningTests() async {
     }
 }
 
+func runV253DeepSeekAuditFixTests() async {
+    // 1. SecurityPolicy.sanitizeWindowTitle
+    let deniedSan = SecurityPolicy.sanitizeWindowTitle("Inbox - Private Mail", allowed: false)
+    check(deniedSan.title == "<REDACTED>" && deniedSan.redacted, "sanitizeWindowTitle redacts denied app window titles")
+
+    let oauthSamples = [
+        "https://example.com/callback?sessionexpired=1&state=abc",
+        "Sign in - accounts.google.com",
+        "https://app.example.com/auth?access_token=secret123",
+        "https://app.example.com/cb?code=xyz987",
+        "chrome://settings/passwords",
+        "Editing .env in editor"
+    ]
+    for sample in oauthSamples {
+        let s = SecurityPolicy.sanitizeWindowTitle(sample, allowed: true)
+        check(s.title == "<REDACTED>" && s.redacted, "sanitizeWindowTitle redacts sensitive title: \(sample)")
+    }
+
+    let querySan = SecurityPolicy.sanitizeWindowTitle("Docs https://docs.example.com/guide?utm_source=foo&bar=baz#sec-2", allowed: true)
+    check(!querySan.redacted && querySan.title == "Docs https://docs.example.com/guide", "sanitizeWindowTitle strips query/fragment from benign URL title (got: \(querySan.title))")
+
+    let longTitle = String(repeating: "A", count: 200)
+    let truncSan = SecurityPolicy.sanitizeWindowTitle(longTitle, allowed: true, maxLength: 140)
+    check(!truncSan.redacted && truncSan.title.count == 140 && truncSan.title.hasSuffix("…"), "sanitizeWindowTitle truncates long titles to maxLength with ellipsis")
+
+    // 2. WindowDescriptor.toDict()
+    let rect = CoordinateSpace.globalRect(x: 0, y: 0, width: 1000, height: 700)
+    let deniedWin = WindowDescriptor(
+        windowId: 101, pid: 10, bundleId: "com.superlogical.rex", appName: "Rex",
+        title: "Sensitive Shell Session", frame: rect, isFrontmost: true, allowed: false, deniedReason: "blocked"
+    ).toDict()
+    check(
+        (deniedWin["title"] as? String) == "<REDACTED>" &&
+        (deniedWin["title_redacted"] as? Bool) == true &&
+        deniedWin["preferred_tool"] == nil,
+        "WindowDescriptor.toDict redacts denied window title and sets title_redacted"
+    )
+
+    let sensitiveChromeWin = WindowDescriptor(
+        windowId: 102, pid: 20, bundleId: "com.google.Chrome", appName: "Google Chrome",
+        title: "https://login.example.com/oauth2/sessionexpired?token=abc", frame: rect, isFrontmost: false, allowed: true, deniedReason: nil
+    ).toDict()
+    check(
+        (sensitiveChromeWin["title"] as? String) == "<REDACTED>" &&
+        (sensitiveChromeWin["title_redacted"] as? Bool) == true &&
+        (sensitiveChromeWin["preferred_tool"] as? String) == "cu_chrome",
+        "WindowDescriptor.toDict redacts sensitive Chrome title and sets preferred_tool"
+    )
+
+    let normalChromeWin = WindowDescriptor(
+        windowId: 103, pid: 20, bundleId: "com.google.Chrome", appName: "Google Chrome",
+        title: "Example Domain", frame: rect, isFrontmost: false, allowed: true, deniedReason: nil
+    ).toDict()
+    check(
+        (normalChromeWin["title"] as? String) == "Example Domain" &&
+        normalChromeWin["title_redacted"] == nil &&
+        (normalChromeWin["preferred_tool"] as? String) == "cu_chrome",
+        "WindowDescriptor.toDict preserves benign Chrome title and sets preferred_tool"
+    )
+
+    // 3. ChromeBridge.matchChromeWindowsToCGWindows
+    let matchJitter = ChromeBridge.matchChromeWindowsToCGWindows(
+        chromeWindows: [
+            (chromeWindowId: 1001, bounds: CoordinateSpace.globalRect(x: 100, y: 100, width: 1200, height: 800)),
+            (chromeWindowId: 1002, bounds: CoordinateSpace.globalRect(x: 150, y: 120, width: 900, height: 600))
+        ],
+        cgWindows: [
+            (windowId: 501, frame: CoordinateSpace.globalRect(x: 103, y: 98, width: 1202, height: 804)),
+            (windowId: 502, frame: CoordinateSpace.globalRect(x: 148, y: 122, width: 897, height: 599))
+        ]
+    )
+    check(matchJitter[1001] == 501 && matchJitter[1002] == 502, "matchChromeWindowsToCGWindows matches multi-window with +/-4px jitter")
+
+    let matchFallback = ChromeBridge.matchChromeWindowsToCGWindows(
+        chromeWindows: [(chromeWindowId: 2001, bounds: nil)],
+        cgWindows: [(windowId: 601, frame: CoordinateSpace.globalRect(x: 0, y: 0, width: 800, height: 600))]
+    )
+    check(matchFallback[2001] == 601, "matchChromeWindowsToCGWindows falls back to 1-to-1 when bounds are nil")
+
+    let noFalseMatch = ChromeBridge.matchChromeWindowsToCGWindows(
+        chromeWindows: [
+            (chromeWindowId: 3001, bounds: CoordinateSpace.globalRect(x: 0, y: 0, width: 800, height: 600)),
+            (chromeWindowId: 3002, bounds: CoordinateSpace.globalRect(x: 50, y: 50, width: 800, height: 600))
+        ],
+        cgWindows: [
+            (windowId: 701, frame: CoordinateSpace.globalRect(x: 500, y: 500, width: 1000, height: 700)),
+            (windowId: 702, frame: CoordinateSpace.globalRect(x: 600, y: 600, width: 1000, height: 700))
+        ]
+    )
+    check(noFalseMatch.isEmpty, "matchChromeWindowsToCGWindows avoids false match when multiple windows diverge beyond tolerance")
+
+    // 4. MCPServer.serverInstructions browser-vs-native routing guidance
+    check(
+        MCPServer.serverInstructions.contains("Browser vs native routing") &&
+        MCPServer.serverInstructions.contains("cu_chrome") &&
+        MCPServer.serverInstructions.contains("cu_observe"),
+        "MCPServer.serverInstructions includes browser-vs-native cu_chrome routing guidance"
+    )
+
+    // 5. cu_status exposes policy_mode, custom_policy_loaded, policy_loaded
+    let tmpDir = "/private/tmp/agy-cu-v253-status-\(getpid())"
+    try? FileManager.default.createDirectory(atPath: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(atPath: tmpDir) }
+    let sess = CUSession(foregroundLockPath: (tmpDir as NSString).appendingPathComponent("fg.lock"), startEventTap: false)
+    let statusResp = await sess.callTool(name: "cu_status", args: [:])
+    let pLoaded = statusResp.payload["policy_loaded"] as? Bool
+    let cLoaded = statusResp.payload["custom_policy_loaded"] as? Bool
+    let pMode = statusResp.payload["policy_mode"] as? String
+    check(
+        pLoaded != nil &&
+        cLoaded == pLoaded &&
+        (pMode == "builtin_defaults" || pMode == "builtin+custom"),
+        "cu_status exposes policy_mode, custom_policy_loaded, and policy_loaded consistently"
+    )
+
+    // 6. SecurityPolicy.deniedReason for Rex keeps immutable block and explains rationale
+    let openPolicy = SecurityPolicy(policyPath: (tmpDir as NSString).appendingPathComponent("nonexistent-policy.json"))
+    let rexReason = openPolicy.deniedReason(pid: 0, bundleId: "com.superlogical.rex", appName: "Rex", executablePath: nil, checkAncestry: false) ?? ""
+    check(
+        rexReason.contains("host/terminal") &&
+        rexReason.contains("self-control") &&
+        rexReason.contains("shell escape"),
+        "deniedReason for com.superlogical.rex explains host/terminal self-control and shell escape rationale"
+    )
+}
+
 @main
 struct AgyCUTestsRunner {
     static func main() async {
@@ -2080,6 +2207,7 @@ struct AgyCUTestsRunner {
             await runV251DeepSeekFrictionTests()
             await runV251ReviewFixTests()
             await runV252HardeningTests()
+            await runV253DeepSeekAuditFixTests()
         } catch {
             failedTests += 1
             print("UNEXPECTED ERROR: \(error)")

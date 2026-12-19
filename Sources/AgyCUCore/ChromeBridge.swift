@@ -362,10 +362,10 @@ public final class ChromeBridge {
 
     // MARK: - Actions
 
-    public func tabs() throws -> [String: Any] {
+    public static func tabsScript() -> String {
         // Use ASCII Record Separator (30) and Unit Separator (31) so titles with newlines/tabs never corrupt parsing.
         // Fetch id/URL/title lists in bulk per window (3 Apple Events per window instead of 3 per tab).
-        let script = #"""
+        return #"""
         tell application "Google Chrome"
             if (count of windows) = 0 then return ""
             set rs to character id 30
@@ -376,6 +376,13 @@ public final class ChromeBridge {
                 set w to window wIdx
                 set wId to (id of w) as text
                 set activeIdx to active tab index of w
+                set bStr to ""
+                try
+                    set b to bounds of w
+                    if (count of b) = 4 then
+                        set bStr to ((item 1 of b) as text) & "," & ((item 2 of b) as text) & "," & ((item 3 of b) as text) & "," & ((item 4 of b) as text)
+                    end if
+                end try
                 set tCount to count of tabs of w
                 if tCount > 0 then
                     set tIds to id of tabs of w
@@ -387,7 +394,7 @@ public final class ChromeBridge {
                         set ttl to item tIdx of tTitles
                         set isAct to "false"
                         if tIdx = activeIdx then set isAct to "true"
-                        set rec to (wIdx as text) & us & (tIdx as text) & us & isAct & us & wId & us & tId & us & u & us & ttl
+                        set rec to (wIdx as text) & us & (tIdx as text) & us & isAct & us & wId & us & tId & us & bStr & us & u & us & ttl
                         if outList is "" then
                             set outList to rec
                         else
@@ -399,43 +406,141 @@ public final class ChromeBridge {
             return outList
         end tell
         """#
+    }
+
+    private static func parseWindowBounds(_ raw: String) -> GlobalRect? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let nums = trimmed.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+        guard nums.count == 4 else { return nil }
+        let width = max(0, nums[2] - nums[0])
+        let height = max(0, nums[3] - nums[1])
+        guard width > 0, height > 0 else { return nil }
+        return GlobalRect(x: nums[0], y: nums[1], width: width, height: height)
+    }
+
+    /// Match Chrome AppleScript window IDs to macOS CGWindowIDs by bounds (with 1-to-1 fallback).
+    public static func matchChromeWindowsToCGWindows(
+        chromeWindows: [(chromeWindowId: Int, bounds: GlobalRect?)],
+        cgWindows: [(windowId: CGWindowID, frame: GlobalRect)],
+        tolerance: Double = 6.0
+    ) -> [Int: CGWindowID] {
+        var result: [Int: CGWindowID] = [:]
+        var usedChromeIds: Set<Int> = []
+        var usedCGIds: Set<CGWindowID> = []
+
+        var candidates: [(chromeId: Int, cgId: CGWindowID, delta: Double)] = []
+        for cw in chromeWindows {
+            guard let b = cw.bounds else { continue }
+            for cg in cgWindows {
+                let dx = abs(b.x - cg.frame.x)
+                let dy = abs(b.y - cg.frame.y)
+                let dw = abs(b.width - cg.frame.width)
+                let dh = abs(b.height - cg.frame.height)
+                if dx <= tolerance && dy <= tolerance && dw <= tolerance && dh <= tolerance {
+                    candidates.append((cw.chromeWindowId, cg.windowId, dx + dy + dw + dh))
+                }
+            }
+        }
+        candidates.sort {
+            if $0.delta != $1.delta { return $0.delta < $1.delta }
+            if $0.chromeId != $1.chromeId { return $0.chromeId < $1.chromeId }
+            return $0.cgId < $1.cgId
+        }
+        for c in candidates {
+            if !usedChromeIds.contains(c.chromeId) && !usedCGIds.contains(c.cgId) {
+                result[c.chromeId] = c.cgId
+                usedChromeIds.insert(c.chromeId)
+                usedCGIds.insert(c.cgId)
+            }
+        }
+
+        let remainingChrome = chromeWindows.filter { !usedChromeIds.contains($0.chromeWindowId) }
+        let remainingCG = cgWindows.filter { !usedCGIds.contains($0.windowId) }
+        if remainingChrome.count == 1 && remainingCG.count == 1 {
+            result[remainingChrome[0].chromeWindowId] = remainingCG[0].windowId
+        }
+        return result
+    }
+
+    public func tabs() throws -> [String: Any] {
+        let script = ChromeBridge.tabsScript()
 
         var appleScriptErrStderr: String?
         do {
             let res = try runAppleScript(script, timeoutSec: 5.0)
             if res.exitCode == 0 {
                 var tabItems: [[String: Any]] = []
+                var windowOrder: [Int] = []
+                var windowMeta: [Int: (windowIndex: Int, tabCount: Int, activeTabId: Int?, activeTabRestricted: Bool, bounds: GlobalRect?)] = [:]
                 let raw = res.stdout.trimmingCharacters(in: CharacterSet(charactersIn: "\r\n"))
                 if !raw.isEmpty {
                     let records = raw.split(separator: Character(UnicodeScalar(30)), omittingEmptySubsequences: true)
                     for rec in records {
-                        let parts = rec.split(separator: Character(UnicodeScalar(31)), maxSplits: 6, omittingEmptySubsequences: false).map(String.init)
-                        guard parts.count >= 7,
+                        let parts = rec.split(separator: Character(UnicodeScalar(31)), maxSplits: 7, omittingEmptySubsequences: false).map(String.init)
+                        guard parts.count >= 8,
                               let wIdx = ChromeBridge.parseAppleScriptInt(parts[0]),
                               let tIdx = ChromeBridge.parseAppleScriptInt(parts[1]),
                               let wId = ChromeBridge.parseAppleScriptInt(parts[3]),
                               let tId = ChromeBridge.parseAppleScriptInt(parts[4]) else { continue }
-                        let url = parts[5]
-                        let cleanTitle = parts[6].replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
+                        let bounds = ChromeBridge.parseWindowBounds(parts[5])
+                        let url = parts[6]
+                        let cleanTitle = parts[7].replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
+                        let isActive = parts[2] == "true"
                         let isRestricted = ChromeBridge.isRestrictedOrSensitiveTab(title: cleanTitle, url: url)
                         tabItems.append([
                             "window_index": wIdx,
                             "tab_index": tIdx,
                             "chrome_window_id": wId,
                             "tab_id": tId,
-                            "active": parts[2] == "true",
+                            "active": isActive,
                             "url": isRestricted ? "<RESTRICTED>" : url,
                             "title": isRestricted ? "<REDACTED>" : cleanTitle,
                             "restricted": isRestricted
                         ])
+                        if var existing = windowMeta[wId] {
+                            existing.tabCount += 1
+                            if isActive {
+                                existing.activeTabId = tId
+                                existing.activeTabRestricted = isRestricted
+                            }
+                            if existing.bounds == nil { existing.bounds = bounds }
+                            windowMeta[wId] = existing
+                        } else {
+                            windowOrder.append(wId)
+                            windowMeta[wId] = (
+                                windowIndex: wIdx,
+                                tabCount: 1,
+                                activeTabId: isActive ? tId : nil,
+                                activeTabRestricted: isActive ? isRestricted : false,
+                                bounds: bounds
+                            )
+                        }
                     }
+                }
+                let windowItems: [[String: Any]] = windowOrder.compactMap { wId in
+                    guard let meta = windowMeta[wId] else { return nil }
+                    var entry: [String: Any] = [
+                        "window_index": meta.windowIndex,
+                        "chrome_window_id": wId,
+                        "tab_count": meta.tabCount,
+                        "active_tab_restricted": meta.activeTabRestricted
+                    ]
+                    if let activeId = meta.activeTabId {
+                        entry["active_tab_id"] = activeId
+                    }
+                    if let b = meta.bounds {
+                        entry["bounds"] = b.toArray()
+                    }
+                    return entry
                 }
                 return [
                     "ok": true,
                     "action": "tabs",
                     "backend": "apple_events",
                     "count": tabItems.count,
-                    "tabs": tabItems
+                    "tabs": tabItems,
+                    "windows": windowItems
                 ]
             }
             appleScriptErrStderr = res.stderr

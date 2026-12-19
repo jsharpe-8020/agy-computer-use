@@ -21,6 +21,25 @@ public final class SecurityPolicy: @unchecked Sendable {
     public static let defaultPolicyPath = (NSHomeDirectory() as NSString)
         .appendingPathComponent(".config/agy-cu/policy.json")
 
+    /// Host & terminal subset of `hardDeniedBundleIds` (blocked to prevent self-control and shell escape).
+    private static let hostOrTerminalBundleIds: Set<String> = [
+        "com.superlogical.rex",
+        "com.google.antigravity",
+        "com.anthropic.claudefordesktop",
+        "com.apple.terminal",
+        "com.googlecode.iterm2",
+        "dev.warp.warp-stable",
+        "dev.warp.warp",
+        "com.mitchellh.ghostty",
+        "org.alacritty",
+        "io.alacritty",
+        "net.kovidgoyal.kitty",
+        "com.github.wez.wezterm",
+        "co.zeit.hyper",
+        "org.tabby",
+        "com.apple.screensharing"
+    ]
+
     /// Hard-denied bundle IDs (cannot be overridden by policy.json or model arguments).
     public static let hardDeniedBundleIds: Set<String> = [
         // Host & terminals (prevents self-modification / shell escape)
@@ -180,6 +199,9 @@ public final class SecurityPolicy: @unchecked Sendable {
         let lowerBundle = (bundleId ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if !lowerBundle.isEmpty {
             if SecurityPolicy.hardDeniedBundleIds.contains(lowerBundle) {
+                if SecurityPolicy.hostOrTerminalBundleIds.contains(lowerBundle) {
+                    return "Bundle '\(bundleId ?? lowerBundle)' is a host/terminal app on the immutable hard denylist (blocked to prevent self-control and shell escape)."
+                }
                 return "Bundle '\(bundleId ?? lowerBundle)' is on the immutable hard denylist."
             }
             if lowerBundle.hasPrefix("com.1password.") || lowerBundle.hasPrefix("com.agilebits.") || lowerBundle.hasPrefix("com.bitwarden.") {
@@ -427,6 +449,66 @@ public final class SecurityPolicy: @unchecked Sendable {
         }
 
         return nil
+    }
+
+    private static let restrictedTitleSchemes: [String] = [
+        "chrome://",
+        "chrome-extension://",
+        "devtools://",
+        "view-source:",
+        "about:logins",
+        "file://"
+    ]
+
+    private static let sensitiveTitleURLRegex = try? NSRegularExpression(
+        pattern: #"(?i)(?:sessionexpired|[?&](?:access_token|id_token|refresh_token|auth_token|token|code|state|session|client_secret|password|passwd)=|/oauth2?/|/signin/)"#
+    )
+
+    private static let embeddedURLQueryRegex = try? NSRegularExpression(
+        pattern: #"(https?://[^\s?#]+)[?#][^\s]*"#,
+        options: [.caseInsensitive]
+    )
+
+    /// Redact denied/sensitive window titles, strip query/fragment suffixes from URL-shaped titles, and cap length.
+    public static func sanitizeWindowTitle(
+        _ rawTitle: String,
+        allowed: Bool,
+        maxLength: Int = 140
+    ) -> (title: String, redacted: Bool) {
+        guard allowed else {
+            return ("<REDACTED>", true)
+        }
+        let cleaned = rawTitle
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\t", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else {
+            return ("", false)
+        }
+        let lower = cleaned.lowercased()
+        if sensitiveWindowReason(title: cleaned, url: nil) != nil {
+            return ("<REDACTED>", true)
+        }
+        if restrictedTitleSchemes.contains(where: { lower.contains($0) }) {
+            return ("<REDACTED>", true)
+        }
+        if let regex = sensitiveTitleURLRegex {
+            let range = NSRange(cleaned.startIndex..<cleaned.endIndex, in: cleaned)
+            if regex.firstMatch(in: cleaned, options: [], range: range) != nil {
+                return ("<REDACTED>", true)
+            }
+        }
+        var output = cleaned
+        if let regex = embeddedURLQueryRegex {
+            let range = NSRange(output.startIndex..<output.endIndex, in: output)
+            output = regex.stringByReplacingMatches(in: output, options: [], range: range, withTemplate: "$1")
+        }
+        if output.count > maxLength {
+            let keep = max(1, maxLength - 1)
+            output = String(output.prefix(keep)) + "…"
+        }
+        return (output, false)
     }
 
     /// Detect credential, key, cookie, or system files before typing a path into a native open dialog or Chrome upload.

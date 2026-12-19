@@ -8,6 +8,7 @@ public final class MCPServer {
 
     public static let serverInstructions = """
         agy-cu usage rules:
+        - Browser vs native routing: for Google Chrome web pages, default to cu_chrome (tabs/new_tab/new_window/extract_page/dom_snapshot/eval/upload_file) instead of cu_observe/cu_click. Reserve cu_observe/cu_scope for native macOS apps or native Chrome dialogs/sheets.
         - Window IDs are two separate spaces: cu_apps(action:'list') returns macOS CGWindowID (`window_id`) for cu_scope/cu_observe/cu_run. cu_chrome returns AppleScript `chrome_window_id` and `tab_id` (plus `cg_window_id` on new_window). Never pass `chrome_window_id` to cu_scope or cu_observe.
         - Chrome isolation: open a dedicated window with cu_chrome(action:'new_window', background:true) or target a persistent `tab_id` instead of sharing the human's active Chrome window/tabs.
         - cu_chrome(action:'eval') expects a single synchronous JS expression or invoked IIFE `(() => { ... })()` (not top-level statements; uninvoked arrows pass syntax checks but serialize to nothing via JSON.stringify). Security policy blocks cookie/storage/network/`prototype` tokens; use cu_chrome(upload_file) or standard DOM APIs instead.

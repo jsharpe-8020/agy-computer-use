@@ -423,6 +423,7 @@ public final class CUSession {
         if let bid = scopedBundleId { sessionInfo["bundle_id"] = bid }
         if let name = scopedAppName { sessionInfo["app_name"] = name }
 
+        let customPolicyLoaded = FileManager.default.fileExists(atPath: policy.policyPath)
         var payload: [String: Any] = [
             "ok": true,
             "version": MCPServer.serverVersion,
@@ -432,7 +433,9 @@ public final class CUSession {
             "displays": displays,
             "session": sessionInfo,
             "policy_path": policy.policyPath,
-            "policy_loaded": FileManager.default.fileExists(atPath: policy.policyPath)
+            "policy_loaded": customPolicyLoaded,
+            "custom_policy_loaded": customPolicyLoaded,
+            "policy_mode": customPolicyLoaded ? "builtin+custom" : "builtin_defaults"
         ]
         if let front {
             payload["frontmost"] = [
@@ -694,6 +697,9 @@ public final class CUSession {
         if isBrowser {
             scopePayload["web_area_hydrated"] = webHydrated
         }
+        if refreshed.bundleId == "com.google.Chrome" {
+            scopePayload["routing_hint"] = "Google Chrome web content detected: prefer cu_chrome(action:'tabs'|'extract_page'|'dom_snapshot'|'eval'|'upload_file') for page content and web interactions; reserve cu_observe for native Chrome UI or modal dialogs."
+        }
         return ToolResponse(payload: scopePayload)
     }
 
@@ -758,7 +764,7 @@ public final class CUSession {
             "state_hash": snap.stateHash,
             "window_id": Int(scope.descriptor.windowId),
             "bundle_id": scope.descriptor.bundleId,
-            "window_title": snap.windowTitle,
+            "window_title": SecurityPolicy.sanitizeWindowTitle(snap.windowTitle, allowed: true).title,
             "window_frame": snap.windowFrame.toArray(),
             "focus_ref": snap.focusRef as Any,
             "secret_fields_redacted": snap.secretCount,
@@ -766,6 +772,9 @@ public final class CUSession {
             "web_root_found": snap.webRootFound,
             "include_menus": includeMenus
         ]
+        if scope.descriptor.bundleId == "com.google.Chrome" {
+            payload["routing_hint"] = "Google Chrome web content detected: prefer cu_chrome(action:'tabs'|'extract_page'|'dom_snapshot'|'eval'|'upload_file') for page content and web interactions; reserve cu_observe for native Chrome UI or modal dialogs."
+        }
         if let urlHint = snap.urlHint, !urlHint.isEmpty {
             payload["url_hint"] = urlHint
         }
@@ -2483,6 +2492,38 @@ public final class CUSession {
         switch action {
         case "tabs":
             out = try chromeBridge.tabs()
+            if let proc = chromeProc,
+               var winItems = out["windows"] as? [[String: Any]] {
+                let cgWins = ax.listWindows(policy: policy, filterPid: proc.pid).map { ($0.windowId, $0.frame) }
+                let chromeWins: [(chromeWindowId: Int, bounds: GlobalRect?)] = winItems.compactMap { entry in
+                    guard let cwId = entry["chrome_window_id"] as? Int else { return nil }
+                    var rect: GlobalRect?
+                    if let arr = entry["bounds"] as? [Any], arr.count == 4 {
+                        let nums = arr.compactMap { ($0 as? NSNumber)?.doubleValue }
+                        if nums.count == 4 {
+                            rect = GlobalRect(x: nums[0], y: nums[1], width: nums[2], height: nums[3])
+                        }
+                    }
+                    return (cwId, rect)
+                }
+                let mapping = ChromeBridge.matchChromeWindowsToCGWindows(chromeWindows: chromeWins, cgWindows: cgWins)
+                if !mapping.isEmpty {
+                    for i in winItems.indices {
+                        if let cwId = winItems[i]["chrome_window_id"] as? Int, let cgId = mapping[cwId] {
+                            winItems[i]["cg_window_id"] = Int(cgId)
+                        }
+                    }
+                    out["windows"] = winItems
+                    if var tabItems = out["tabs"] as? [[String: Any]] {
+                        for i in tabItems.indices {
+                            if let cwId = tabItems[i]["chrome_window_id"] as? Int, let cgId = mapping[cwId] {
+                                tabItems[i]["cg_window_id"] = Int(cgId)
+                            }
+                        }
+                        out["tabs"] = tabItems
+                    }
+                }
+            }
             if let sheetTitle = modalSheetTitle {
                 out["modal_sheet_open"] = sheetTitle
             }
