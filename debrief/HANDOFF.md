@@ -11,11 +11,12 @@ Updated 2026-12-21. Read with `NEXT-STEPS.md` and `LEARNINGS.md` in this folder.
 | Native unit test suite | `Sources/agy-cu-tests/main.swift` | 511 deterministic checks across v2.x, v3.0, hardening regressions, and all 5 v3.1.0 NOCA controls |
 | v3 benchmark harness | `benchmarks/bench_v3.mjs` | Measures schema bytes, concurrent reads, Unix-socket daemon IPC, journal replay, and warm `--osa-worker` vs subprocess Chrome `tabs` |
 | Antigravity plugin & skill | `plugin/plugin.json`, `plugin/skills/computer-use/SKILL.md`, `scripts/install.sh` | Installs v3.1.0 (`16` full / `4` minimal MCP tools) to `~/.gemini/config/plugins/computer-use/` |
-| Repros | `debrief/repros/smoke-v24-chrome-lifecycle.py`, `debrief/repros/verify-v25-deepseek-launch.py`, `debrief/repros/5-plancache-menu-statehash.swift` | Live Chrome lifecycle check, public URL verifier, and `PlanCache` menu `stateHash` repro |
+| Repros | `debrief/repros/smoke-v24-chrome-lifecycle.py`, `debrief/repros/verify-v25-deepseek-launch.py`, `debrief/repros/5-plancache-menu-statehash.swift`, `debrief/repros/verify-v31-inspirations-publish.py` | Live Chrome lifecycle check, public URL verifiers, and `PlanCache` menu `stateHash` repro |
 
 ## External artifacts (outside this repo)
 
-- `/Users/johnsharpe/Work/launch-agy-cu/drafts/inspirations_v31_review.html`: Warm Paper review page with `feedback.js` containing the 4 graded, de-clevered social drafts (`linkedin_inspirations_v31.txt`, `linkedin_inspirations_v31_comment1.txt`, `x_inspirations_v31.txt`, `x_inspirations_v31_reply1.txt`) and hero image `agy_cu_racecar_hero.png` (`visual-qa.mjs`: `0 finding(s)`). Drafts only — nothing posted.
+- `/Users/johnsharpe/Work/launch-agy-cu/drafts/inspirations_v31_review.html`: Warm Paper review page (`visual-qa.mjs`: `0 finding(s)`). **PUBLISHED 2026-12-21** with `agy_cu_racecar_hero.png` (`1344×756`, `Mac Computer Use for Antigravity`): LinkedIn `https://www.linkedin.com/feed/update/urn:li:activity:7540877603138654209/` + Comment 1; X `https://x.com/8020principal/status/2135111796101157170` + Reply 1 `https://x.com/8020principal/status/2135112046773686306`.
+- Gold-standard post bar (2026-12-21): `/Users/johnsharpe/.claude/projects/-Users-johnsharpe-Work/memory/posts-gold-standard-bar.md` (indexed in `MEMORY.md`), `/Users/johnsharpe/.claude/skills/tone-of-voice/SKILL.md`, `/Users/johnsharpe/Work/debrief/hal-voice/VOICE.md`.
 - `/Users/johnsharpe/.claude/skills/de-clever/SKILL.md` (new) and `/Users/johnsharpe/.claude/skills/tone-of-voice/SKILL.md` (step 7 cross-reference).
 
 ## Key SHAs (`main`)
@@ -59,4 +60,4 @@ Verification status (2026-12-21 PT, commit `a04d31f`):
 - Reject symlinks on app-owned leaf directories (`outputsDir`, `RecipeStore.rootDir`/parent, `ExactApprovalStore` leaf dir/file/lock) without rejecting macOS system ancestors (`/tmp`, `/var`).
 - Fail closed on `--node-port` when `AGY_CU_NODE_TOKEN` is missing/blank, on `PolicyRule` when `policy.json` fails to parse, and on `ExactApprovalStore` when `approvals.json` is corrupt, symlinked, or drifted.
 - Default `ExactApprovalStore(storePath: startEventTap ? defaultStorePath : nil)` so tests never pollute `~/.cache/agy-cu/approvals.json`.
-- External social posts refer to `agy-cu` as `"an open MIT Mac engine"` in post bodies (actual repo name/link in Comment 1 / Reply 1), following `de-clever` + Ready Player One / Hal ethos (`You:Me >= 1.5:1`).
+- External social posts refer to `agy-cu` as `"an open MIT Mac engine"` in post bodies (actual repo name/link in Comment 1 / Reply 1), following the 2026-12-21 Gold-Standard Post Bar (`de-clever`, AI-literate plain-English opener, fresh-reader check, 16:9 Warm Paper visual with top heading + subtitle + decals, collaborative tone, explicit credit, `You:Me >= 1.5:1`).
