@@ -3,7 +3,7 @@ name: computer-use
 description: Native macOS computer use and Google Chrome browser control via agy-cu MCP (AX-first perception, ScreenCaptureKit, transactional cu_run micro-VM, background Chrome bridge with zero-focus upload_file, cross-process foreground lock, and NSOpenPanel picker). Activate automatically whenever a task involves Google Chrome, open browser tabs, logged-in websites (X, LinkedIn, Gmail, Notion, Cal.com, GitHub web UI, dashboards), uploading or attaching files, posting, clicking/typing in web or macOS apps, or reading live UI on macOS — even when the user does not mention agy-cu.
 ---
 
-# Native macOS Computer Use (`agy-cu` v3.0.0)
+# Native macOS Computer Use (`agy-cu` v3.1.0)
 
 ## When to Use Automatically
 
@@ -37,3 +37,11 @@ Use `computer-use` (`cu_chrome` / `cu_scope` / `cu_file_pick`) automatically —
 2. Attach browser media cleanly in the background with `cu_chrome(action: "upload_file", path, ...)` without opening `NSOpenPanel` or stealing window focus.
 3. Inject or enter multi-paragraph bodies cleanly via `cu_chrome(eval)` (`DataTransfer` paste in background) or line-by-line when needed (`shift+return` inside LinkedIn comment boxes). **LinkedIn `ProseMirror` trap:** NEVER paste `text/plain` `\n\n` alone into `div.tiptap.ProseMirror` (adjacent `<p>` nodes have zero vertical margin and collapse blank lines into one wall of text). Paste `text/html` with explicit `<p><br></p>` spacer paragraphs (or press real `Enter` twice between paragraphs), and keep each LinkedIn comment `<= 1,200` chars (submit disables above ~1,250 — pre-split longer lab notes verbatim).
 4. Verify live composer text (`DraftJS` `[data-block="true"]` or `ProseMirror`/`.ql-editor` — asserting **`ed.querySelectorAll('p').length === 2 * N - 1`** for `N` LinkedIn paragraphs!) and media preview before clicking Post/Submit, then verify the published permalink live via `cu_chrome(eval)`.
+
+## v3.1.0 Out-of-Model Controls (NOCA-Inspired)
+
+- **Pre-click occlusion & state/DOM hash binding:** `CGEvent` clicks and drags fail closed with `WINDOW_OCCLUDED` when another window covers the target point. Bind native mutations with `expected_state_hash` and Chrome `eval`/`upload_file` with `expected_dom_hash` (from `dom_snapshot`); drift fails closed with `STATE_MISMATCH`.
+- **Exact-call approvals (`confirm_token`):** `CONFIRM_REQUIRED` emits a single-use, state-bound `approval_id` and `approval_command` (`agy-cu --cli approve <approval_id>`). Run `--cli approvals` to inspect pending approvals and pass `confirm_token: <approval_id>` to execute the exact approved call once. Hard-denylist rules (`DENIED_APP`) always supersede approvals.
+- **Progressive retained AX reads (`cu_observe`):** Normal `cu_observe(mode: "ax")` retains up to 600 nodes in memory (30s TTL) and returns `snapshot_id`. Follow up with zero-IPC `search` (+ `role_filter`), `expand_ref` (+ `expand_depth`), `inspect_ref` (full node + 4-state `field_availability`: `present`/`redacted`/`not_collected`/`not_supported`), or `read_text_ref` (`offset`, `length`).
+- **Idempotency keys & tri-state `dispatch_status`:** Mutating calls return `dispatch_status` (`dispatched` | `not_dispatched` | `uncertain`). Never blindly retry `uncertain` failures (the epoch advances automatically so you observe first). Pass `idempotency_key` to replay settled `dispatched` calls safely and block duplicate `uncertain` or conflicting calls (`IDEMPOTENCY_CONFLICT`).
+- **Declarative `cu_chrome` `expect` receipts:** Attach `expect` (`url_contains`, `title_contains`, `selector_exists`, `selector_absent`, `selector_count: {selector, exact?, min?, max?}`, `text_contains`, `text_absent`, `timeout_ms`) to `navigate`, `eval`, or `upload_file` for atomic postcondition verification (`expect_verified`, `expect_evidence`).

@@ -458,7 +458,7 @@ public final class EventTapWatchdog: @unchecked Sendable {
         )
     }
 
-    private static func defaultTopmostWindowAtPoint(_ pt: GlobalPoint) -> CGWindowID? {
+    public static func defaultTopmostWindowAtPoint(_ pt: GlobalPoint) -> CGWindowID? {
         let opts: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
         guard let list = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] else {
             return nil

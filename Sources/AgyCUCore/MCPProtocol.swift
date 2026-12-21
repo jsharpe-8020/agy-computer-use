@@ -15,7 +15,7 @@ public enum MCPToolProfile: String, Sendable {
 public final class MCPServer: @unchecked Sendable {
     public static let protocolVersion = "2024-11-05"
     public static let serverName = "agy-cu"
-    public static let serverVersion = "3.0.0"
+    public static let serverVersion = "3.1.0"
 
     public static let minimalToolNames: Set<String> = [
         "cu_observe",
@@ -25,14 +25,15 @@ public final class MCPServer: @unchecked Sendable {
     ]
 
     public static let serverInstructions = """
-        agy-cu v3.0 usage rules:
-        - Browser vs native routing: for Google Chrome web pages, default to cu_chrome (tabs/new_tab/new_window/extract_page/dom_snapshot/eval/upload_file/console_errors/network_errors) instead of cu_observe/cu_click. Reserve cu_observe/cu_scope for native macOS apps or native Chrome dialogs/sheets.
-        - Window IDs are two separate spaces: cu_apps(action:'list') returns macOS CGWindowID (`window_id`) for cu_scope/cu_observe/cu_run. cu_chrome returns AppleScript `chrome_window_id` and `tab_id` (plus `cg_window_id` on new_window). Never pass `chrome_window_id` to cu_scope or cu_observe.
-        - Chrome isolation: open a dedicated window with cu_chrome(action:'new_window', background:true) or target a persistent `tab_id` instead of sharing the human's active Chrome window/tabs.
-        - cu_chrome(action:'eval') expects a single synchronous JS expression or invoked IIFE `(() => { ... })()` (not top-level statements; uninvoked arrows pass syntax checks but serialize to nothing via JSON.stringify). Security policy blocks cookie/storage/network/`prototype` tokens; use cu_chrome(upload_file) or standard DOM APIs instead.
-        - Native macOS menus: pass `include_menus: true` to cu_observe or cu_run (auto-enabled in cu_run when any step targets MenuBarItem/MenuItem) instead of AppleScript.
-        - Watchdog: never mix raw untagged CGEvent/Python/AppleScript clicks or keys into a scoped agy-cu session — untagged input triggers USER_TOOK_OVER by design. Keep input inside cu_click/cu_type/cu_key/cu_drag/cu_run/cu_script, use `background: true` for coexistence, and re-call cu_scope to re-arm after USER_TOOK_OVER.
-        - Prefer cu_script (in-process JSC — wraps all 16 tools including cu_apps, cu_scope, cu_click, cu_type, cu_key, cu_run, cu_system) for multi-step flows, and call cu_release() when done.
+        agy-cu v3.1 rules:
+        - Browser vs native routing: Chrome web pages -> cu_chrome (tabs/new_tab/new_window/extract_page/dom_snapshot/eval/upload_file/console_errors/network_errors). Native apps/sheets -> cu_observe/cu_scope.
+        - Window IDs: cu_apps(list) returns CGWindowID (`window_id`) for cu_scope/cu_observe/cu_run. cu_chrome returns AppleScript `chrome_window_id` & `tab_id` (plus `cg_window_id` on new_window). Never pass `chrome_window_id` to cu_scope/cu_observe.
+        - Chrome isolation: use new_window(background:true) or persistent `tab_id` instead of the user's active tab.
+        - cu_chrome(eval): single sync JS expression or invoked IIFE `(() => { ... })()` (uninvoked arrows serialize to nothing via JSON.stringify). Cookie/storage/network/`prototype` tokens are blocked.
+        - v3.1 controls: `expected_state_hash` (native) & `expected_dom_hash` (Chrome); retained AX reads on cu_observe (`snapshot_id`, `search`, `expand_ref`, `inspect_ref`, `read_text_ref`); `idempotency_key` + `dispatch_status` (never blindly retry `uncertain`); `expect` receipts on cu_chrome; approve CONFIRM_REQUIRED via `agy-cu --cli approve <id>` + `confirm_token`.
+        - Menus: `include_menus: true` on cu_observe/cu_run (auto in cu_run for MenuBarItem/MenuItem).
+        - Watchdog: untagged CGEvent/AppleScript trips USER_TOOK_OVER. Use cu_* tools, `background: true` for coexistence, and re-call cu_scope after USER_TOOK_OVER.
+        - Prefer cu_script (JSC, all 16 tools) for multi-step flows; call cu_release() when done.
         """
 
     private let session: CUSession
@@ -166,7 +167,17 @@ public final class MCPServer: @unchecked Sendable {
                         "web_only": ["type": "boolean", "description": "Jump straight into AXWebArea web content (skipping browser toolbar chrome) with deeper DOM traversal."],
                         "diff": ["type": "boolean", "description": "Return only incremental AX tree changes (+added/~changed/-removed) since the prior snapshot of this window (falls back to full tree on first read)."],
                         "include_menus": ["type": "boolean", "description": "Also walk the application's native macOS AXMenuBar items so menus can be inspected and triggered in the background."],
-                        "cache": ["type": "boolean", "description": "Allow AXObserver-gated snapshot reuse (<250ms, zero new notifications, zero mutations; default true)."]
+                        "cache": ["type": "boolean", "description": "Allow AXObserver-gated snapshot reuse (<250ms, zero new notifications, zero mutations; default true)."],
+                        "snapshot_id": ["type": "string", "description": "Retained snapshot ID for zero-IPC progressive reads."],
+                        "search": ["type": "string", "description": "Ranked search over retained snapshot nodes."],
+                        "role_filter": ["type": "string", "description": "Optional role filter for retained search."],
+                        "expand_ref": ["type": "string", "description": "Expand descendants of ref from retained snapshot."],
+                        "expand_depth": ["type": "integer", "description": "Max relative depth for expand_ref (default 2)."],
+                        "inspect_ref": ["type": "string", "description": "Inspect full untruncated node and 4-state field availability."],
+                        "read_text_ref": ["type": "string", "description": "Slice text from retained non-secret ref."],
+                        "offset": ["type": "integer", "description": "Offset for retained search/read_text_ref."],
+                        "limit": ["type": "integer", "description": "Page size for retained search/expand_ref."],
+                        "length": ["type": "integer", "description": "Max chars for read_text_ref (default 4096)."]
                     ]
                 ]
             ],
@@ -186,7 +197,10 @@ public final class MCPServer: @unchecked Sendable {
                         "prefer_ax": ["type": "boolean", "description": "Use AXPress before CGEvent (default true)."],
                         "ax_action": ["type": "string", "description": "Invoke a specific advertised AX action on ref (e.g. 'AXShowMenu', 'AXIncrement', 'AXDecrement', 'AXConfirm', 'AXCancel') without HID mouse movement."],
                         "relative": ["type": "boolean", "description": "Interpret x and y as normalized 0..999 thousandths of the scoped window width/height (works after AX observe without an image_id)."],
-                        "dry_run": ["type": "boolean", "description": "Validate target, risk_tier, and all safety checks without clicking."]
+                        "dry_run": ["type": "boolean", "description": "Validate target, risk_tier, and all safety checks without clicking."],
+                        "expected_state_hash": ["type": "string", "description": "Fail closed (STATE_MISMATCH) if UI state_hash drifted."],
+                        "confirm_token": ["type": "string", "description": "Single-use approval_id for an approved CONFIRM_REQUIRED call."],
+                        "idempotency_key": ["type": "string", "description": "Optional key preventing duplicate dispatch or uncertain replay."]
                     ]
                 ]
             ],
@@ -200,7 +214,10 @@ public final class MCPServer: @unchecked Sendable {
                         "ref": ["type": "string", "description": "Optional AX ref to focus/target."],
                         "mode": ["type": "string", "enum": ["auto", "set_value", "keys", "paste"]],
                         "clear_first": ["type": "boolean", "description": "Select-all and delete before typing."],
-                        "dry_run": ["type": "boolean", "description": "Validate target, secret-field policy, and risk_tier without typing."]
+                        "dry_run": ["type": "boolean", "description": "Validate target, secret-field policy, and risk_tier without typing."],
+                        "expected_state_hash": ["type": "string", "description": "Fail closed (STATE_MISMATCH) if UI state_hash drifted."],
+                        "confirm_token": ["type": "string", "description": "Single-use approval_id for an approved CONFIRM_REQUIRED call."],
+                        "idempotency_key": ["type": "string", "description": "Optional key preventing duplicate dispatch or uncertain replay."]
                     ],
                     "required": ["text"]
                 ]
@@ -213,7 +230,10 @@ public final class MCPServer: @unchecked Sendable {
                     "properties": [
                         "combo": ["type": "string", "description": "Key combination like 'cmd+s' or 'return'."],
                         "repeat": ["type": "integer", "description": "Repeat count 1..20 (default 1)."],
-                        "dry_run": ["type": "boolean", "description": "Validate key combo, destructive policy, and risk_tier without pressing keys."]
+                        "dry_run": ["type": "boolean", "description": "Validate key combo, destructive policy, and risk_tier without pressing keys."],
+                        "expected_state_hash": ["type": "string", "description": "Fail closed (STATE_MISMATCH) if UI state_hash drifted."],
+                        "confirm_token": ["type": "string", "description": "Single-use approval_id for an approved CONFIRM_REQUIRED call."],
+                        "idempotency_key": ["type": "string", "description": "Optional key preventing duplicate dispatch or uncertain replay."]
                     ],
                     "required": ["combo"]
                 ]
@@ -249,7 +269,10 @@ public final class MCPServer: @unchecked Sendable {
                         "to_x": ["type": "number"],
                         "to_y": ["type": "number"],
                         "relative": ["type": "boolean", "description": "Interpret from_x/from_y and to_x/to_y as 0..999 thousandths of the scoped window bounds."],
-                        "duration_ms": ["type": "integer"]
+                        "duration_ms": ["type": "integer"],
+                        "expected_state_hash": ["type": "string", "description": "Fail closed (STATE_MISMATCH) if UI state_hash drifted."],
+                        "confirm_token": ["type": "string", "description": "Single-use approval_id for an approved CONFIRM_REQUIRED call."],
+                        "idempotency_key": ["type": "string", "description": "Optional key preventing duplicate dispatch or uncertain replay."]
                     ]
                 ]
             ],
@@ -278,6 +301,9 @@ public final class MCPServer: @unchecked Sendable {
                         "goal": ["type": "string", "description": "Optional goal label for speculative plan caching/replay."],
                         "cache_mode": ["type": "string", "enum": ["auto", "replay_only", "bypass"], "description": "Plan cache policy (default 'auto')."],
                         "include_menus": ["type": "boolean", "description": "Also walk the application's native macOS AXMenuBar items during cu_run (auto-enabled when any step targets MenuBarItem or MenuItem)."],
+                        "expected_state_hash": ["type": "string", "description": "Fail closed (STATE_MISMATCH) if UI state_hash drifted."],
+                        "confirm_token": ["type": "string", "description": "Single-use approval_id for an approved CONFIRM_REQUIRED call."],
+                        "idempotency_key": ["type": "string", "description": "Optional key preventing duplicate dispatch or uncertain replay."],
                         "steps": [
                             "type": "array",
                             "description": "Ordered UI steps (action: click|type|key|scroll|wait|assert) with ref or semantic target {role,label,contains,path_hint} and optional expect predicate.",
@@ -354,7 +380,11 @@ public final class MCPServer: @unchecked Sendable {
                         "path": ["type": "string", "description": "Local non-sensitive file path to populate into Chrome <input type=\"file\"> (required for upload_file)."],
                         "selector": ["type": "string", "description": "Optional CSS selector for target <input type=\"file\"> (searched across document and open Shadow DOM)."],
                         "trigger_selector": ["type": "string", "description": "Optional CSS selector for upload button/trigger to click while intercepting HTMLInputElement.prototype.click so Chrome never opens NSOpenPanel."],
-                        "drop_selector": ["type": "string", "description": "Optional CSS selector for a drag-and-drop upload zone to receive synthetic dragenter/dragover/drop events with a File DataTransfer."]
+                        "drop_selector": ["type": "string", "description": "Optional CSS selector for a drag-and-drop upload zone to receive synthetic dragenter/dragover/drop events with a File DataTransfer."],
+                        "expected_dom_hash": ["type": "string", "description": "Fail closed (STATE_MISMATCH) if Chrome dom_hash changed before eval/upload_file."],
+                        "expect": ["type": "object", "description": "Optional postcondition receipt (url_contains, title_contains, selector_exists, selector_absent, selector_count {selector, exact?, min?, max?}, text_contains, text_absent, timeout_ms)."],
+                        "confirm_token": ["type": "string", "description": "Single-use approval_id for an approved CONFIRM_REQUIRED call."],
+                        "idempotency_key": ["type": "string", "description": "Optional key preventing duplicate dispatch or uncertain replay."]
                     ],
                     "required": ["action"]
                 ]
@@ -398,7 +428,9 @@ public final class MCPServer: @unchecked Sendable {
                             "description": "System action to run or check."
                         ],
                         "value": ["type": "string", "description": "For volume_set: integer 0..100. For dark_mode_set: 'on' or 'off'."],
-                        "dry_run": ["type": "boolean", "description": "Classify risk_tier and check preconditions without executing."]
+                        "dry_run": ["type": "boolean", "description": "Classify risk_tier and check preconditions without executing."],
+                        "confirm_token": ["type": "string", "description": "Single-use approval_id for an approved CONFIRM_REQUIRED call."],
+                        "idempotency_key": ["type": "string", "description": "Optional key preventing duplicate dispatch or uncertain replay."]
                     ],
                     "required": ["action"]
                 ]

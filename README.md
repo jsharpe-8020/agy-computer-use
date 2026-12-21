@@ -102,7 +102,15 @@ Measured on Apple Silicon (`arm64`, macOS `27.2.0`, 12 CPUs, Dell U4919DW `5120x
 - **Calculator (9-op arithmetic):** Passed in `171 ms`, AX readback `val="45"`.
 - **TextEdit (Unicode + emoji + multi-line clipboard restore):** Passed (`"Carmack + Dean 🚀 λ=42\nLine two ✓"`), clipboard SHA-256 intact.
 - **Claude Held-Out Faults ([`benchmarks/claude_heldout_faults.json`](benchmarks/claude_heldout_faults.json)):** **13/13 passed** (`D1`, `D2a`, `D2b`, `D3`, `D4`, `D5`, `S1`–`S7`) — SHA-256 `79486930e0ee3134631a2cc2284b2ee7bd03b034ce5fe305628bb3c81bc270f8`.
-- **Unit Test Suite (`agy-cu-tests`):** **255/255 native checks pass, 0 failed** (`make test`).
+- **Unit Test Suite (`agy-cu-tests`):** **504/504 native checks pass, 0 failed** (`make test`).
+
+### What's New in v3.1.0 (5 NOCA-Inspired Out-of-Model Controls)
+
+- **Pre-click occlusion & state/DOM hash binding:** `CGEvent` clicks and drags call `topmostWindowAtPoint` before dispatch and fail closed with `WINDOW_OCCLUDED` when another window slides over the target. Native mutations accept `expected_state_hash`; Chrome `eval`/`upload_file` accept `expected_dom_hash` (computed in-page via FNV-1a 64-bit, excluding password values) and fail closed with `STATE_MISMATCH` on drift.
+- **Single-use exact-call approvals (`confirm_token`):** `CONFIRM_REQUIRED` emits a state-bound `approval_id` (`~/.cache/agy-cu/approvals.json`, `0600`, symlink-refused) and CLI command `agy-cu --cli approve <id>`. Passing `confirm_token` consumes the approval once only if `(tool, canonicalArgsHash, stateBinding)` match exactly; `DENIED_APP` rules always supersede approvals.
+- **Progressive retained AX reads (`cu_observe`) & 4-state availability:** Normal `cu_observe(mode: "ax")` retains up to 600 nodes in memory (30s TTL) and emits `snapshot_id`. Follow-up `search` (+ `role_filter`), `expand_ref` (+ `expand_depth`), `inspect_ref` (full node + `field_availability`), and `read_text_ref` (`offset`/`length`, secret-blocked) run with zero live OS IPC. `AXNodeInfo` now reports `value_status` (`present` | `redacted` | `not_collected` | `not_supported`).
+- **Idempotency keys & tri-state `dispatch_status`:** Mutating calls emit `dispatch_status` (`dispatched` | `not_dispatched` | `uncertain`). `uncertain` failures automatically advance the epoch and forbid blind replay; passing `idempotency_key` replays settled `dispatched` calls, blocks conflicting reuse (`IDEMPOTENCY_CONFLICT`), and allows clean retry after pre-dispatch refusals.
+- **Declarative `cu_chrome` `expect` receipts:** Attach `expect` (`url_contains`, `title_contains`, `selector_exists`, `selector_absent`, `selector_count {selector, exact?, min?, max?}`, `text_contains`, `text_absent`, `timeout_ms`) to `navigate`, `eval`, or `upload_file` for atomic postcondition evidence (`expect_verified`, `expect_evidence`).
 
 ### What's New in v2.5.0 (Best of DeepSeek `dsh-cua` + OpenDive `fastcu`)
 

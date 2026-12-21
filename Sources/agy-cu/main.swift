@@ -188,8 +188,28 @@ struct AgyCUEntrypoint {
                 let list = RecipeStore().list().map { $0.toSummaryDict() }
                 stdoutWriter.writeLine(JSONCodec.stringify(["ok": true, "count": list.count, "recipes": list], pretty: true))
                 exit(0)
+            case "approvals":
+                let pending = ExactApprovalStore().listPending().map { $0.toDict() }
+                stdoutWriter.writeLine(JSONCodec.stringify(["ok": true, "count": pending.count, "approvals": pending], pretty: true))
+                exit(0)
+            case "approve":
+                guard args.count >= 4 else {
+                    writeStderr("Usage: agy-cu --cli approve <approval_id>")
+                    exit(2)
+                }
+                do {
+                    let rec = try ExactApprovalStore().approve(id: args[3])
+                    stdoutWriter.writeLine(JSONCodec.stringify(["ok": true, "approved": rec.toDict()], pretty: true))
+                    exit(0)
+                } catch let err as CUError {
+                    stdoutWriter.writeLine(JSONCodec.stringify(err.toDictionary(), pretty: true))
+                    exit(1)
+                } catch {
+                    stdoutWriter.writeLine(JSONCodec.stringify(["ok": false, "error_code": "APPROVAL_INVALID", "message": error.localizedDescription], pretty: true))
+                    exit(1)
+                }
             default:
-                writeStderr("Usage: agy-cu [--profile full|minimal] [--daemon [--node-port <p>]|--connect [--autostart]] [--socket <path>] [--cli status|apps|reap|replay|export-fault|recipes]")
+                writeStderr("Usage: agy-cu [--profile full|minimal] [--daemon [--node-port <p>]|--connect [--autostart]] [--socket <path>] [--cli status|apps|reap|replay|export-fault|recipes|approvals|approve <id>]")
                 exit(2)
             }
         }

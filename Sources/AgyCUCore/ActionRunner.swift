@@ -80,6 +80,7 @@ public final class ActionRunner {
         background: Bool = false,
         webOnly: Bool = false,
         includeMenus: Bool = false,
+        topmostWindowProvider: ((GlobalPoint) -> CGWindowID?)? = nil,
         isCancelled: () -> Bool = { false }
     ) throws -> RunResult {
         let isBrowser = AXEngine.isBrowserOrElectron(bundleId)
@@ -352,6 +353,7 @@ public final class ActionRunner {
                                 throw CUError(.outOfBounds, "Target outside scoped window.")
                             }
                             try input.ensureFocusedForHID(pid: pid, axWindow: axWindow)
+                            try CUSession.validatePointUnoccluded(point: pt, expectedWindowId: windowId, topmostWindowProvider: topmostWindowProvider)
                             try input.click(at: pt, button: button, count: count, modifiers: modFlags, restoreCursor: true)
                             method = "cgevent_at_ref"
                         }
@@ -370,6 +372,7 @@ public final class ActionRunner {
                         )
                         targetSummary = "pixel(\(Int(px)),\(Int(py)))"
                         try input.ensureFocusedForHID(pid: pid, axWindow: axWindow)
+                        try CUSession.validatePointUnoccluded(point: pt, expectedWindowId: windowId, topmostWindowProvider: topmostWindowProvider)
                         try input.click(at: pt, button: button, count: count, modifiers: modFlags, restoreCursor: true)
                         method = "cgevent_pixel"
                     } else {

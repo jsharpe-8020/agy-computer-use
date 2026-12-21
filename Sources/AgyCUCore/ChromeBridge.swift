@@ -1,4 +1,5 @@
 import ApplicationServices
+import CryptoKit
 import Darwin
 import Foundation
 import JavaScriptCore
@@ -1860,6 +1861,189 @@ public final class ChromeBridge {
         ]
     }
 
+    /// Declarative postcondition specification for `cu_chrome` (`navigate`, `eval`, `upload_file`).
+    public struct ChromeExpectSpec: Sendable {
+        public let urlContains: String?
+        public let titleContains: String?
+        public let selectorExists: String?
+        public let selectorAbsent: String?
+        public let selectorCountSelector: String?
+        public let selectorCountExact: Int?
+        public let selectorCountMin: Int?
+        public let selectorCountMax: Int?
+        public let textContains: String?
+        public let textAbsent: String?
+        public let timeoutMs: Int
+
+        public init(
+            urlContains: String? = nil,
+            titleContains: String? = nil,
+            selectorExists: String? = nil,
+            selectorAbsent: String? = nil,
+            selectorCountSelector: String? = nil,
+            selectorCountExact: Int? = nil,
+            selectorCountMin: Int? = nil,
+            selectorCountMax: Int? = nil,
+            textContains: String? = nil,
+            textAbsent: String? = nil,
+            timeoutMs: Int = 0
+        ) {
+            self.urlContains = urlContains
+            self.titleContains = titleContains
+            self.selectorExists = selectorExists
+            self.selectorAbsent = selectorAbsent
+            self.selectorCountSelector = selectorCountSelector
+            self.selectorCountExact = selectorCountExact
+            self.selectorCountMin = selectorCountMin
+            self.selectorCountMax = selectorCountMax
+            self.textContains = textContains
+            self.textAbsent = textAbsent
+            self.timeoutMs = max(0, min(15_000, timeoutMs))
+        }
+
+        public static func parse(_ raw: Any?) throws -> ChromeExpectSpec? {
+            guard let raw else { return nil }
+            guard let dict = raw as? [String: Any] else {
+                throw CUError(.invalidParams, "cu_chrome 'expect' must be an object.")
+            }
+            func nonEmptyStr(_ key: String) -> String? {
+                guard let s = dict[key] as? String else { return nil }
+                let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
+            func optInt(_ key: String) throws -> Int? {
+                guard let v = dict[key] else { return nil }
+                if v is NSNull { return nil }
+                if let n = v as? NSNumber {
+                    if CFGetTypeID(n) == CFBooleanGetTypeID() {
+                        throw CUError(.invalidParams, "expect.\(key) must be an integer.")
+                    }
+                    let d = n.doubleValue
+                    guard d.isFinite && floor(d) == d else {
+                        throw CUError(.invalidParams, "expect.\(key) must be an integer.")
+                    }
+                    return n.intValue
+                }
+                throw CUError(.invalidParams, "expect.\(key) must be an integer.")
+            }
+
+            let urlContains = nonEmptyStr("url_contains")
+            let titleContains = nonEmptyStr("title_contains")
+            let selectorExists = nonEmptyStr("selector_exists")
+            let selectorAbsent = nonEmptyStr("selector_absent")
+            let textContains = nonEmptyStr("text_contains")
+            let textAbsent = nonEmptyStr("text_absent")
+            var countSel: String?
+            var countExact: Int?
+            var countMin: Int?
+            var countMax: Int?
+            if let scRaw = dict["selector_count"] {
+                guard let sc = scRaw as? [String: Any] else {
+                    throw CUError(.invalidParams, "expect.selector_count must be an object {selector, exact?, min?, max?}.")
+                }
+                if let s = sc["selector"] as? String {
+                    let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !t.isEmpty { countSel = t }
+                }
+                if countSel == nil {
+                    throw CUError(.invalidParams, "expect.selector_count requires a non-empty 'selector'.")
+                }
+                if let n = sc["exact"] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() { countExact = n.intValue }
+                if let n = sc["min"] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() { countMin = n.intValue }
+                if let n = sc["max"] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() { countMax = n.intValue }
+                if countExact == nil && countMin == nil && countMax == nil {
+                    throw CUError(.invalidParams, "expect.selector_count requires at least one of 'exact', 'min', or 'max'.")
+                }
+            }
+            let timeoutMs = try optInt("timeout_ms") ?? 0
+            let hasAny = (urlContains != nil || titleContains != nil || selectorExists != nil ||
+                          selectorAbsent != nil || countSel != nil || textContains != nil || textAbsent != nil)
+            guard hasAny else {
+                throw CUError(.invalidParams, "cu_chrome 'expect' must specify at least one predicate (url_contains, title_contains, selector_exists, selector_absent, selector_count, text_contains, text_absent).")
+            }
+            return ChromeExpectSpec(
+                urlContains: urlContains,
+                titleContains: titleContains,
+                selectorExists: selectorExists,
+                selectorAbsent: selectorAbsent,
+                selectorCountSelector: countSel,
+                selectorCountExact: countExact,
+                selectorCountMin: countMin,
+                selectorCountMax: countMax,
+                textContains: textContains,
+                textAbsent: textAbsent,
+                timeoutMs: timeoutMs
+            )
+        }
+    }
+
+    /// Deterministic in-page FNV-1a 64-bit structural DOM fingerprint (two 32-bit halves -> 16-char hex).
+    /// Walks document + open Shadow DOM + same-origin iframes and NEVER hashes secret/password values.
+    public static let domHashHelperJS: String = """
+    const __agyDomHash = () => {
+      let h1 = 0x811c9dc5 >>> 0;
+      let h2 = 0x811c9dc5 ^ 0x9e3779b9;
+      const mix = (str) => {
+        const s = String(str || '');
+        for (let i = 0; i < s.length; i++) {
+          const c = s.charCodeAt(i);
+          h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+          h2 = Math.imul(h2 ^ (c + i), 0x01000193) >>> 0;
+        }
+        h1 = Math.imul(h1 ^ 0x7c, 0x01000193) >>> 0;
+        h2 = Math.imul(h2 ^ 0x7c, 0x01000193) >>> 0;
+      };
+      const secretRe = /pass(word|code|phrase)?|secret|token|otp|2fa|mfa|cvv|cvc|ssn|pin|auth[-_]?code|cc[-_ ]?(number|csc|cvv|cvc|exp|name)|card[-_ ]?(number|num)|iban|routing|account[-_ ]?num|credit[-_ ]?card|security[-_ ]?code/i;
+      const sel = 'a, button, input, textarea, select, [role="button"], [role="link"], [role="textbox"], [contenteditable="true"]';
+      mix((typeof location !== 'undefined' && location.href) || '');
+      mix((typeof document !== 'undefined' && document.title) || '');
+      const nodes = [];
+      const walk = (root) => {
+        if (!root || nodes.length >= 300) return;
+        if (root.nodeType === 1 && root.matches && root.matches(sel)) nodes.push(root);
+        if (root.shadowRoot) walk(root.shadowRoot);
+        if (root.tagName === 'IFRAME') {
+          try { if (root.contentDocument && root.contentDocument.body) walk(root.contentDocument.body); } catch (_) {}
+        }
+        const kids = root.children || [];
+        for (let i = 0; i < kids.length && nodes.length < 300; i++) walk(kids[i]);
+      };
+      if (typeof document !== 'undefined') walk(document.body || document.documentElement);
+      for (let i = 0; i < nodes.length; i++) {
+        const el = nodes[i];
+        const tag = (el.tagName || '').toLowerCase();
+        const type = (el.getAttribute && el.getAttribute('type') || '').toLowerCase();
+        const role = (el.getAttribute && el.getAttribute('role') || '').toLowerCase();
+        const id = el.id || '';
+        const name = (el.getAttribute && el.getAttribute('name') || '');
+        const aria = (el.getAttribute && el.getAttribute('aria-label') || '');
+        const meta = type + ' ' + name + ' ' + id + ' ' + aria;
+        const isSecret = (tag === 'input' && type === 'password') || secretRe.test(meta);
+        const label = isSecret ? (aria || name || id) : ((aria || el.innerText || el.textContent || name || id || '').replace(/\\s+/g, ' ').trim().slice(0, 80));
+        mix(tag + ':' + role + ':' + id + ':' + name + ':' + (el.disabled ? '1' : '0') + ':' + label);
+      }
+      return (h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0');
+    };
+    """
+
+    /// Swift-side deterministic structural DOM fingerprint helper for unit tests and offline checks.
+    public static func computeDOMHash(url: String, title: String, elements: [[String: Any]]) -> String {
+        var lines: [String] = [url, title]
+        lines.reserveCapacity(elements.count + 2)
+        for el in elements.prefix(300) {
+            let tag = (el["tag"] as? String ?? "").lowercased()
+            let role = (el["role"] as? String ?? "").lowercased()
+            let id = el["id"] as? String ?? ""
+            let name = el["name"] as? String ?? ""
+            let disabled = ((el["disabled"] as? Bool) ?? false) ? "1" : "0"
+            let label = (el["redacted"] as? Bool == true) ? "" : (el["label"] as? String ?? "")
+            lines.append("\(tag):\(role):\(id):\(name):\(disabled):\(label)")
+        }
+        let data = Data(lines.joined(separator: "\n").utf8)
+        let digest = SHA256.hash(data: data)
+        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
     public func domSnapshot(
         maxElements: Int = 120,
         windowIndex: Int? = nil,
@@ -1875,6 +2059,7 @@ public final class ChromeBridge {
           if (!href.startsWith('http://') && !href.startsWith('https://')) {
             return JSON.stringify({ error: 'BLOCKED_SCHEME', url: location.href || '' });
           }
+          \(ChromeBridge.domHashHelperJS)
           const maxEl = \(clampedMax);
           const secretRe = /pass(word|code|phrase)?|secret|token|otp|2fa|mfa|cvv|cvc|ssn|pin|auth[-_]?code|cc[-_ ]?(number|csc|cvv|cvc|exp|name)|card[-_ ]?(number|num)|iban|routing|account[-_ ]?num|credit[-_ ]?card|security[-_ ]?code/i;
           const sel = 'a, button, input, textarea, select, [role="button"], [role="link"], [role="textbox"], [contenteditable="true"]';
@@ -1951,6 +2136,7 @@ public final class ChromeBridge {
           return JSON.stringify({
             title: document.title || '',
             url: location.href || '',
+            dom_hash: __agyDomHash(),
             viewport: [window.innerWidth, window.innerHeight],
             element_count: items.length,
             redacted_count: redactedCount,
@@ -2114,8 +2300,16 @@ public final class ChromeBridge {
         return parsed
     }
 
-    public static func evalWrapperJS(_ userJS: String) -> String {
+    public static func evalWrapperJS(_ userJS: String, expectedDomHash: String? = nil) -> String {
         let trimmed = userJS.trimmingCharacters(in: .whitespacesAndNewlines)
+        let expected = expectedDomHash?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let preCheck: String = expected.isEmpty ? "" : """
+            const __expectedDomHash = \(ChromeBridge.jsStringLiteral(expected));
+            const __actualDomHash = __agyDomHash();
+            if (__actualDomHash !== __expectedDomHash) {
+              return JSON.stringify({ ok: false, error: 'DOM_HASH_MISMATCH', expected_dom_hash: __expectedDomHash, actual_dom_hash: __actualDomHash });
+            }
+        """
         return """
         (() => {
           try {
@@ -2123,13 +2317,17 @@ public final class ChromeBridge {
             if (!href.startsWith('http://') && !href.startsWith('https://')) {
               return JSON.stringify({ ok: false, error: 'BLOCKED_SCHEME' });
             }
+            \(ChromeBridge.domHashHelperJS)
+        \(preCheck)
             const __r = (() => { return (
         \(trimmed)
             ); })();
             if (__r && typeof __r.then === 'function') {
               return JSON.stringify({ ok: false, error: 'ASYNC_PROMISE_UNSUPPORTED' });
             }
-            return JSON.stringify({ ok: true, result: __r === undefined ? null : __r });
+            let __domHashAfter = '';
+            try { __domHashAfter = __agyDomHash(); } catch (_) {}
+            return JSON.stringify({ ok: true, dom_hash: __domHashAfter, result: __r === undefined ? null : __r });
           } catch (__e) {
             return JSON.stringify({ ok: false, error: 'JS_EXCEPTION', message: __e ? (String(__e) + (__e.stack ? '\\n' + __e.stack : '')) : 'Unknown JS error' });
           }
@@ -2142,14 +2340,15 @@ public final class ChromeBridge {
         windowIndex: Int? = nil,
         tabIndex: Int? = nil,
         tabId: Int? = nil,
-        expectedUrlContains: String? = nil
+        expectedUrlContains: String? = nil,
+        expectedDomHash: String? = nil
     ) throws -> [String: Any] {
         try ChromeBridge.validatePositiveIndices(windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId)
         if case .failure(let err) = ChromeBridge.validateJavaScript(js) {
             throw err
         }
 
-        let wrapped = ChromeBridge.evalWrapperJS(js)
+        let wrapped = ChromeBridge.evalWrapperJS(js, expectedDomHash: expectedDomHash)
         // Fast path: only use CDP shortcut when caller did not specify explicit tab/window identity
         // and needle uniquely matches a target URL outside query/fragment.
         if tabId == nil && windowIndex == nil && tabIndex == nil,
@@ -2165,13 +2364,23 @@ public final class ChromeBridge {
             let cdpRes = cdpClient.evaluate(target: matches[0], expression: wrapped, timeoutSec: 5.0)
             if cdpRes.ok, let jsonStr = cdpRes.value as? String,
                let data = jsonStr.data(using: .utf8),
-               var parsed = JSONCodec.parseObject(data),
-               parsed["error"] == nil {
-                parsed["action"] = "eval"
-                parsed["backend"] = "cdp"
-                parsed["url"] = matches[0].url
-                parsed["title"] = matches[0].title
-                return parsed
+               var parsed = JSONCodec.parseObject(data) {
+                if (parsed["error"] as? String) == "DOM_HASH_MISMATCH" {
+                    let exp = parsed["expected_dom_hash"] as? String ?? ""
+                    let act = parsed["actual_dom_hash"] as? String ?? ""
+                    throw CUError(
+                        .stateMismatch,
+                        "Chrome DOM changed before eval (expected dom_hash '\(exp)', actual '\(act)'). Capture a fresh dom_snapshot before retrying.",
+                        details: ["expected_dom_hash": exp, "actual_dom_hash": act]
+                    )
+                }
+                if parsed["error"] == nil {
+                    parsed["action"] = "eval"
+                    parsed["backend"] = "cdp"
+                    parsed["url"] = matches[0].url
+                    parsed["title"] = matches[0].title
+                    return parsed
+                }
             }
         }
         let execResult = try executeAtomicJS(wrapped, windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId, expectedUrlContains: expectedUrlContains)
@@ -2183,6 +2392,15 @@ public final class ChromeBridge {
         if let errTag = parsed["error"] as? String {
             if errTag == "BLOCKED_SCHEME" {
                 throw CUError(.deniedApp, "Blocked restricted URL scheme inside cu_chrome eval.")
+            }
+            if errTag == "DOM_HASH_MISMATCH" {
+                let exp = parsed["expected_dom_hash"] as? String ?? ""
+                let act = parsed["actual_dom_hash"] as? String ?? ""
+                throw CUError(
+                    .stateMismatch,
+                    "Chrome DOM changed before eval (expected dom_hash '\(exp)', actual '\(act)'). Capture a fresh dom_snapshot before retrying.",
+                    details: ["expected_dom_hash": exp, "actual_dom_hash": act]
+                )
             }
             if errTag == "ASYNC_PROMISE_UNSUPPORTED" {
                 throw CUError(.invalidParams, "cu_chrome eval received an async Promise; only synchronous expressions are supported.")
@@ -2199,6 +2417,146 @@ public final class ChromeBridge {
         if let tid = execResult.tabId { parsed["tab_id"] = tid }
         if let wid = execResult.chromeWindowId { parsed["chrome_window_id"] = wid }
         return parsed
+    }
+
+    public static func buildExpectVerificationJS(_ spec: ChromeExpectSpec) -> String {
+        let urlNeedle = ChromeBridge.jsStringLiteral(spec.urlContains ?? "")
+        let titleNeedle = ChromeBridge.jsStringLiteral(spec.titleContains ?? "")
+        let selExists = ChromeBridge.jsStringLiteral(spec.selectorExists ?? "")
+        let selAbsent = ChromeBridge.jsStringLiteral(spec.selectorAbsent ?? "")
+        let selCountSel = ChromeBridge.jsStringLiteral(spec.selectorCountSelector ?? "")
+        let selCountExact = spec.selectorCountExact.map(String.init) ?? "null"
+        let selCountMin = spec.selectorCountMin.map(String.init) ?? "null"
+        let selCountMax = spec.selectorCountMax.map(String.init) ?? "null"
+        let textContains = ChromeBridge.jsStringLiteral(spec.textContains ?? "")
+        let textAbsent = ChromeBridge.jsStringLiteral(spec.textAbsent ?? "")
+        return """
+        (() => {
+          const href = (typeof location !== 'undefined' && location.href ? location.href : '').toLowerCase();
+          if (!href.startsWith('http://') && !href.startsWith('https://')) {
+            return JSON.stringify({ ok: false, error: 'BLOCKED_SCHEME' });
+          }
+          \(ChromeBridge.domHashHelperJS)
+          const collectRoots = (root, out = []) => {
+            if (!root || out.includes(root)) return out;
+            out.push(root);
+            const all = root.querySelectorAll ? root.querySelectorAll('*') : [];
+            for (const el of all) {
+              if (el.shadowRoot) collectRoots(el.shadowRoot, out);
+              if (el.tagName === 'IFRAME') {
+                try { if (el.contentDocument) collectRoots(el.contentDocument, out); } catch (_) {}
+              }
+            }
+            return out;
+          };
+          const queryAllDeep = (sel) => {
+            if (!sel) return [];
+            const roots = collectRoots(document, []);
+            const res = [];
+            for (const r of roots) {
+              if (r.querySelectorAll) {
+                for (const el of r.querySelectorAll(sel)) res.push(el);
+              }
+            }
+            return res;
+          };
+          const urlCur = String((typeof location !== 'undefined' && location.href) || '');
+          const titleCur = String((typeof document !== 'undefined' && document.title) || '');
+          const bodyText = String((document.body && document.body.innerText) || '');
+          const failed = [];
+          const evidence = { url: urlCur, title: titleCur, dom_hash: __agyDomHash() };
+
+          const urlNeedle = \(urlNeedle);
+          if (urlNeedle && !urlCur.toLowerCase().includes(urlNeedle.toLowerCase())) {
+            failed.push('url_contains');
+          }
+          const titleNeedle = \(titleNeedle);
+          if (titleNeedle && !titleCur.toLowerCase().includes(titleNeedle.toLowerCase())) {
+            failed.push('title_contains');
+          }
+          const selExists = \(selExists);
+          if (selExists) {
+            const existsCount = queryAllDeep(selExists).length;
+            evidence.selector_exists = existsCount > 0;
+            if (existsCount === 0) failed.push('selector_exists');
+          }
+          const selAbsent = \(selAbsent);
+          if (selAbsent) {
+            const absentCount = queryAllDeep(selAbsent).length;
+            evidence.selector_absent = absentCount === 0;
+            if (absentCount > 0) failed.push('selector_absent');
+          }
+          const selCountSel = \(selCountSel);
+          if (selCountSel) {
+            const cnt = queryAllDeep(selCountSel).length;
+            evidence.selector_count = cnt;
+            const exact = \(selCountExact);
+            const minV = \(selCountMin);
+            const maxV = \(selCountMax);
+            if (exact !== null && cnt !== exact) failed.push('selector_count.exact');
+            if (minV !== null && cnt < minV) failed.push('selector_count.min');
+            if (maxV !== null && cnt > maxV) failed.push('selector_count.max');
+          }
+          const textContains = \(textContains);
+          if (textContains) {
+            const matched = bodyText.toLowerCase().includes(textContains.toLowerCase());
+            evidence.text_matched = matched;
+            if (!matched) failed.push('text_contains');
+          }
+          const textAbsent = \(textAbsent);
+          if (textAbsent) {
+            const found = bodyText.toLowerCase().includes(textAbsent.toLowerCase());
+            evidence.text_absent = !found;
+            if (found) failed.push('text_absent');
+          }
+          return JSON.stringify({ ok: failed.length === 0, failed_checks: failed, evidence });
+        })()
+        """
+    }
+
+    public func verifyExpect(
+        _ spec: ChromeExpectSpec,
+        windowIndex: Int? = nil,
+        tabIndex: Int? = nil,
+        tabId: Int? = nil,
+        expectedUrlContains: String? = nil
+    ) throws -> [String: Any] {
+        let js = ChromeBridge.buildExpectVerificationJS(spec)
+        let deadline = Date().addingTimeInterval(Double(spec.timeoutMs) / 1000.0)
+        var lastFailed: [String] = []
+        var lastEvidence: [String: Any] = [:]
+
+        repeat {
+            let execResult = try executeAtomicJS(
+                js,
+                windowIndex: windowIndex,
+                tabIndex: tabIndex,
+                tabId: tabId,
+                expectedUrlContains: expectedUrlContains
+            )
+            guard let data = execResult.payload.data(using: .utf8),
+                  let parsed = JSONCodec.parseObject(data) else {
+                throw CUError(.actionFailed, "Unexpected expect verification payload from Chrome.")
+            }
+            if (parsed["error"] as? String) == "BLOCKED_SCHEME" {
+                throw CUError(.deniedApp, "Blocked restricted URL scheme during expect verification.")
+            }
+            lastEvidence = (parsed["evidence"] as? [String: Any]) ?? [:]
+            if (parsed["ok"] as? Bool) == true {
+                return lastEvidence
+            }
+            lastFailed = (parsed["failed_checks"] as? [String]) ?? ["unknown"]
+            if Date() >= deadline {
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.15)
+        } while true
+
+        throw CUError(
+            .predicateFailed,
+            "Chrome expect postcondition failed: \(lastFailed.joined(separator: ", ")).",
+            details: ["failed_checks": lastFailed, "evidence": lastEvidence]
+        )
     }
 
     public static let maxUploadBytes = 25 * 1024 * 1024
@@ -2391,7 +2749,8 @@ public final class ChromeBridge {
         windowIndex: Int? = nil,
         tabIndex: Int? = nil,
         tabId: Int? = nil,
-        expectedUrlContains: String? = nil
+        expectedUrlContains: String? = nil,
+        expectedDomHash: String? = nil
     ) throws -> [String: Any] {
         try ChromeBridge.validatePositiveIndices(windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId)
         let trimmedPath = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2429,9 +2788,11 @@ public final class ChromeBridge {
         let trimmedTrigger = triggerSelector?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let trimmedDrop = dropSelector?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
+        let expectedDomHashTrimmed = expectedDomHash?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         // Fast CDP path for <input type="file"> (handles closed Shadow DOM without DataTransfer JS).
-        // Only engage when no explicit tab/window identity is requested and URL matches outside query/fragment.
-        if tabId == nil && windowIndex == nil && tabIndex == nil,
+        // Only engage when no explicit tab/window identity is requested, no expectedDomHash guard is set,
+        // and URL matches outside query/fragment.
+        if tabId == nil && windowIndex == nil && tabIndex == nil && expectedDomHashTrimmed.isEmpty,
            !trimmedSelector.isEmpty && trimmedTrigger.isEmpty && trimmedDrop.isEmpty,
            ChromeCDPClient.isEnabled,
            let needle = expectedUrlContains?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -2464,6 +2825,14 @@ public final class ChromeBridge {
             const href = (location.href || '').toLowerCase();
             if (!href.startsWith('http://') && !href.startsWith('https://')) {
               return JSON.stringify({ ok: false, error: 'BLOCKED_SCHEME' });
+            }
+            \(ChromeBridge.domHashHelperJS)
+            const expectedDomHash = \(ChromeBridge.jsStringLiteral(expectedDomHashTrimmed));
+            if (expectedDomHash) {
+              const actualDomHash = __agyDomHash();
+              if (actualDomHash !== expectedDomHash) {
+                return JSON.stringify({ ok: false, error: 'DOM_HASH_MISMATCH', expected_dom_hash: expectedDomHash, actual_dom_hash: actualDomHash });
+              }
             }
             const collectRoots = (root, out = []) => {
               if (!root || out.includes(root)) return out;
@@ -2519,6 +2888,7 @@ public final class ChromeBridge {
               }
               return JSON.stringify({
                 ok: true,
+                dom_hash: __agyDomHash(),
                 file_name: fileName,
                 mime_type: mimeType,
                 byte_count: bytes.length,
@@ -2602,6 +2972,7 @@ public final class ChromeBridge {
 
             return JSON.stringify({
               ok: true,
+              dom_hash: __agyDomHash(),
               file_name: fileName,
               mime_type: mimeType,
               byte_count: bytes.length,
@@ -2631,6 +3002,15 @@ public final class ChromeBridge {
         if let errTag = parsed["error"] as? String {
             if errTag == "BLOCKED_SCHEME" {
                 throw CUError(.deniedApp, "Blocked restricted URL scheme inside cu_chrome upload_file.")
+            }
+            if errTag == "DOM_HASH_MISMATCH" {
+                let exp = parsed["expected_dom_hash"] as? String ?? ""
+                let act = parsed["actual_dom_hash"] as? String ?? ""
+                throw CUError(
+                    .stateMismatch,
+                    "Chrome DOM changed before upload_file (expected dom_hash '\(exp)', actual '\(act)'). Capture a fresh dom_snapshot before retrying.",
+                    details: ["expected_dom_hash": exp, "actual_dom_hash": act]
+                )
             }
             if errTag == "NO_FILE_INPUT" {
                 throw CUError(.actionFailed, "No <input type=\"file\"> found in target Chrome tab (including open Shadow DOM). Open the upload UI first or pass trigger_selector.")

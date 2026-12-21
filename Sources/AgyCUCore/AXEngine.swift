@@ -66,6 +66,14 @@ public struct WindowDescriptor: Sendable {
     }
 }
 
+/// 4-state field availability (NOCA semantic read contract) distinguishing empty vs redacted vs unsupported.
+public enum FieldAvailability: String, Sendable {
+    case present = "present"
+    case redacted = "redacted"
+    case notCollected = "not_collected"
+    case notSupported = "not_supported"
+}
+
 /// Compact semantic representation of one Accessibility element inside a window.
 public struct AXNodeInfo: Sendable {
     public let ref: String
@@ -76,6 +84,7 @@ public struct AXNodeInfo: Sendable {
     public let title: String
     public let descriptionText: String
     public let valueText: String
+    public let valueAvailability: FieldAvailability
     public let enabled: Bool
     public let focused: Bool
     public let isSecret: Bool
@@ -93,6 +102,7 @@ public struct AXNodeInfo: Sendable {
         title: String,
         descriptionText: String,
         valueText: String,
+        valueAvailability: FieldAvailability = .present,
         enabled: Bool,
         focused: Bool,
         isSecret: Bool,
@@ -109,6 +119,7 @@ public struct AXNodeInfo: Sendable {
         self.title = title
         self.descriptionText = descriptionText
         self.valueText = valueText
+        self.valueAvailability = valueAvailability
         self.enabled = enabled
         self.focused = focused
         self.isSecret = isSecret
@@ -163,6 +174,7 @@ public struct AXNodeInfo: Sendable {
             "title": title,
             "description": descriptionText,
             "value": isSecret ? "<REDACTED>" : valueText,
+            "value_status": valueAvailability.rawValue,
             "enabled": enabled,
             "focused": focused,
             "writable": writable && !isSecret,
@@ -1019,6 +1031,9 @@ public final class AXEngine {
                 refCounter += 1
                 let ref = "e\(refCounter)"
                 let fp = "\(role)|\(title)|\(desc)|\(pathTag)"
+                let valueStatus: FieldAvailability = isSecret
+                    ? .redacted
+                    : (attrs[kAXValueAttribute] != nil ? .present : .notSupported)
                 let node = AXNodeInfo(
                     ref: ref,
                     fingerprint: fp,
@@ -1028,6 +1043,7 @@ public final class AXEngine {
                     title: title,
                     descriptionText: desc,
                     valueText: isSecret ? "<REDACTED>" : rawValue,
+                    valueAvailability: valueStatus,
                     enabled: enabled,
                     focused: isFocused,
                     isSecret: isSecret,

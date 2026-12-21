@@ -408,7 +408,7 @@ private func runMCPProtocolTest() async {
 
     let initLine = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}"
     let initResp = await server.handleJSONLine(initLine) ?? ""
-    check(initResp.contains("\"protocolVersion\":\"2024-11-05\"") && initResp.contains("agy-cu") && initResp.contains("3.0.0"), "MCP initialize responds cleanly with v3.0.0")
+    check(initResp.contains("\"protocolVersion\":\"2024-11-05\"") && initResp.contains("agy-cu") && initResp.contains("3.1.0"), "MCP initialize responds cleanly with v3.1.0")
 
     let listLine = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}"
     let listResp = await server.handleJSONLine(listLine) ?? ""
@@ -1112,7 +1112,7 @@ private func runV23AuditFixTests() async {
               let obj = JSONCodec.parseObject(data) else { return nil }
         return obj["version"] as? String
     }()
-    check(pluginVer == "3.0.0", "plugin/plugin.json declares version 3.0.0")
+    check(pluginVer == "3.1.0", "plugin/plugin.json declares version 3.1.0")
 }
 
 private func runV24LifecycleAndHardeningTests() async {
@@ -1250,11 +1250,11 @@ private func runV24LifecycleAndHardeningTests() async {
     let appsActions = ((appsProps["action"] as? [String: Any])?["enum"] as? [String]) ?? []
     let releaseProps = ((toolMap["cu_release"]?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]) ?? [:]
     check(
-        MCPServer.serverVersion == "3.0.0" &&
+        MCPServer.serverVersion == "3.1.0" &&
         chromeActions.contains("new_window") && chromeActions.contains("close_tab") && chromeActions.contains("close_window") &&
         appsActions.contains("close") &&
         releaseProps["close_chrome"] != nil && releaseProps["close_apps"] != nil,
-        "MCPServer v3.0.0 tool definitions expose lifecycle actions and release controls"
+        "MCPServer v3.1.0 tool definitions expose lifecycle actions and release controls"
     )
 
     let concurrentSess = CUSession(foregroundLockPath: (tmpDir as NSString).appendingPathComponent("conc-fg.lock"), startEventTap: false)
@@ -1377,7 +1377,7 @@ func runV25ScriptAndCarmackTests() async {
     // 1. Tool schema surface (15 tools)
     let defs = MCPServer.toolDefinitions
     let names = Set(defs.compactMap { $0["name"] as? String })
-    check(MCPServer.serverVersion == "3.0.0", "MCPServer.serverVersion bumped to 3.0.0")
+    check(MCPServer.serverVersion == "3.1.0", "MCPServer.serverVersion bumped to 3.1.0")
     check(defs.count == 16 && names.contains("cu_script") && names.contains("cu_system"), "MCP exposes 16 tools including cu_script and cu_system")
     let obsProps = ((defs.first { ($0["name"] as? String) == "cu_observe" }?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]) ?? [:]
     check(obsProps["diff"] != nil && obsProps["include_menus"] != nil, "cu_observe schema exposes diff and include_menus")
@@ -1406,7 +1406,7 @@ func runV25ScriptAndCarmackTests() async {
     let rStatus = await session.callTool(name: "cu_script", args: [
         "code": "const s = cu.status(); return s.version;"
     ])
-    check(!rStatus.isError && (rStatus.payload["result"] as? String) == "3.0.0", "cu_script cu.status() bridge returns v3.0.0")
+    check(!rStatus.isError && (rStatus.payload["result"] as? String) == "3.1.0", "cu_script cu.status() bridge returns v3.1.0")
 
     let rRecurse = await session.callTool(name: "cu_script", args: [
         "code": "return cu.call('cu_script', { code: 'return 1;' });"
@@ -2361,7 +2361,7 @@ func runV30Tests() async throws {
     // 7. MCPServer v3.0 version, --profile minimal (>70% schema cut), console/network schema, notifications/cancelled
     let fullTools = MCPServer.toolDefinitions(profile: .full)
     let minTools = MCPServer.toolDefinitions(profile: .minimal)
-    check(MCPServer.serverVersion == "3.0.0", "MCPServer version bumped to 3.0.0")
+    check(MCPServer.serverVersion == "3.1.0", "MCPServer version bumped to 3.1.0")
     check(fullTools.count == 16 && minTools.count == 4, "MCPServer full has 16 tools and minimal has 4 tools")
     let fullBytes = JSONCodec.stringify(["tools": fullTools]).utf8.count
     let minBytes = JSONCodec.stringify(["tools": minTools]).utf8.count
@@ -2453,7 +2453,7 @@ func runV30FullSweepTests() async throws {
     ])
     check(!scriptResp.isError, "cu_script with nested cu.status + cu.system completes without mutationGate deadlock")
     if let resDict = scriptResp.payload["result"] as? [String: Any] {
-        check((resDict["version"] as? String) == "3.0.0" && (resDict["sys_ok"] as? Bool) == true, "cu_script nested calls return v3.0.0 status and dry_run system result")
+        check((resDict["version"] as? String) == "3.1.0" && (resDict["sys_ok"] as? Bool) == true, "cu_script nested calls return v3.1.0 status and dry_run system result")
     } else {
         check(false, "cu_script nested result missing")
     }
@@ -2766,6 +2766,428 @@ func runV3HardeningTests() async throws {
     check(delta.newCount == 2, "annotateNewElements detects duplicate button and '|' boundary collision")
 }
 
+func runV31NOCAControlsTests() async throws {
+    let fm = FileManager.default
+    let tmpRoot = URL(fileURLWithPath: NSTemporaryDirectory())
+        .appendingPathComponent("agy-cu-v31-test-\(UUID().uuidString.prefix(8))")
+    try fm.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tmpRoot) }
+
+    // === Pillar 1: Pre-click Occlusion & State/DOM Hash Binding ===
+    let pt = CoordinateSpace.globalPoint(x: 120, y: 240)
+    var sameWinOK = true
+    do {
+        try CUSession.validatePointUnoccluded(point: pt, expectedWindowId: 100) { _ in 100 }
+    } catch { sameWinOK = false }
+    check(sameWinOK, "Pillar1: validatePointUnoccluded passes when topmost matches expected window")
+
+    var nilWinOK = true
+    do {
+        try CUSession.validatePointUnoccluded(point: pt, expectedWindowId: 100) { _ in nil }
+    } catch { nilWinOK = false }
+    check(nilWinOK, "Pillar1: validatePointUnoccluded passes when topmostWindowProvider returns nil")
+
+    var occludedErr: CUError?
+    do {
+        try CUSession.validatePointUnoccluded(point: pt, expectedWindowId: 100) { _ in 999 }
+    } catch let e as CUError { occludedErr = e }
+    check(
+        occludedErr?.code == .windowOccluded &&
+        (occludedErr?.details["topmost_window_id"] as? Int) == 999 &&
+        (occludedErr?.details["expected_window_id"] as? Int) == 100,
+        "Pillar1: validatePointUnoccluded fails closed with WINDOW_OCCLUDED and window IDs"
+    )
+
+    // evalWrapperJS with expectedDomHash compiles cleanly and places guard before user expression
+    let wrappedWithHash = ChromeBridge.evalWrapperJS("1 + 2", expectedDomHash: "deadbeef01234567")
+    guard let guardIdx = wrappedWithHash.range(of: "DOM_HASH_MISMATCH")?.lowerBound,
+          let exprIdx = wrappedWithHash.range(of: "1 + 2")?.lowerBound else {
+        check(false, "Pillar1: evalWrapperJS includes DOM_HASH_MISMATCH before user expression")
+        return
+    }
+    check(guardIdx < exprIdx, "Pillar1: evalWrapperJS checks expected_dom_hash BEFORE executing user JS")
+
+    let jsCheckCtx = JSContext()!
+    var jsCompileErr: String?
+    jsCheckCtx.exceptionHandler = { _, exc in jsCompileErr = exc?.toString() }
+    _ = jsCheckCtx.evaluateScript("const __agy_v31_wrap = () => (\n\(wrappedWithHash)\n);")
+    check(jsCompileErr == nil, "Pillar1: evalWrapperJS with domHashHelperJS parses cleanly in JavaScriptCore")
+
+    // Execute domHashHelperJS in a mocked DOM inside JSC to verify determinism & secret exclusion
+    let domHashMockJS = """
+    (() => {
+      const location = { href: 'https://example.com/form' };
+      const document = {
+        title: 'Test Form',
+        documentElement: { nodeType: 1, children: [] },
+        body: {
+          nodeType: 1,
+          children: [
+            { nodeType: 1, tagName: 'INPUT', id: 'pw', disabled: false, value: 'secret-one', getAttribute: (k) => k === 'type' ? 'password' : '', matches: () => true, children: [] },
+            { nodeType: 1, tagName: 'BUTTON', id: 'go', disabled: false, innerText: 'Submit', getAttribute: (k) => k === 'role' ? 'button' : '', matches: () => true, children: [] }
+          ]
+        }
+      };
+      \(ChromeBridge.domHashHelperJS)
+      const hA = __agyDomHash();
+      document.body.children[0].value = 'DIFFERENT-SECRET';
+      const hB = __agyDomHash();
+      document.body.children[1].innerText = 'Delete';
+      const hC = __agyDomHash();
+      return JSON.stringify({ hA, hB, hC });
+    })()
+    """
+    let domHashResStr = jsCheckCtx.evaluateScript(domHashMockJS)?.toString() ?? "{}"
+    let domHashRes = JSONCodec.parseObject(Data(domHashResStr.utf8)) ?? [:]
+    let hA = domHashRes["hA"] as? String ?? ""
+    let hB = domHashRes["hB"] as? String ?? ""
+    let hC = domHashRes["hC"] as? String ?? ""
+    check(hA.count == 16 && hA == hB && hA != hC, "Pillar1: __agyDomHash is 16-char deterministic, ignores password values, and detects label mutations")
+
+    // === Pillar 2: Exact-Call Approvals ===
+    let approvalPath = tmpRoot.appendingPathComponent("approvals.json").path
+    let store = ExactApprovalStore(storePath: approvalPath)
+    let origArgs: [String: Any] = ["action": "volume_set", "value": "50"]
+    let pending = store.issuePending(
+        tool: "cu_system",
+        args: origArgs,
+        stateBinding: "system:volume_set",
+        reason: "Needs approval",
+        preview: "cu_system(volume_set)"
+    )
+    check(pending.approvalId.hasPrefix("apr_") && !pending.approved && !pending.consumed, "Pillar2: issuePending creates unapproved apr_ record")
+    let fileAttrs = try fm.attributesOfItem(atPath: approvalPath)
+    let perms = (fileAttrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+    check((perms & 0o777) == 0o600, "Pillar2: approvals.json persisted with 0600 permissions")
+    check(store.listPending().count == 1, "Pillar2: listPending returns active approval")
+
+    // Unapproved token fails closed
+    var unapprovedCode: CUErrorCode?
+    do {
+        _ = try store.consumeIfValid(token: pending.approvalId, tool: "cu_system", args: origArgs, stateBinding: "system:volume_set")
+    } catch let e as CUError { unapprovedCode = e.code }
+    check(unapprovedCode == .approvalInvalid, "Pillar2: unapproved confirm_token rejected with APPROVAL_INVALID")
+
+    // Approve out-of-band
+    let approvedRec = try store.approve(id: pending.approvalId)
+    check(approvedRec.approved && approvedRec.approvedAt != nil, "Pillar2: approve marks record approved")
+
+    // Mutated args rejected
+    var argMismatchCode: CUErrorCode?
+    do {
+        _ = try store.consumeIfValid(token: pending.approvalId, tool: "cu_system", args: ["action": "volume_set", "value": "99"], stateBinding: "system:volume_set")
+    } catch let e as CUError { argMismatchCode = e.code }
+    check(argMismatchCode == .approvalInvalid, "Pillar2: mutated argument rejected by exact-call approval")
+
+    // Drifted state binding rejected
+    var stateDriftCode: CUErrorCode?
+    do {
+        _ = try store.consumeIfValid(token: pending.approvalId, tool: "cu_system", args: origArgs, stateBinding: "system:other")
+    } catch let e as CUError { stateDriftCode = e.code }
+    check(stateDriftCode == .approvalInvalid, "Pillar2: drifted stateBinding rejected by exact-call approval")
+
+    // Exact match succeeds once
+    var consumedOK = true
+    do {
+        _ = try store.consumeIfValid(token: pending.approvalId, tool: "cu_system", args: origArgs, stateBinding: "system:volume_set")
+    } catch { consumedOK = false }
+    check(consumedOK, "Pillar2: exact tool+args+stateBinding consumes approved token")
+
+    // Replay rejected (single-use)
+    var replayCode: CUErrorCode?
+    do {
+        _ = try store.consumeIfValid(token: pending.approvalId, tool: "cu_system", args: origArgs, stateBinding: "system:volume_set")
+    } catch let e as CUError { replayCode = e.code }
+    check(replayCode == .approvalInvalid, "Pillar2: single-use approval token cannot be replayed")
+
+    // Expired approval rejected
+    let expiredRec = store.issuePending(tool: "cu_system", args: origArgs, stateBinding: "s", reason: "r", preview: "p", ttlSec: -1)
+    var expiredApproveCode: CUErrorCode?
+    do { _ = try store.approve(id: expiredRec.approvalId) } catch let e as CUError { expiredApproveCode = e.code }
+    check(expiredApproveCode == .approvalInvalid, "Pillar2: expired approval cannot be approved")
+
+    // Symlinked approval store refused fail-closed
+    let symTarget = tmpRoot.appendingPathComponent("real-approvals.json").path
+    let symPath = tmpRoot.appendingPathComponent("sym-approvals.json").path
+    try "[]".write(toFile: symTarget, atomically: true, encoding: .utf8)
+    try fm.createSymbolicLink(atPath: symPath, withDestinationPath: symTarget)
+    let symStore = ExactApprovalStore(storePath: symPath)
+    var symErrCode: CUErrorCode?
+    do { _ = try symStore.approve(id: "apr_0000") } catch let e as CUError { symErrCode = e.code }
+    check(symErrCode == .actionFailed, "Pillar2: symlinked approval store refused fail-closed")
+
+    // End-to-end via CUSession: shut_down emits approval_id + approval_command
+    let v31PolicyPath = tmpRoot.appendingPathComponent("policy.json").path
+    try "{}".write(toFile: v31PolicyPath, atomically: true, encoding: .utf8)
+    let v31SessionStore = ExactApprovalStore(storePath: tmpRoot.appendingPathComponent("session-approvals.json").path)
+    let v31Session = CUSession(
+        policy: SecurityPolicy(policyPath: v31PolicyPath),
+        planCache: PlanCache(filePath: tmpRoot.appendingPathComponent("plans.json").path),
+        recipeStore: RecipeStore(rootDir: tmpRoot.appendingPathComponent("recipes").path),
+        journal: SessionJournal(journalDir: tmpRoot.appendingPathComponent("journal").path, writeStartEvent: false),
+        approvalStore: v31SessionStore,
+        startEventTap: false
+    )
+    let shutdownRes = await v31Session.callTool(name: "cu_system", args: ["action": "shut_down"])
+    let sdDetails = shutdownRes.payload["details"] as? [String: Any] ?? [:]
+    check(
+        shutdownRes.isError &&
+        (shutdownRes.payload["error_code"] as? String) == CUErrorCode.confirmRequired.rawValue &&
+        ((sdDetails["approval_id"] as? String)?.hasPrefix("apr_") == true) &&
+        ((sdDetails["approval_command"] as? String)?.contains("agy-cu --cli approve apr_") == true) &&
+        (shutdownRes.payload["dispatch_status"] as? String) == DispatchStatus.notDispatched.rawValue,
+        "Pillar2: cu_system(shut_down) returns CONFIRM_REQUIRED with approval_id, approval_command, and not_dispatched"
+    )
+
+    // PolicyRule(.ask) gates cu_system(volume_get), then valid confirm_token unlocks it once
+    v31Session.policy.addSessionRule(PolicyRule(action: "cu_system", riskTier: "look", decision: .ask, reason: "Ask for read"))
+    let askRes = await v31Session.callTool(name: "cu_system", args: ["action": "volume_get"])
+    let askApprovalId = ((askRes.payload["details"] as? [String: Any])?["approval_id"] as? String) ?? ""
+    check(askRes.isError && (askRes.payload["error_code"] as? String) == "CONFIRM_REQUIRED" && askApprovalId.hasPrefix("apr_"), "Pillar2: PolicyRule(.ask) emits approval_id")
+    _ = try v31SessionStore.approve(id: askApprovalId)
+    let approvedCall = await v31Session.callTool(name: "cu_system", args: ["action": "volume_get", "confirm_token": askApprovalId])
+    check(!approvedCall.isError, "Pillar2: approved confirm_token executes exact PolicyRule(.ask) call")
+
+    // PolicyRule(.deny) supersedes even a valid confirm_token
+    let denyApproval = v31SessionStore.issuePending(tool: "cu_system", args: ["action": "dark_mode_get"], stateBinding: "system:dark_mode_get", reason: "test", preview: "test")
+    _ = try v31SessionStore.approve(id: denyApproval.approvalId)
+    v31Session.policy.addSessionRule(PolicyRule(action: "cu_system", riskTier: "look", decision: .deny, reason: "Denied"))
+    let denyRes = await v31Session.callTool(name: "cu_system", args: ["action": "dark_mode_get", "confirm_token": denyApproval.approvalId])
+    check(denyRes.isError && (denyRes.payload["error_code"] as? String) == "DENIED_APP", "Pillar2: PolicyRule(.deny) overrides even valid confirm_token")
+    v31Session.policy.clearSessionRules()
+
+    // === Pillar 3: Progressive Retained AX Reads & 4-State Field Availability ===
+    let rNodeRoot = AXNodeInfo(
+        ref: "e1", fingerprint: "fp1", pathTag: "0.0", role: "AXGroup", subrole: nil,
+        title: "Form Container", descriptionText: "", valueText: "", valueAvailability: .notSupported,
+        enabled: true, focused: false, isSecret: false, frame: CoordinateSpace.globalRect(x: 0, y: 0, width: 400, height: 300), actions: []
+    )
+    let rNodeBtn = AXNodeInfo(
+        ref: "e2", fingerprint: "fp2", pathTag: "0.0.1", role: "AXButton", subrole: nil,
+        title: "Save Changes", descriptionText: "Primary save", valueText: "", valueAvailability: .notSupported,
+        enabled: true, focused: false, isSecret: false, frame: CoordinateSpace.globalRect(x: 10, y: 10, width: 100, height: 30), actions: ["AXPress"]
+    )
+    let rNodeText = AXNodeInfo(
+        ref: "e3", fingerprint: "fp3", pathTag: "0.0.2", role: "AXTextField", subrole: nil,
+        title: "Notes", descriptionText: "", valueText: "AlphaBetaGammaDelta", valueAvailability: .present,
+        enabled: true, focused: true, isSecret: false, writable: true, frame: CoordinateSpace.globalRect(x: 10, y: 50, width: 200, height: 30), actions: []
+    )
+    let rNodeSecret = AXNodeInfo(
+        ref: "e4", fingerprint: "fp4", pathTag: "0.0.3", role: "AXTextField", subrole: "AXSecureTextField",
+        title: "Password", descriptionText: "", valueText: "<REDACTED>", valueAvailability: .redacted,
+        enabled: true, focused: false, isSecret: true, frame: CoordinateSpace.globalRect(x: 10, y: 90, width: 200, height: 30), actions: []
+    )
+    let rNodeSibling = AXNodeInfo(
+        ref: "e5", fingerprint: "fp5", pathTag: "0.1", role: "AXButton", subrole: nil,
+        title: "Save", descriptionText: "Exact match sibling", valueText: "", valueAvailability: .notSupported,
+        enabled: true, focused: false, isSecret: false, frame: CoordinateSpace.globalRect(x: 300, y: 10, width: 60, height: 30), actions: ["AXPress"]
+    )
+    check(
+        (rNodeText.toDict()["value_status"] as? String) == "present" &&
+        (rNodeSecret.toDict()["value_status"] as? String) == "redacted" &&
+        (rNodeBtn.toDict()["value_status"] as? String) == "not_supported",
+        "Pillar3: AXNodeInfo.toDict exposes 4-state value_status"
+    )
+    let syntheticSnap = AXSnapshot(
+        epoch: 7, windowId: 42, pid: 1234,
+        windowFrame: CoordinateSpace.globalRect(x: 0, y: 0, width: 500, height: 400),
+        windowTitle: "Synthetic Editor", urlHint: nil,
+        nodes: [rNodeRoot, rNodeBtn, rNodeText, rNodeSecret, rNodeSibling],
+        elementsByRef: [:], focusRef: "e3", secretRects: [], secretCount: 1,
+        truncated: false, visitedCount: 5
+    )
+    let retStore = RetainedAXStore(capacity: 4, ttlSec: 30.0)
+    let sid = retStore.store(syntheticSnap)
+    check(sid.hasPrefix("snap_7_"), "Pillar3: RetainedAXStore generates epoch-scoped snapshot_id")
+
+    let searchRes = RetainedAXStore.search(in: syntheticSnap, query: "save", roleFilter: "button", offset: 0, limit: 1)
+    let searchMatches = searchRes["matches"] as? [[String: Any]] ?? []
+    check(
+        (searchRes["total_matches"] as? Int) == 2 &&
+        (searchRes["complete"] as? Bool) == false &&
+        (searchMatches.first?["ref"] as? String) == "e5",
+        "Pillar3: RetainedAXStore.search ranks exact match first, applies roleFilter, and paginates"
+    )
+    let expandRes = try RetainedAXStore.expand(in: syntheticSnap, ref: "e1", depth: 1, limit: 10)
+    let expChildren = expandRes["children"] as? [[String: Any]] ?? []
+    check(expChildren.count == 3 && !expChildren.contains { ($0["ref"] as? String) == "e5" }, "Pillar3: RetainedAXStore.expand returns direct descendants and excludes siblings")
+
+    let inspectSecret = try RetainedAXStore.inspect(in: syntheticSnap, ref: "e4")
+    let avail = inspectSecret["field_availability"] as? [String: String] ?? [:]
+    check(avail["value"] == "redacted" && avail["shortcut"] == "redacted", "Pillar3: RetainedAXStore.inspect reports redacted field_availability on secret node")
+
+    let slice1 = try RetainedAXStore.readText(in: syntheticSnap, ref: "e3", offset: 5, length: 4)
+    check((slice1["text"] as? String) == "Beta" && (slice1["eof"] as? Bool) == false && (slice1["total_length"] as? Int) == 19, "Pillar3: RetainedAXStore.readText slices text with eof=false")
+    var secretReadCode: CUErrorCode?
+    do { _ = try RetainedAXStore.readText(in: syntheticSnap, ref: "e4") } catch let e as CUError { secretReadCode = e.code }
+    check(secretReadCode == .secretFieldBlocked, "Pillar3: RetainedAXStore.readText refuses secret node with SECRET_FIELD_BLOCKED")
+
+    let expiredStore = RetainedAXStore(capacity: 2, ttlSec: 0)
+    let expSid = expiredStore.store(syntheticSnap)
+    check(expiredStore.lookup(snapshotId: expSid) == nil, "Pillar3: expired retained snapshot returns nil")
+
+    // End-to-end cu_observe progressive read via CUSession (0 live AX calls)
+    let sessSid = v31Session.retainedSnapshots.store(syntheticSnap)
+    let obsSearch = await v31Session.callTool(name: "cu_observe", args: ["snapshot_id": sessSid, "search": "notes"])
+    check(
+        !obsSearch.isError &&
+        (obsSearch.payload["from_retained_snapshot"] as? Bool) == true &&
+        (obsSearch.payload["operation"] as? String) == "search" &&
+        ((obsSearch.payload["matches"] as? [[String: Any]])?.count == 1),
+        "Pillar3: cu_observe(snapshot_id, search) queries retained snapshot with zero live AX calls"
+    )
+    let obsRead = await v31Session.callTool(name: "cu_observe", args: ["snapshot_id": sessSid, "read_text_ref": "e3", "offset": 0, "length": 5])
+    check(!obsRead.isError && (obsRead.payload["text"] as? String) == "Alpha", "Pillar3: cu_observe(read_text_ref) returns sliced text")
+
+    // === Pillar 4: Idempotency Keys & Tri-State Dispatch ===
+    let ledger = IdempotencyLedger(capacity: 16, ttlSec: 60)
+    if case .acquired = ledger.reserve(key: "k1", tool: "cu_click", args: ["ref": "e2"]) {
+        check(true, "Pillar4: first reserve acquires key")
+    } else {
+        check(false, "Pillar4: first reserve acquires key")
+    }
+    ledger.settle(key: "k1", payload: ["ok": true, "method": "ax_press"], isError: false, dispatchStatus: .dispatched)
+    if case .replay(let p, let isErr, let ds) = ledger.reserve(key: "k1", tool: "cu_click", args: ["ref": "e2"]) {
+        check(!isErr && ds == .dispatched && (p["method"] as? String) == "ax_press", "Pillar4: settled dispatched key replays cleanly")
+    } else {
+        check(false, "Pillar4: settled dispatched key replays cleanly")
+    }
+    if case .conflict = ledger.reserve(key: "k1", tool: "cu_click", args: ["ref": "e99"]) {
+        check(true, "Pillar4: reusing key with different args returns conflict")
+    } else {
+        check(false, "Pillar4: reusing key with different args returns conflict")
+    }
+    if case .acquired = ledger.reserve(key: "k_unc", tool: "cu_chrome", args: ["action": "eval", "js": "1"]) {
+        ledger.settle(key: "k_unc", payload: ["ok": false], isError: true, dispatchStatus: .uncertain)
+    }
+    if case .uncertainDuplicate = ledger.reserve(key: "k_unc", tool: "cu_chrome", args: ["action": "eval", "js": "1"]) {
+        check(true, "Pillar4: uncertain prior dispatch blocks blind retry")
+    } else {
+        check(false, "Pillar4: uncertain prior dispatch blocks blind retry")
+    }
+    if case .acquired = ledger.reserve(key: "k_nd", tool: "cu_key", args: ["combo": "cmd+q"]) {
+        ledger.settle(key: "k_nd", payload: ["ok": false], isError: true, dispatchStatus: .notDispatched)
+    }
+    if case .acquired = ledger.reserve(key: "k_nd", tool: "cu_key", args: ["combo": "cmd+q"]) {
+        check(true, "Pillar4: not_dispatched prior attempt allows clean retry")
+    } else {
+        check(false, "Pillar4: not_dispatched prior attempt allows clean retry")
+    }
+
+    check(
+        DispatchStatus.classify(error: nil, mutationStarted: true) == .dispatched &&
+        DispatchStatus.classify(error: CUError(.windowOccluded, ""), mutationStarted: true) == .notDispatched &&
+        DispatchStatus.classify(error: CUError(.stateMismatch, ""), mutationStarted: true) == .notDispatched &&
+        DispatchStatus.classify(error: CUError(.actionFailed, ""), mutationStarted: true) == .uncertain &&
+        DispatchStatus.classify(error: CUError(.actionFailed, ""), mutationStarted: false) == .notDispatched,
+        "Pillar4: DispatchStatus.classify maps pre-dispatch vs post-dispatch failures accurately"
+    )
+
+    // End-to-end idempotency_key conflict & non-dispatched epoch invariance (zero live OS side effects)
+    let idemRes1 = await v31Session.callTool(name: "cu_system", args: ["action": "volume_set", "value": "999", "idempotency_key": "idem_test_1"])
+    let firstDS = idemRes1.payload["dispatch_status"] as? String
+    check(
+        idemRes1.isError &&
+        (idemRes1.payload["error_code"] as? String) == CUErrorCode.invalidParams.rawValue &&
+        firstDS == DispatchStatus.notDispatched.rawValue,
+        "Pillar4: pre-dispatch INVALID_PARAMS emits dispatch_status=not_dispatched"
+    )
+    let idemConflict = await v31Session.callTool(name: "cu_system", args: ["action": "volume_up", "idempotency_key": "idem_test_1"])
+    check(
+        idemConflict.isError &&
+        (idemConflict.payload["error_code"] as? String) == CUErrorCode.idempotencyConflict.rawValue &&
+        (idemConflict.payload["dispatch_status"] as? String) == DispatchStatus.notDispatched.rawValue,
+        "Pillar4: conflicting idempotency_key returns IDEMPOTENCY_CONFLICT and not_dispatched"
+    )
+    let epochBeforePre = (await v31Session.callTool(name: "cu_status", args: [:])).payload["epoch"] as? Int ?? 0
+    _ = await v31Session.callTool(name: "cu_system", args: ["action": "volume_set", "value": "999"])
+    let epochAfterPre = (await v31Session.callTool(name: "cu_status", args: [:])).payload["epoch"] as? Int ?? 0
+    check(epochAfterPre == epochBeforePre, "Pillar4: pre-dispatch INVALID_PARAMS does not advance epoch")
+
+    // End-to-end replay check: pre-seed dispatched entry in session ledger & verify replay envelope
+    _ = v31Session.idempotencyLedger.reserve(key: "idem_replay_1", tool: "cu_click", args: ["ref": "e2"])
+    v31Session.idempotencyLedger.settle(key: "idem_replay_1", payload: ["ok": true, "method": "ax_press"], isError: false, dispatchStatus: .dispatched)
+    let replayResp = await v31Session.callTool(name: "cu_click", args: ["ref": "e2", "idempotency_key": "idem_replay_1"])
+    check(
+        !replayResp.isError &&
+        (replayResp.payload["idempotent_replay"] as? Bool) == true &&
+        (replayResp.payload["dispatch_status"] as? String) == DispatchStatus.dispatched.rawValue &&
+        (replayResp.payload["method"] as? String) == "ax_press",
+        "Pillar4: CUSession replays settled dispatched idempotency_key cleanly"
+    )
+
+    // End-to-end uncertain duplicate block: pre-seed uncertain entry & verify blind retry refused
+    _ = v31Session.idempotencyLedger.reserve(key: "idem_unc_1", tool: "cu_click", args: ["ref": "e2"])
+    v31Session.idempotencyLedger.settle(key: "idem_unc_1", payload: ["ok": false], isError: true, dispatchStatus: .uncertain)
+    let uncResp = await v31Session.callTool(name: "cu_click", args: ["ref": "e2", "idempotency_key": "idem_unc_1"])
+    check(
+        uncResp.isError &&
+        (uncResp.payload["error_code"] as? String) == CUErrorCode.stateMismatch.rawValue &&
+        (uncResp.payload["dispatch_status"] as? String) == DispatchStatus.uncertain.rawValue,
+        "Pillar4: CUSession blocks blind retry of uncertain idempotency_key"
+    )
+
+    // === Pillar 5: Declarative cu_chrome `expect` Postconditions ===
+    var emptyExpectCode: CUErrorCode?
+    do { _ = try ChromeBridge.ChromeExpectSpec.parse([:] as [String: Any]) } catch let e as CUError { emptyExpectCode = e.code }
+    check(emptyExpectCode == .invalidParams, "Pillar5: empty expect spec rejected with INVALID_PARAMS")
+
+    let parsedExpect = try ChromeBridge.ChromeExpectSpec.parse([
+        "url_contains": "linkedin.com",
+        "title_contains": "Post \"Draft\" \\ Check\nLine",
+        "selector_exists": "div.ProseMirror",
+        "selector_absent": ".error-banner",
+        "selector_count": ["selector": "div.ProseMirror p", "exact": 3, "min": 1, "max": 5],
+        "text_contains": "hello world",
+        "text_absent": "failed",
+        "timeout_ms": 99999
+    ])
+    check(parsedExpect != nil && parsedExpect?.timeoutMs == 15_000, "Pillar5: ChromeExpectSpec clamps timeout_ms to 15000")
+
+    let expectJS = ChromeBridge.buildExpectVerificationJS(parsedExpect!)
+    var expectCompileErr: String?
+    jsCheckCtx.exceptionHandler = { _, exc in expectCompileErr = exc?.toString() }
+    _ = jsCheckCtx.evaluateScript("const __agy_v31_exp = () => (\n\(expectJS)\n);")
+    check(expectCompileErr == nil, "Pillar5: buildExpectVerificationJS escapes quotes/newlines safely and compiles in JSC")
+
+    // Execute generated expect JS against a mock DOM (pass & fail cases)
+    let mockExpectPass = """
+    (() => {
+      const location = { href: 'https://www.linkedin.com/feed/' };
+      const document = {
+        title: 'Post "Draft" \\\\ Check\\nLine',
+        body: { innerText: 'Hello world ready to ship' },
+        querySelectorAll: (sel) => {
+          if (sel === '*') return [];
+          if (sel === 'div.ProseMirror') return [{}];
+          if (sel === '.error-banner') return [];
+          if (sel === 'div.ProseMirror p') return [{}, {}, {}];
+          return [];
+        }
+      };
+      return \(expectJS);
+    })()
+    """
+    let expPassStr = jsCheckCtx.evaluateScript(mockExpectPass)?.toString() ?? "{}"
+    let expPassObj = JSONCodec.parseObject(Data(expPassStr.utf8)) ?? [:]
+    let expEv = expPassObj["evidence"] as? [String: Any] ?? [:]
+    check(
+        (expPassObj["ok"] as? Bool) == true &&
+        (expEv["selector_count"] as? Int) == 3 &&
+        (expEv["selector_exists"] as? Bool) == true &&
+        (expEv["selector_absent"] as? Bool) == true &&
+        (expEv["text_matched"] as? Bool) == true &&
+        ((expEv["dom_hash"] as? String)?.count == 16),
+        "Pillar5: buildExpectVerificationJS evaluates all predicates and returns evidence receipt"
+    )
+
+    // Minimal profile schema reduction still >= 70%
+    let fullBytes = JSONCodec.stringify(MCPServer.toolDefinitions(profile: .full)).utf8.count
+    let minBytes = JSONCodec.stringify(MCPServer.toolDefinitions(profile: .minimal)).utf8.count
+    let reduction = 1.0 - (Double(minBytes) / Double(fullBytes))
+    check(reduction >= 0.70, "Minimal MCP profile retains >=70% schema byte reduction (got \(Int(reduction * 100))%)")
+}
+
 @main
 struct AgyCUTestsRunner {
     static func main() async {
@@ -2793,6 +3215,7 @@ struct AgyCUTestsRunner {
             try await runV30Tests()
             try await runV30FullSweepTests()
             try await runV3HardeningTests()
+            try await runV31NOCAControlsTests()
         } catch {
             failedTests += 1
             print("UNEXPECTED ERROR: \(error)")
