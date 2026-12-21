@@ -42,7 +42,7 @@ Verification status (2026-12-21 PT, commit `a04d31f`):
 - `make test`: `511/511 passed, 0 failed` (exit `0`, zero Swift compiler warnings; only CLT linker search-path warnings; `~/.cache/agy-cu/approvals.json` absent after suite run).
 - `node benchmarks/bench_v3.mjs`: `profile_schemas` `21,691 B` -> `2,803 B` (`-87.1%`); `concurrent_reads` `8/8 ok` in `61.22 ms`; `daemon_ipc` `0.023 ms` p50 (`0.019 ms` min, 39 pings); `journal_fold` 200 events in `51.23 ms`; `chrome_tabs_osa` warm `94.81 ms` vs subprocess `176.22 ms` (`1.86x` faster).
 - `make install`: installed v3.1.0 to `~/.gemini/config/plugins/computer-use/bin/agy-cu`; `--cli status` reports `version: "3.1.0"`, `ok: true`; `--cli approvals` reports `count: 0`, `ok: true`.
-- Backup zip: `<pending step 5>`.
+- Backup zip: `/Users/johnsharpe/Backups/agy-computer-use/agy-computer-use-20261221-1226-7d14466.zip` (`1708 KB`, `63 files`, `HEAD 7d14466`, `--no-drive`).
 
 ## Known limits
 
