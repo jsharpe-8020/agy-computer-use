@@ -91,11 +91,46 @@ public final class ExactApprovalStore: @unchecked Sendable {
         (NSHomeDirectory() as NSString).appendingPathComponent(".cache/agy-cu/approvals.json")
     }
 
-    public let storePath: String
+    public let storePath: String?
     private let lock = NSLock()
+    private var memoryRecords: [ApprovalRecord] = []
 
-    public init(storePath: String = ExactApprovalStore.defaultStorePath) {
+    public init(storePath: String? = ExactApprovalStore.defaultStorePath) {
         self.storePath = storePath
+    }
+
+    /// Serializes reads/writes both in-process (`NSLock`) and across processes (`flock(LOCK_EX)`)
+    /// when backed by disk; runs in-memory only when `storePath == nil`.
+    private func withFileLock<T>(_ body: () throws -> T) throws -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let path = storePath else {
+            return try body()
+        }
+        let dir = (path as NSString).deletingLastPathComponent
+        if !dir.isEmpty {
+            try refuseLeafSymlink(dir)
+            try FileManager.default.createDirectory(
+                atPath: dir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            _ = Darwin.chmod(dir, 0o700)
+        }
+        let lockPath = "\(path).lock"
+        try refuseLeafSymlink(lockPath)
+        let lockFD = Darwin.open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard lockFD >= 0 else {
+            throw CUError(.approvalInvalid, "Failed to open approval lock '\(lockPath)' (errno=\(errno)).")
+        }
+        defer {
+            _ = posixFlock(lockFD, LOCK_UN)
+            _ = Darwin.close(lockFD)
+        }
+        guard posixFlock(lockFD, LOCK_EX) == 0 else {
+            throw CUError(.approvalInvalid, "Failed to acquire approval lock '\(lockPath)' (errno=\(errno)).")
+        }
+        return try body()
     }
 
     /// Compute SHA-256 over canonical `(tool, args)` with `confirm_token` and `idempotency_key` stripped.
@@ -114,6 +149,9 @@ public final class ExactApprovalStore: @unchecked Sendable {
     }
 
     private func loadRecordsLocked() throws -> [ApprovalRecord] {
+        guard let storePath else {
+            return memoryRecords
+        }
         let dir = (storePath as NSString).deletingLastPathComponent
         if !dir.isEmpty {
             try refuseLeafSymlink(dir)
@@ -150,6 +188,10 @@ public final class ExactApprovalStore: @unchecked Sendable {
     }
 
     private func saveRecordsLocked(_ records: [ApprovalRecord]) throws {
+        guard let storePath else {
+            memoryRecords = records
+            return
+        }
         let dir = (storePath as NSString).deletingLastPathComponent
         if !dir.isEmpty {
             try refuseLeafSymlink(dir)
@@ -210,7 +252,7 @@ public final class ExactApprovalStore: @unchecked Sendable {
         reason: String,
         preview: String,
         ttlSec: Double = 300
-    ) -> ApprovalRecord {
+    ) throws -> ApprovalRecord {
         let now = Date().timeIntervalSince1970
         let rec = ApprovalRecord(
             approvalId: Self.generateApprovalId(),
@@ -225,13 +267,13 @@ public final class ExactApprovalStore: @unchecked Sendable {
             approvedAt: nil,
             consumed: false
         )
-        lock.lock()
-        defer { lock.unlock() }
-        var records = (try? loadRecordsLocked()) ?? []
-        records.removeAll { $0.expiresAt + 3600 < now }
-        records.append(rec)
-        try? saveRecordsLocked(records)
-        return rec
+        return try withFileLock {
+            var records = try loadRecordsLocked()
+            records.removeAll { $0.expiresAt + 3600 < now }
+            records.append(rec)
+            try saveRecordsLocked(records)
+            return rec
+        }
     }
 
     public func approve(id: String) throws -> ApprovalRecord {
@@ -239,30 +281,28 @@ public final class ExactApprovalStore: @unchecked Sendable {
         guard !trimmed.isEmpty else {
             throw CUError(.approvalInvalid, "Approval ID cannot be empty.")
         }
-        lock.lock()
-        defer { lock.unlock() }
-        var records = try loadRecordsLocked()
-        guard let idx = records.firstIndex(where: { $0.approvalId == trimmed }) else {
-            throw CUError(.approvalInvalid, "Unknown approval_id '\(trimmed)'.")
+        return try withFileLock {
+            var records = try loadRecordsLocked()
+            guard let idx = records.firstIndex(where: { $0.approvalId == trimmed }) else {
+                throw CUError(.approvalInvalid, "Unknown approval_id '\(trimmed)'.")
+            }
+            if records[idx].consumed {
+                throw CUError(.approvalInvalid, "Approval '\(trimmed)' was already consumed.")
+            }
+            let now = Date().timeIntervalSince1970
+            if now > records[idx].expiresAt {
+                throw CUError(.approvalInvalid, "Approval '\(trimmed)' has expired.")
+            }
+            records[idx].approved = true
+            records[idx].approvedAt = now
+            try saveRecordsLocked(records)
+            return records[idx]
         }
-        if records[idx].consumed {
-            throw CUError(.approvalInvalid, "Approval '\(trimmed)' was already consumed.")
-        }
-        let now = Date().timeIntervalSince1970
-        if now > records[idx].expiresAt {
-            throw CUError(.approvalInvalid, "Approval '\(trimmed)' has expired.")
-        }
-        records[idx].approved = true
-        records[idx].approvedAt = now
-        try saveRecordsLocked(records)
-        return records[idx]
     }
 
     public func listPending() -> [ApprovalRecord] {
         let now = Date().timeIntervalSince1970
-        lock.lock()
-        defer { lock.unlock() }
-        let records = (try? loadRecordsLocked()) ?? []
+        let records = (try? withFileLock { try loadRecordsLocked() }) ?? []
         return records.filter { !$0.consumed && now <= $0.expiresAt }
     }
 
@@ -276,44 +316,44 @@ public final class ExactApprovalStore: @unchecked Sendable {
         guard !trimmed.isEmpty else {
             throw CUError(.approvalInvalid, "confirm_token cannot be empty.")
         }
-        lock.lock()
-        defer { lock.unlock() }
-        var records = try loadRecordsLocked()
-        guard let idx = records.firstIndex(where: { $0.approvalId == trimmed }) else {
-            throw CUError(.approvalInvalid, "Unknown confirm_token '\(trimmed)'.")
+        return try withFileLock {
+            var records = try loadRecordsLocked()
+            guard let idx = records.firstIndex(where: { $0.approvalId == trimmed }) else {
+                throw CUError(.approvalInvalid, "Unknown confirm_token '\(trimmed)'.")
+            }
+            let rec = records[idx]
+            if rec.consumed {
+                throw CUError(.approvalInvalid, "Approval '\(trimmed)' was already consumed (single-use).")
+            }
+            let now = Date().timeIntervalSince1970
+            if now > rec.expiresAt {
+                throw CUError(.approvalInvalid, "Approval '\(trimmed)' has expired.")
+            }
+            if !rec.approved {
+                throw CUError(
+                    .approvalInvalid,
+                    "Approval '\(trimmed)' has not been approved yet. Run: agy-cu --cli approve \(trimmed)",
+                    details: ["approval_id": trimmed, "approval_command": "agy-cu --cli approve \(trimmed)"]
+                )
+            }
+            if rec.tool != tool {
+                throw CUError(.approvalInvalid, "Approval '\(trimmed)' was issued for tool '\(rec.tool)', not '\(tool)'.")
+            }
+            let actualHash = Self.canonicalArgsHash(tool: tool, args: args)
+            if rec.canonicalArgsHash != actualHash {
+                throw CUError(.approvalInvalid, "Approval '\(trimmed)' does not match the exact arguments supplied.")
+            }
+            if rec.stateBinding != stateBinding {
+                throw CUError(
+                    .approvalInvalid,
+                    "Approval '\(trimmed)' state binding drifted since it was issued (screen or URL changed).",
+                    details: ["expected_state_binding": rec.stateBinding, "actual_state_binding": stateBinding]
+                )
+            }
+            records[idx].consumed = true
+            try saveRecordsLocked(records)
+            return records[idx]
         }
-        let rec = records[idx]
-        if rec.consumed {
-            throw CUError(.approvalInvalid, "Approval '\(trimmed)' was already consumed (single-use).")
-        }
-        let now = Date().timeIntervalSince1970
-        if now > rec.expiresAt {
-            throw CUError(.approvalInvalid, "Approval '\(trimmed)' has expired.")
-        }
-        if !rec.approved {
-            throw CUError(
-                .approvalInvalid,
-                "Approval '\(trimmed)' has not been approved yet. Run: agy-cu --cli approve \(trimmed)",
-                details: ["approval_id": trimmed, "approval_command": "agy-cu --cli approve \(trimmed)"]
-            )
-        }
-        if rec.tool != tool {
-            throw CUError(.approvalInvalid, "Approval '\(trimmed)' was issued for tool '\(rec.tool)', not '\(tool)'.")
-        }
-        let actualHash = Self.canonicalArgsHash(tool: tool, args: args)
-        if rec.canonicalArgsHash != actualHash {
-            throw CUError(.approvalInvalid, "Approval '\(trimmed)' does not match the exact arguments supplied.")
-        }
-        if rec.stateBinding != stateBinding {
-            throw CUError(
-                .approvalInvalid,
-                "Approval '\(trimmed)' state binding drifted since it was issued (screen or URL changed).",
-                details: ["expected_state_binding": rec.stateBinding, "actual_state_binding": stateBinding]
-            )
-        }
-        records[idx].consumed = true
-        try saveRecordsLocked(records)
-        return records[idx]
     }
 }
 

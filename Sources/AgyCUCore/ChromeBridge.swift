@@ -2466,50 +2466,54 @@ public final class ChromeBridge {
           const failed = [];
           const evidence = { url: urlCur, title: titleCur, dom_hash: __agyDomHash() };
 
-          const urlNeedle = \(urlNeedle);
-          if (urlNeedle && !urlCur.toLowerCase().includes(urlNeedle.toLowerCase())) {
-            failed.push('url_contains');
+          try {
+            const urlNeedle = \(urlNeedle);
+            if (urlNeedle && !urlCur.toLowerCase().includes(urlNeedle.toLowerCase())) {
+              failed.push('url_contains');
+            }
+            const titleNeedle = \(titleNeedle);
+            if (titleNeedle && !titleCur.toLowerCase().includes(titleNeedle.toLowerCase())) {
+              failed.push('title_contains');
+            }
+            const selExists = \(selExists);
+            if (selExists) {
+              const existsCount = queryAllDeep(selExists).length;
+              evidence.selector_exists = existsCount > 0;
+              if (existsCount === 0) failed.push('selector_exists');
+            }
+            const selAbsent = \(selAbsent);
+            if (selAbsent) {
+              const absentCount = queryAllDeep(selAbsent).length;
+              evidence.selector_absent = absentCount === 0;
+              if (absentCount > 0) failed.push('selector_absent');
+            }
+            const selCountSel = \(selCountSel);
+            if (selCountSel) {
+              const cnt = queryAllDeep(selCountSel).length;
+              evidence.selector_count = cnt;
+              const exact = \(selCountExact);
+              const minV = \(selCountMin);
+              const maxV = \(selCountMax);
+              if (exact !== null && cnt !== exact) failed.push('selector_count.exact');
+              if (minV !== null && cnt < minV) failed.push('selector_count.min');
+              if (maxV !== null && cnt > maxV) failed.push('selector_count.max');
+            }
+            const textContains = \(textContains);
+            if (textContains) {
+              const matched = bodyText.toLowerCase().includes(textContains.toLowerCase());
+              evidence.text_matched = matched;
+              if (!matched) failed.push('text_contains');
+            }
+            const textAbsent = \(textAbsent);
+            if (textAbsent) {
+              const found = bodyText.toLowerCase().includes(textAbsent.toLowerCase());
+              evidence.text_absent = !found;
+              if (found) failed.push('text_absent');
+            }
+            return JSON.stringify({ ok: failed.length === 0, failed_checks: failed, evidence });
+          } catch (__e) {
+            return JSON.stringify({ ok: false, error: 'INVALID_SELECTOR', message: __e ? String(__e) : 'SyntaxError' });
           }
-          const titleNeedle = \(titleNeedle);
-          if (titleNeedle && !titleCur.toLowerCase().includes(titleNeedle.toLowerCase())) {
-            failed.push('title_contains');
-          }
-          const selExists = \(selExists);
-          if (selExists) {
-            const existsCount = queryAllDeep(selExists).length;
-            evidence.selector_exists = existsCount > 0;
-            if (existsCount === 0) failed.push('selector_exists');
-          }
-          const selAbsent = \(selAbsent);
-          if (selAbsent) {
-            const absentCount = queryAllDeep(selAbsent).length;
-            evidence.selector_absent = absentCount === 0;
-            if (absentCount > 0) failed.push('selector_absent');
-          }
-          const selCountSel = \(selCountSel);
-          if (selCountSel) {
-            const cnt = queryAllDeep(selCountSel).length;
-            evidence.selector_count = cnt;
-            const exact = \(selCountExact);
-            const minV = \(selCountMin);
-            const maxV = \(selCountMax);
-            if (exact !== null && cnt !== exact) failed.push('selector_count.exact');
-            if (minV !== null && cnt < minV) failed.push('selector_count.min');
-            if (maxV !== null && cnt > maxV) failed.push('selector_count.max');
-          }
-          const textContains = \(textContains);
-          if (textContains) {
-            const matched = bodyText.toLowerCase().includes(textContains.toLowerCase());
-            evidence.text_matched = matched;
-            if (!matched) failed.push('text_contains');
-          }
-          const textAbsent = \(textAbsent);
-          if (textAbsent) {
-            const found = bodyText.toLowerCase().includes(textAbsent.toLowerCase());
-            evidence.text_absent = !found;
-            if (found) failed.push('text_absent');
-          }
-          return JSON.stringify({ ok: failed.length === 0, failed_checks: failed, evidence });
         })()
         """
     }
@@ -2540,6 +2544,10 @@ public final class ChromeBridge {
             }
             if (parsed["error"] as? String) == "BLOCKED_SCHEME" {
                 throw CUError(.deniedApp, "Blocked restricted URL scheme during expect verification.")
+            }
+            if (parsed["error"] as? String) == "INVALID_SELECTOR" {
+                let msg = parsed["message"] as? String ?? "SyntaxError"
+                throw CUError(.invalidParams, "Invalid CSS selector in expect: \(msg)")
             }
             lastEvidence = (parsed["evidence"] as? [String: Any]) ?? [:]
             if (parsed["ok"] as? Bool) == true {

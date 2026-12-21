@@ -1385,7 +1385,7 @@ func runV25ScriptAndCarmackTests() async {
     check(clkProps["ax_action"] != nil && clkProps["relative"] != nil, "cu_click schema exposes ax_action and relative")
 
     // 2. cu_script via real CUSession (arithmetic, inspect, state persistence, reset, bridge, recursion, hard denylist, sandbox, syntax, timeout, max_calls)
-    let session = CUSession()
+    let session = CUSession(startEventTap: false)
     let r1 = await session.callTool(name: "cu_script", args: [
         "code": "globalThis.counter = 41; inspect({ ok: true, note: 'hi' }); return globalThis.counter + 1;"
     ])
@@ -1555,7 +1555,7 @@ func runV25OpenDiveFastCUTests() async {
     check(SecurityPolicy.classifyRiskTier(tool: "cu_key", keyCombo: "cmd+q") == .final, "classifyRiskTier classifies cmd+q as final")
 
     // 5. cu_system dry_run & fail-closed final-tier blocks (direct + via cu_script)
-    let session = CUSession()
+    let session = CUSession(startEventTap: false)
     let sysDry = await session.callTool(name: "cu_system", args: ["action": "volume_up", "dry_run": true])
     check(!sysDry.isError && (sysDry.payload["dry_run"] as? Bool) == true && (sysDry.payload["risk_tier"] as? String) == "change", "cu_system dry_run returns change tier without mutating")
 
@@ -2848,7 +2848,7 @@ func runV31NOCAControlsTests() async throws {
     let approvalPath = tmpRoot.appendingPathComponent("approvals.json").path
     let store = ExactApprovalStore(storePath: approvalPath)
     let origArgs: [String: Any] = ["action": "volume_set", "value": "50"]
-    let pending = store.issuePending(
+    let pending = try store.issuePending(
         tool: "cu_system",
         args: origArgs,
         stateBinding: "system:volume_set",
@@ -2901,7 +2901,7 @@ func runV31NOCAControlsTests() async throws {
     check(replayCode == .approvalInvalid, "Pillar2: single-use approval token cannot be replayed")
 
     // Expired approval rejected
-    let expiredRec = store.issuePending(tool: "cu_system", args: origArgs, stateBinding: "s", reason: "r", preview: "p", ttlSec: -1)
+    let expiredRec = try store.issuePending(tool: "cu_system", args: origArgs, stateBinding: "s", reason: "r", preview: "p", ttlSec: -1)
     var expiredApproveCode: CUErrorCode?
     do { _ = try store.approve(id: expiredRec.approvalId) } catch let e as CUError { expiredApproveCode = e.code }
     check(expiredApproveCode == .approvalInvalid, "Pillar2: expired approval cannot be approved")
@@ -2949,7 +2949,7 @@ func runV31NOCAControlsTests() async throws {
     check(!approvedCall.isError, "Pillar2: approved confirm_token executes exact PolicyRule(.ask) call")
 
     // PolicyRule(.deny) supersedes even a valid confirm_token
-    let denyApproval = v31SessionStore.issuePending(tool: "cu_system", args: ["action": "dark_mode_get"], stateBinding: "system:dark_mode_get", reason: "test", preview: "test")
+    let denyApproval = try v31SessionStore.issuePending(tool: "cu_system", args: ["action": "dark_mode_get"], stateBinding: "system:dark_mode_get", reason: "test", preview: "test")
     _ = try v31SessionStore.approve(id: denyApproval.approvalId)
     v31Session.policy.addSessionRule(PolicyRule(action: "cu_system", riskTier: "look", decision: .deny, reason: "Denied"))
     let denyRes = await v31Session.callTool(name: "cu_system", args: ["action": "dark_mode_get", "confirm_token": denyApproval.approvalId])
@@ -3180,6 +3180,59 @@ func runV31NOCAControlsTests() async throws {
         ((expEv["dom_hash"] as? String)?.count == 16),
         "Pillar5: buildExpectVerificationJS evaluates all predicates and returns evidence receipt"
     )
+
+    // Regression: default approval store isolates startEventTap=false in memory (zero disk pollution)
+    let isolatedSess = CUSession(startEventTap: false)
+    check(isolatedSess.approvalStore.storePath == nil, "Regression: CUSession(startEventTap: false) defaults approvalStore to in-memory nil path")
+    let memRec = try isolatedSess.approvalStore.issuePending(tool: "cu_system", args: origArgs, stateBinding: "mem:1", reason: "r", preview: "p")
+    _ = try isolatedSess.approvalStore.approve(id: memRec.approvalId)
+    _ = try isolatedSess.approvalStore.consumeIfValid(token: memRec.approvalId, tool: "cu_system", args: origArgs, stateBinding: "mem:1")
+    check(isolatedSess.approvalStore.listPending().isEmpty, "Regression: in-memory ExactApprovalStore supports full issue/approve/consume lifecycle")
+
+    // Regression: corrupt approvals.json fails closed on issuePending without overwriting file
+    let corruptPath = tmpRoot.appendingPathComponent("corrupt-approvals.json").path
+    try "{not valid json".write(toFile: corruptPath, atomically: true, encoding: .utf8)
+    let corruptStore = ExactApprovalStore(storePath: corruptPath)
+    var corruptIssueCode: CUErrorCode?
+    do {
+        _ = try corruptStore.issuePending(tool: "cu_system", args: origArgs, stateBinding: "s", reason: "r", preview: "p")
+    } catch let e as CUError { corruptIssueCode = e.code }
+    let corruptAfter = try String(contentsOfFile: corruptPath, encoding: .utf8)
+    check(corruptIssueCode == .approvalInvalid && corruptAfter == "{not valid json", "Regression: issuePending fails closed on corrupt JSON and preserves original file")
+
+    // Regression: symlinked approvals.json fails closed on issuePending
+    var symIssueCode: CUErrorCode?
+    do {
+        _ = try symStore.issuePending(tool: "cu_system", args: origArgs, stateBinding: "s", reason: "r", preview: "p")
+    } catch let e as CUError { symIssueCode = e.code }
+    check(symIssueCode == .actionFailed, "Regression: issuePending refuses symlinked approval store")
+
+    // Regression: retained snapshot cleared on cu_release (clearScope)
+    let relSnapSid = v31Session.retainedSnapshots.store(syntheticSnap)
+    check(v31Session.retainedSnapshots.lookup(snapshotId: relSnapSid) != nil, "Regression: retained snapshot present before cu_release")
+    _ = await v31Session.callTool(name: "cu_release", args: [:])
+    check(v31Session.retainedSnapshots.lookup(snapshotId: relSnapSid) == nil, "Regression: cu_release clears retained snapshots")
+
+    // Regression: invalid CSS selector in expect returns INVALID_SELECTOR immediately
+    let badSelSpec = try ChromeBridge.ChromeExpectSpec.parse(["selector_exists": "[broken"])!
+    let badSelJS = ChromeBridge.buildExpectVerificationJS(badSelSpec)
+    let mockBadSel = """
+    (() => {
+      const location = { href: 'https://example.com/' };
+      const document = {
+        title: 'Bad Selector',
+        body: { innerText: 'hello' },
+        querySelectorAll: (sel) => {
+          if (sel === '*') return [];
+          throw new SyntaxError('Failed to execute querySelectorAll');
+        }
+      };
+      return \(badSelJS);
+    })()
+    """
+    let badSelStr = jsCheckCtx.evaluateScript(mockBadSel)?.toString() ?? "{}"
+    let badSelObj = JSONCodec.parseObject(Data(badSelStr.utf8)) ?? [:]
+    check((badSelObj["ok"] as? Bool) == false && (badSelObj["error"] as? String) == "INVALID_SELECTOR", "Regression: buildExpectVerificationJS reports INVALID_SELECTOR on CSS SyntaxError")
 
     // Minimal profile schema reduction still >= 70%
     let fullBytes = JSONCodec.stringify(MCPServer.toolDefinitions(profile: .full)).utf8.count

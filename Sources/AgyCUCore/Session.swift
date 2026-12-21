@@ -5,7 +5,7 @@ import Darwin
 import Foundation
 
 @_silgen_name("flock")
-private func posixFlock(_ fd: Int32, _ operation: Int32) -> Int32
+func posixFlock(_ fd: Int32, _ operation: Int32) -> Int32
 
 /// Cross-process non-blocking file lock preventing multiple concurrent `agy-cu` instances
 /// from stealing foreground window focus or wrestling over the physical mouse/keyboard.
@@ -232,7 +232,7 @@ public final class CUSession {
         self.chromeBridge = chromeBridge
         self.drivers = DriverRegistry.makeDefault(osaCache: chromeBridge.osaCache, cdpClient: chromeBridge.cdpClient)
         self.leaseTable = leaseTable
-        self.approvalStore = approvalStore ?? ExactApprovalStore()
+        self.approvalStore = approvalStore ?? ExactApprovalStore(storePath: startEventTap ? ExactApprovalStore.defaultStorePath : nil)
         self.idempotencyLedger = idempotencyLedger
         self.clientId = clientId
         self.stuckDetector = stuckDetector ?? StuckDetector(deadEndStorePath: startEventTap ? StuckDetector.defaultDeadEndPath : nil)
@@ -371,7 +371,7 @@ public final class CUSession {
                 return
             }
         }
-        let rec = approvalStore.issuePending(
+        let rec = try approvalStore.issuePending(
             tool: tool,
             args: args,
             stateBinding: stateBinding,
@@ -424,7 +424,7 @@ public final class CUSession {
         guard expected.count >= 8 else {
             throw CUError(.invalidParams, "expected_state_hash must be at least 8 hex characters.")
         }
-        if eventObserver.isRunning && eventObserver.currentSequence() != lastSnapshotObserverSeq {
+        if !eventObserver.isRunning || eventObserver.currentSequence() != lastSnapshotObserverSeq {
             let newEpoch = bumpEpoch()
             let refreshed = ax.captureSnapshot(
                 windowId: scope.descriptor.windowId,
@@ -823,18 +823,24 @@ public final class CUSession {
             var effectiveErr = err
             if effectiveErr.code == .confirmRequired && effectiveErr.details["approval_id"] == nil {
                 let binding = approvalStateBinding(name: name, args: args, curBundleId: curBundleId, preStateHash: preStateHash)
-                let rec = approvalStore.issuePending(
-                    tool: name,
-                    args: args,
-                    stateBinding: binding,
-                    reason: effectiveErr.message,
-                    preview: "\(name)(\(targetKey))"
-                )
-                var details = effectiveErr.details
-                details["approval_id"] = rec.approvalId
-                details["approval_expires_at"] = rec.expiresAt
-                details["approval_command"] = "agy-cu --cli approve \(rec.approvalId)"
-                effectiveErr = CUError(.confirmRequired, effectiveErr.message, details: details)
+                do {
+                    let rec = try approvalStore.issuePending(
+                        tool: name,
+                        args: args,
+                        stateBinding: binding,
+                        reason: effectiveErr.message,
+                        preview: "\(name)(\(targetKey))"
+                    )
+                    var details = effectiveErr.details
+                    details["approval_id"] = rec.approvalId
+                    details["approval_expires_at"] = rec.expiresAt
+                    details["approval_command"] = "agy-cu --cli approve \(rec.approvalId)"
+                    effectiveErr = CUError(.confirmRequired, effectiveErr.message, details: details)
+                } catch let storeErr as CUError {
+                    effectiveErr = storeErr
+                } catch {
+                    effectiveErr = CUError(.approvalInvalid, "Failed to persist approval request: \(error.localizedDescription)")
+                }
             }
             if let iseq = intentSeq {
                 journal.recordStepFailed(intentSeq: iseq, tool: name, errorCode: effectiveErr.code.rawValue, timingMs: elapsedMs)
@@ -1253,6 +1259,9 @@ public final class CUSession {
             restoreEnhancedUI(excludingPid: desc.pid)
         }
 
+        if let prevWid = prevWindowId, prevWid != desc.windowId {
+            retainedSnapshots.clear()
+        }
         let newEpoch = bumpEpoch()
         scopedWindowId = desc.windowId
         scopedPid = desc.pid
@@ -1339,6 +1348,9 @@ public final class CUSession {
             try checkKillLatch(for: "cu_observe")
             guard let entry = retainedSnapshots.lookup(snapshotId: explicitSnapId) else {
                 throw CUError(.staleRef, "No active retained snapshot found (expired or not captured). Run cu_observe(mode:'ax') first.")
+            }
+            if let activeWid = scopedWindowId, entry.snapshot.windowId != activeWid {
+                throw CUError(.staleRef, "Retained snapshot belongs to window \(entry.snapshot.windowId), not active scoped window \(activeWid).")
             }
             let snap = entry.snapshot
             var payload: [String: Any] = [
@@ -2416,7 +2428,7 @@ public final class CUSession {
                     details: ["action": action, "risk_tier": SecurityPolicy.ActionRiskTier.final.rawValue, "manual_only": true]
                 )
             }
-            let rec = approvalStore.issuePending(
+            let rec = try approvalStore.issuePending(
                 tool: "cu_system",
                 args: args,
                 stateBinding: "system:\(action)",
